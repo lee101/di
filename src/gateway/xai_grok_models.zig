@@ -14,12 +14,12 @@ const version_lookup = @import("provider_versions.zig");
 const max_catalog_models: usize = 128;
 pub const title_model = "grok-4.5";
 const max_model_id_bytes: usize = 256;
-const max_catalog_bytes: usize = 1024 * 1024;
+pub const max_catalog_bytes: usize = 1024 * 1024;
 const fetch_timeout_ms: i64 = 30_000;
 const default_models_endpoint = "https://cli-chat-proxy.grok.com/v1/models";
 const default_modalities_endpoint = "https://api.x.ai/v1/language-models";
-const e2e_models_endpoint_env = "FX_E2E_XAI_GROK_MODELS_URL";
-const e2e_modalities_endpoint_env = "FX_E2E_XAI_GROK_MODALITIES_URL";
+const e2e_models_endpoint_env = "FX_TEST_XAI_GROK_MODELS_URL";
+const e2e_modalities_endpoint_env = "FX_TEST_XAI_GROK_MODALITIES_URL";
 
 pub const model_catalog_provider = model_catalog.Provider{
     .fetch_fn = fetchCatalogForProvider,
@@ -130,10 +130,20 @@ fn fetchCatalogForProvider(
     defer if (modalities_response) |*metadata| metadata.deinit(alloc);
     const modalities_json = if (modalities_response) |metadata| blk: {
         if (metadata.status == .ok) break :blk @as(?[]const u8, metadata.body);
-        debug_trace.logf("catalog", "Grok modality enrichment unavailable status={d}", .{@intFromEnum(metadata.status)});
+        debug_trace.logf("catalog", "Grok modality enrichment unavailable status={d}", .{@backingInt(metadata.status)});
         break :blk null;
     } else null;
-    const catalog = parseCatalog(alloc, response.body, modalities_json) catch |err| {
+    return catalogFromBodies(alloc, response.body, modalities_json);
+}
+
+/// The catalog from the subscription proxy's model list and, when available,
+/// xAI's modality metadata. The result owns its catalog.
+pub fn catalogFromBodies(
+    alloc: std.mem.Allocator,
+    subscription_json: []const u8,
+    modalities_json: ?[]const u8,
+) std.mem.Allocator.Error!model_catalog.ProviderResult {
+    const catalog = parseCatalog(alloc, subscription_json, modalities_json) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .failure = .{ .category = .malformed_response, .http_status = .ok } };
     };
@@ -196,7 +206,7 @@ const FetchOperation = struct {
             .accept_encoding = .omit,
         };
         if (self.credential) |credential| {
-            auth_header = try std.fmt.allocPrint(self.alloc, "Bearer {s}", .{credential});
+            auth_header = try self.alloc.print("Bearer {s}", .{credential});
             headers.authorization = .{ .override = auth_header.? };
         }
         const body_buffer = try self.alloc.alloc(u8, max_catalog_bytes + 1);
@@ -267,7 +277,8 @@ fn fetchCatalogResponse(
     );
 }
 
-fn modelsUrl(alloc: std.mem.Allocator) ![]u8 {
+/// The subscription model list, or a loopback test endpoint. Caller owns it.
+pub fn modelsUrl(alloc: std.mem.Allocator) ![]u8 {
     const base = io_mod.getenv(e2e_models_endpoint_env) orelse default_models_endpoint;
     if (io_mod.getenv(e2e_models_endpoint_env) != null and !gateway_client.isLoopbackHttpUrl(base)) {
         return error.InvalidE2EGrokModelsEndpoint;
@@ -275,7 +286,8 @@ fn modelsUrl(alloc: std.mem.Allocator) ![]u8 {
     return alloc.dupe(u8, base);
 }
 
-fn modalitiesUrl(alloc: std.mem.Allocator) ![]u8 {
+/// xAI's modality metadata, or a loopback test endpoint. Caller owns it.
+pub fn modalitiesUrl(alloc: std.mem.Allocator) ![]u8 {
     const base = io_mod.getenv(e2e_modalities_endpoint_env) orelse default_modalities_endpoint;
     if (io_mod.getenv(e2e_modalities_endpoint_env) != null and !gateway_client.isLoopbackHttpUrl(base)) {
         return error.InvalidE2EGrokModalitiesEndpoint;
@@ -520,7 +532,7 @@ test "Grok catalog retains subscription models without losing provider capabilit
         \\{"models":[{"id":"current-a","input_modalities":["text","image"],"output_modalities":["text"]},{"id":"current-b","input_modalities":["text"],"output_modalities":["text"]}]}
     ;
     for (orders, 0..) |rows, unmatched_index| {
-        const subscription = try std.fmt.allocPrint(alloc, "{{\"data\":[{s},{s},{s}]}}", .{ rows[0], rows[1], rows[2] });
+        const subscription = try alloc.print("{{\"data\":[{s},{s},{s}]}}", .{ rows[0], rows[1], rows[2] });
         defer alloc.free(subscription);
         var catalog = try parseCatalog(alloc, subscription, modalities);
         defer model_catalog.freeModelCatalog(alloc, &catalog);
@@ -819,17 +831,6 @@ test "host-managed Grok catalog auth carries no local headers" {
     try std.testing.expect(!auth.include_subscription_headers);
 }
 
-var stable_catalog_test_environ: ?*std.process.Environ.Map = null;
-
-fn stableCatalogTestEnviron() !*const std.process.Environ.Map {
-    if (stable_catalog_test_environ) |map| return map;
-    const alloc = std.heap.page_allocator;
-    const map = try alloc.create(std.process.Environ.Map);
-    map.* = std.process.Environ.Map.init(alloc);
-    stable_catalog_test_environ = map;
-    return map;
-}
-
 const CatalogEndpointEnvironment = struct {
     alloc: std.mem.Allocator,
     map: std.process.Environ.Map,
@@ -839,7 +840,6 @@ const CatalogEndpointEnvironment = struct {
         models_url: []const u8,
         modalities_url: []const u8,
     ) !*@This() {
-        _ = try stableCatalogTestEnviron();
         const self = try alloc.create(@This());
         errdefer alloc.destroy(self);
         self.* = .{
@@ -849,13 +849,13 @@ const CatalogEndpointEnvironment = struct {
         errdefer self.map.deinit();
         try self.map.put(e2e_models_endpoint_env, models_url);
         try self.map.put(e2e_modalities_endpoint_env, modalities_url);
-        try self.map.put("FX_E2E_GROK_CLIENT_VERSION", "1.0.6");
+        try self.map.put("FX_TEST_GROK_CLIENT_VERSION", "1.0.6");
         io_mod.setEnvironMap(&self.map);
         return self;
     }
 
     fn deinit(self: *@This()) void {
-        if (stable_catalog_test_environ) |map| io_mod.setEnvironMap(map);
+        io_mod.resetEnvironForTest();
         self.map.deinit();
         const alloc = self.alloc;
         alloc.destroy(self);
@@ -863,7 +863,7 @@ const CatalogEndpointEnvironment = struct {
 };
 
 fn catalogFixtureUrl(alloc: std.mem.Allocator, fixture: *CatalogBodyFixture, path: []const u8) ![]u8 {
-    return std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/{s}", .{ fixture.port(), path });
+    return alloc.print("http://127.0.0.1:{d}/{s}", .{ fixture.port(), path });
 }
 
 fn expectCatalogProviderFailure(
@@ -887,8 +887,7 @@ fn fetchCatalogFixture(body: []const u8) !FetchResponse {
     var fixture = try CatalogBodyFixture.init(body);
     defer fixture.deinit();
     try fixture.start();
-    const url = try std.fmt.allocPrint(
-        std.testing.allocator,
+    const url = try std.testing.allocator.print(
         "http://127.0.0.1:{d}/models",
         .{fixture.port()},
     );

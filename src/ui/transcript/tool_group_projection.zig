@@ -1,4 +1,5 @@
 const std = @import("std");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
 const types = @import("../../core/shared/types.zig");
@@ -9,6 +10,8 @@ const sort_utils = @import("../../core/shared/sort_utils.zig");
 const ui_render = @import("../render.zig");
 const code_highlight = @import("../../core/agent/presentation/code_highlight.zig");
 const code_highlight_languages = @import("../../core/agent/presentation/code_highlight_languages.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
+const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const TranscriptEntry = transcript_blocks.TranscriptEntry;
 const ToolDetailRecord = transcript_blocks.ToolDetailRecord;
@@ -146,8 +149,11 @@ const category_labels = [_][]const u8{
     "command",
     "subagent",
     "browser",
+    "MCP call",
 };
 const command_category_index = 5;
+const subagent_category_index = 6;
+const mcp_category_index = 8;
 
 const Summary = struct {
     total: usize = 0,
@@ -179,8 +185,9 @@ fn categoryIndex(kind: types.ToolActivityKind) ?usize {
         .edit => 3,
         .open => 4,
         .command => command_category_index,
-        .subagent => 6,
+        .subagent => subagent_category_index,
         .ask => null,
+        .mcp => mcp_category_index,
     };
 }
 
@@ -313,8 +320,7 @@ fn normalizeCanonicalStatus(
 ) !?[]const u8 {
     var index: usize = 0;
     while (skipSgrSequence(text, &index)) {}
-    const markers = [_][]const u8{ "●", "■", "⊘", "↻" };
-    const marker = for (markers) |candidate| {
+    const marker = for (status_markers) |candidate| {
         if (std.mem.startsWith(u8, text[index..], candidate)) break candidate;
     } else return null;
     index += marker.len;
@@ -336,6 +342,27 @@ fn normalizeCanonicalStatus(
         phrase = std.mem.trimEnd(u8, phrase[0 .. phrase.len - cancellation_follow_up.len], " \t");
     }
     return if (phrase.len == 0) null else phrase;
+}
+
+// `■` is the cancelled marker older sessions recorded before `▪`.
+const status_markers = [_][]const u8{ "●", "▪", "■", "⊘", "↻" };
+
+/// The state mark a tool's status line opens with, in its own color, so a
+/// denied or cancelled call keeps its mark in Ctrl+O. A line without one gets
+/// a plain `●`.
+fn statusMarker(entry: TranscriptEntry) []const u8 {
+    const text = switch (entry) {
+        .raw_bytes => |raw| raw.bytes,
+        else => return "●",
+    };
+    var index: usize = 0;
+    while (skipSgrSequence(text, &index)) {}
+    const marker = for (status_markers) |candidate| {
+        if (std.mem.startsWith(u8, text[index..], candidate)) break candidate;
+    } else return "●";
+    index += marker.len;
+    while (skipSgrSequence(text, &index)) {}
+    return text[0..index];
 }
 
 fn normalizeStatusPhrase(
@@ -382,13 +409,13 @@ fn clipSummary(
     if (cols == 0) return try alloc.dupe(u8, "");
     if (cols == 1) return try alloc.dupe(u8, "…");
     const prefix = display_width.prefixByWidthIgnoringAnsi(text, cols - 1);
-    const clipped = try std.fmt.allocPrint(alloc, "{s}…", .{prefix});
+    const clipped = try alloc.print("{s}…", .{prefix});
     // A cut inside a styled run can leave the final SGR open; close it so the
     // accent cannot bleed into whatever the terminal paints next.
     if (std.mem.find(u8, clipped, "\x1b") == null or std.mem.endsWith(u8, clipped, "\x1b[0m"))
         return clipped;
     defer alloc.free(clipped);
-    return try std.fmt.allocPrint(alloc, "{s}\x1b[0m", .{clipped});
+    return try alloc.print("{s}\x1b[0m", .{clipped});
 }
 
 const StatToken = struct {
@@ -417,6 +444,41 @@ fn trailingStatToken(text: []const u8) ?StatToken {
     return .{ .start = index - 1, .added = sign == '+' };
 }
 
+/// The "+N" of a "+N / -M" pair that ends in `last`, if there is one.
+fn pairedAddedStat(text: []const u8, last: StatToken) ?StatToken {
+    if (last.added or last.start < 2 or text[last.start - 2] != '/') return null;
+    const before_slash = std.mem.trimEnd(u8, text[0 .. last.start - 2], " ");
+    const first = trailingStatToken(before_slash) orelse return null;
+    return if (first.added) first else null;
+}
+
+/// Index of the space before the trailing "+N", "-N", or "+N / -M" diff
+/// counts of a plain status phrase, or null when it has none.
+fn diffStatsSuffixStart(text: []const u8) ?usize {
+    const last = trailingStatToken(text) orelse return null;
+    const first = pairedAddedStat(text, last) orelse last;
+    return first.start - 1;
+}
+
+/// Clips a write_file or edit_file row like clipSummary, but keeps its
+/// trailing diff counts: the phrase before them ends in "…" and the counts
+/// follow it. When the counts would take more than half the row, the row
+/// clips from the right like any other. Caller owns the returned slice.
+fn clipKeepingDiffStats(
+    alloc: std.mem.Allocator,
+    text: []const u8,
+    cols: u16,
+) ![]u8 {
+    if (display_width.visibleWidthIgnoringAnsi(text) <= cols) return try alloc.dupe(u8, text);
+    const suffix_start = diffStatsSuffixStart(text) orelse return clipSummary(alloc, text, cols);
+    const suffix = text[suffix_start..];
+    const suffix_width = display_width.visibleWidthIgnoringAnsi(suffix);
+    if (suffix_width * 2 > cols) return clipSummary(alloc, text, cols);
+    const phrase = try clipSummary(alloc, text[0..suffix_start], @intCast(cols - suffix_width));
+    defer alloc.free(phrase);
+    return try alloc.print("{s}{s}", .{ phrase, suffix });
+}
+
 /// Re-applies the diff add/remove marker accents to the trailing "+N" / "-N"
 /// counts of a normalized tool status phrase. Normalization strips SGR so
 /// grouped lines stay uniform; the counts keep their green/red so file edits
@@ -435,26 +497,22 @@ fn accentTrailingDiffStats(
     const reset = "\x1b[0m";
 
     const last = trailingStatToken(text) orelse return try alloc.dupe(u8, text);
-    if (!last.added and last.start >= 2 and text[last.start - 2] == '/') {
+    if (pairedAddedStat(text, last)) |first| {
         const before_slash = std.mem.trimEnd(u8, text[0 .. last.start - 2], " ");
-        if (trailingStatToken(before_slash)) |first| {
-            if (first.added) {
-                return try std.fmt.allocPrint(alloc, "{s}{s}{s}{s}{s} / {s}{s}{s}", .{
-                    before_slash[0..first.start],
-                    added_style,
-                    before_slash[first.start..],
-                    reset,
-                    ambient_style,
-                    removed_style,
-                    text[last.start..],
-                    reset,
-                });
-            }
-        }
+        return try alloc.print("{s}{s}{s}{s}{s} / {s}{s}{s}", .{
+            before_slash[0..first.start],
+            added_style,
+            before_slash[first.start..],
+            reset,
+            ambient_style,
+            removed_style,
+            text[last.start..],
+            reset,
+        });
     }
     const style = if (last.added) added_style else removed_style;
     if (style.len == 0) return try alloc.dupe(u8, text);
-    return try std.fmt.allocPrint(alloc, "{s}{s}{s}{s}", .{
+    return try alloc.print("{s}{s}{s}{s}", .{
         text[0..last.start],
         style,
         text[last.start..],
@@ -494,12 +552,22 @@ fn applySummaryStyle(
     return try out.toOwnedSlice();
 }
 
+/// Compact group header: the summary clipped to one row and styled.
 fn formatGroupHeader(
     alloc: std.mem.Allocator,
     summary: Summary,
     cols: u16,
     style: SummaryStyle,
 ) ![]u8 {
+    const plain = try formatGroupSummary(alloc, summary);
+    defer alloc.free(plain);
+    const clipped = try clipSummary(alloc, plain, cols);
+    defer alloc.free(clipped);
+    return applySummaryStyle(alloc, clipped, style);
+}
+
+/// Unstyled, unclipped "● N tool calls · ..." summary row. Caller owns it.
+fn formatGroupSummary(alloc: std.mem.Allocator, summary: Summary) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.print("● {d} tool call{s}", .{
@@ -518,10 +586,12 @@ fn formatGroupHeader(
         const index = next_index orelse break;
         emitted[index] = true;
         const count = summary.categories[index];
-        const label = if (index == command_category_index and count != 1)
-            "commands"
-        else
-            category_labels[index];
+        const label = if (count == 1) category_labels[index] else switch (index) {
+            command_category_index => "commands",
+            subagent_category_index => "subagents",
+            mcp_category_index => "MCP calls",
+            else => category_labels[index],
+        };
         try appendSegment(&out.writer, count, label);
     }
     try appendSegment(&out.writer, summary.completion_unreported, "unreported");
@@ -530,12 +600,7 @@ fn formatGroupHeader(
     try appendSegment(&out.writer, summary.failed, "failed");
     try appendSegment(&out.writer, summary.denied, "denied");
     try appendSegment(&out.writer, summary.cancelled, "cancelled");
-
-    const plain = try out.toOwnedSlice();
-    defer alloc.free(plain);
-    const clipped = try clipSummary(alloc, plain, cols);
-    defer alloc.free(clipped);
-    return applySummaryStyle(alloc, clipped, style);
+    return out.toOwnedSlice();
 }
 
 const GroupBlock = struct { bytes: []u8, lines: []const transcript_blocks.LineProvenance };
@@ -606,10 +671,14 @@ fn formatGroupBlock(
         static_index += 1;
         const last_static_row = !focused_in_group and static_index == static_count;
         const connector = if (last_static_row) "└" else "├";
-        const child = try std.fmt.allocPrint(scratch, "{s} {s}", .{ connector, display_phrase });
-        const clipped = try clipSummary(scratch, child, cols);
+        const child = try scratch.print("{s} {s}", .{ connector, display_phrase });
+        const shows_diff_stats = entryShowsDiffStats(detail);
+        const clipped = if (shows_diff_stats)
+            try clipKeepingDiffStats(scratch, child, cols)
+        else
+            try clipSummary(scratch, child, cols);
         try lines.append(alloc, .{ .entry = .{ .entry_id = entry_id, .entry_class = .tool_status, .projection_part = .group_child } });
-        const accented = if (entryShowsDiffStats(detail))
+        const accented = if (shows_diff_stats)
             try accentTrailingDiffStats(scratch, clipped, style.text_style)
         else
             clipped;
@@ -618,8 +687,7 @@ fn formatGroupBlock(
         try out.writer.writeAll(accented);
         if (style.text_style.len > 0) try out.writer.writeAll(style.reset_style);
         if (subagentStatusContinuation(entry, detail)) |continuation| {
-            const continuation_row = try std.fmt.allocPrint(
-                scratch,
+            const continuation_row = try scratch.print(
                 "{s}{s}",
                 .{ if (last_static_row) "  " else "│ ", continuation },
             );
@@ -697,7 +765,7 @@ fn reprojectTruncatedCommandPhrase(
     const tail = commandTailMatch(body, command) orelse return null;
     const label = body[0 .. body.len - tail.len];
     if (label.len == 0 or label[label.len - 1] != ' ') return null;
-    return try std.fmt.allocPrint(scratch, "{s}{s}", .{ label, command });
+    return try scratch.print("{s}{s}", .{ label, command });
 }
 
 /// Shell-highlight the command portion of a command phrase ("Running <cmd>",
@@ -750,7 +818,7 @@ fn highlightCommandPhrase(
         const split_at = phrase.len - display.len - 1;
         break :blk if (phrase[split_at] == ' ') split_at else null;
     } else null;
-    const split = label_end orelse display_end orelse knownLabelPrefix(phrase) orelse std.mem.indexOfScalar(u8, phrase, ' ') orelse return null;
+    const split = label_end orelse display_end orelse knownLabelPrefix(phrase) orelse std.mem.findScalar(u8, phrase, ' ') orelse return null;
     const command = phrase[split + 1 ..];
     if (command.len == 0) return null;
     const theme = shared_theme.current();
@@ -766,15 +834,18 @@ fn highlightCommandPhrase(
         variant,
         if (base_style.len > 0) base_style else null,
     );
-    return try std.fmt.allocPrint(scratch, "{s} {s}", .{ phrase[0..split], highlighted });
+    return try scratch.print("{s} {s}", .{ phrase[0..split], highlighted });
 }
 
+/// One expanded child as complete logical rows. Expanded rows are never
+/// clipped; materializeExpandedOverride wraps them to the live width.
+/// Ctrl+O's line for one tool call: its state mark, then its phrase at the
+/// two-column indent responses use, with no tree marks, and any status
+/// continuation under the four-column detail indent.
 fn formatExpandedChild(
     alloc: std.mem.Allocator,
     entry: TranscriptEntry,
     detail: ?*const ToolDetailRecord,
-    connector: []const u8,
-    cols: u16,
 ) ![]u8 {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena(scratch_state);
@@ -791,19 +862,20 @@ fn formatExpandedChild(
     // Expanded rows carry no ambient text style, so tokens highlight over the
     // terminal default foreground.
     const display_phrase = try highlightCommandPhrase(scratch, phrase, detail, "") orelse phrase;
-    const child = try std.fmt.allocPrint(scratch, "{s} {s}", .{ connector, display_phrase });
-    const clipped = try clipSummary(scratch, child, cols);
-    const accented = if (entryShowsDiffStats(detail))
-        try accentTrailingDiffStats(scratch, clipped, "")
+    const marker = statusMarker(entry);
+    // A colored mark ends its color before the phrase.
+    const marker_reset = if (std.mem.findScalar(u8, marker, 0x1b) != null and
+        !std.mem.endsWith(u8, marker, ui_render.reset_style))
+        ui_render.reset_style
     else
-        clipped;
+        "";
+    const child = try scratch.print("{s}{s} {s}", .{ marker, marker_reset, display_phrase });
+    const accented = if (entryShowsDiffStats(detail))
+        try accentTrailingDiffStats(scratch, child, "")
+    else
+        child;
     const continuation = subagentStatusContinuation(entry, detail) orelse return alloc.dupe(u8, accented);
-    const continuation_row = try std.fmt.allocPrint(
-        scratch,
-        "{s}{s}",
-        .{ if (std.mem.eql(u8, connector, "└")) "  " else "│ ", continuation },
-    );
-    return std.fmt.allocPrint(alloc, "{s}\n{s}", .{ accented, try clipSummary(scratch, continuation_row, cols) });
+    return alloc.print("{s}\n    {s}", .{ accented, continuation });
 }
 
 test "expanded subagent row preserves status continuation" {
@@ -818,22 +890,17 @@ test "expanded subagent row preserves status continuation" {
         .tool_name = @constCast("subagent"),
         .activity_kind = .subagent,
     };
-    const row = try formatExpandedChild(alloc, entry, &detail, "└", 120);
+    const row = try formatExpandedChild(alloc, entry, &detail);
     defer alloc.free(row);
 
     try std.testing.expectEqualStrings(
-        "└ reviewer working · inspect auth\n  gpt-5.5 · high · 12k/256k 4%",
+        "● reviewer working · inspect auth\n    gpt-5.5 · high · 12k/256k 4%",
         row,
-    );
-
-    const middle_row = try formatExpandedChild(alloc, entry, &detail, "├", 120);
-    defer alloc.free(middle_row);
-    try std.testing.expectEqualStrings(
-        "├ reviewer working · inspect auth\n│ gpt-5.5 · high · 12k/256k 4%",
-        middle_row,
     );
 }
 
+/// Every call of a group gets its own line in Ctrl+O, in order, with no
+/// group header: the main screen's summary would only repeat them.
 fn installExpandedGroup(
     alloc: std.mem.Allocator,
     projection: *Projection,
@@ -841,26 +908,15 @@ fn installExpandedGroup(
     status_indices: []const usize,
     details: []const ToolDetailRecord,
     detail_indices: *const std.AutoHashMapUnmanaged(u32, usize),
-    summary: Summary,
-    cols: u16,
-    style: SummaryStyle,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !void {
-    const header = try formatGroupHeader(alloc, summary, cols, style);
-    defer alloc.free(header);
-    for (status_indices, 0..) |status_index, child_index| {
+    for (status_indices) |status_index| {
         try build_checkpoint.tick(checkpoint);
         const entry = entries[status_index];
         const entry_id = toolStatusEntryId(entry) orelse continue;
         const detail = detailForEntry(details, detail_indices, entry_id, null);
-        const connector = if (child_index + 1 == status_indices.len) "└" else "├";
-        const child = try formatExpandedChild(alloc, entry, detail, connector, cols);
-        defer alloc.free(child);
-        const bytes = if (child_index == 0)
-            try std.fmt.allocPrint(alloc, "{s}\n{s}", .{ header, child })
-        else
-            try alloc.dupe(u8, child);
-        try projection.setOwnedOverride(alloc, status_index, .tool_status, bytes);
+        // The projection owns the line from here, and frees it on failure.
+        try projection.setOwnedOverride(alloc, status_index, .tool_status, try formatExpandedChild(alloc, entry, detail));
     }
 }
 
@@ -976,16 +1032,19 @@ pub fn buildStyled(
     };
 }
 
+/// Full-transcript tool rows fitted to `cols`. Builds the same relationships
+/// the live full transcript caches and materializes them, so every
+/// full-transcript build shares one width policy.
 pub fn buildExpandedStyledInterruptible(
     alloc: std.mem.Allocator,
     entries: []const TranscriptEntry,
     details: []const ToolDetailRecord,
     cols: u16,
-    style: SummaryStyle,
-    styles: transcript_blocks.Styles,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !Projection {
-    return buildWithStyleAndStats(alloc, entries, details, cols, null, false, style, styles, .expanded, null, checkpoint);
+    var relationships = try buildExpandedRelationshipsInterruptible(alloc, entries, details, checkpoint);
+    defer relationships.deinit(alloc);
+    return materializeExpandedRelationshipsRangeInterruptible(alloc, &relationships, 0, cols, checkpoint);
 }
 
 pub fn buildExpandedRelationshipsInterruptible(
@@ -1014,7 +1073,6 @@ pub fn materializeExpandedRelationshipsRangeInterruptible(
     relationships: *const Projection,
     start_index: usize,
     cols: u16,
-    style: SummaryStyle,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !Projection {
     std.debug.assert(start_index <= relationships.entry_actions.items.len);
@@ -1030,12 +1088,7 @@ pub fn materializeExpandedRelationshipsRangeInterruptible(
             .keep => projection.entry_actions.appendAssumeCapacity(.keep),
             .hide => projection.entry_actions.appendAssumeCapacity(.hide),
             .override => |override| {
-                const bytes = try materializeExpandedOverride(
-                    alloc,
-                    override.bytes,
-                    cols,
-                    style,
-                );
+                const bytes = try materializeExpandedOverride(alloc, override.bytes, cols);
                 try projection.appendOwnedOverride(alloc, override.kind, bytes);
             },
         }
@@ -1043,11 +1096,13 @@ pub fn materializeExpandedRelationshipsRangeInterruptible(
     return projection;
 }
 
+/// Fits one expanded override to `cols` without hiding any of it. The full
+/// transcript exists to show everything, so rows word-wrap instead of
+/// clipping, and each wrapped row continues under the detail indent.
 fn materializeExpandedOverride(
     alloc: std.mem.Allocator,
     bytes: []const u8,
     cols: u16,
-    style: SummaryStyle,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -1056,15 +1111,9 @@ fn materializeExpandedOverride(
     while (lines.next()) |line| {
         if (!first) try out.writer.writeByte('\n');
         first = false;
-        const clipped = try clipSummary(alloc, line, cols);
-        defer alloc.free(clipped);
-        if (std.mem.startsWith(u8, line, "●")) {
-            const styled = try applySummaryStyle(alloc, clipped, style);
-            defer alloc.free(styled);
-            try out.writer.writeAll(styled);
-        } else {
-            try out.writer.writeAll(clipped);
-        }
+        const wrapped = try transcript_blocks.wrapFullToolStatus(alloc, line, cols, "    ");
+        defer alloc.free(wrapped);
+        try out.writer.writeAll(wrapped);
     }
     return out.toOwnedSlice();
 }
@@ -1220,9 +1269,6 @@ fn buildWithStyleAndStats(
                 group.status_indices.items,
                 details,
                 &detail_indices,
-                group.summary,
-                cols,
-                style,
                 checkpoint,
             );
         }
@@ -1246,14 +1292,12 @@ fn buildWithStyleAndStats(
 
             var status_indices: std.ArrayList(usize) = .empty;
             defer status_indices.deinit(alloc);
-            var summary: Summary = .{};
             while (expanded_index < entries.len) : (expanded_index += 1) {
                 try build_checkpoint.tick(checkpoint);
                 if (presentation_group_indices[expanded_index] != null) break;
                 if (toolStatusEntryId(entries[expanded_index])) |group_entry_id| {
                     const group_detail = detailForEntry(details, &detail_indices, group_entry_id, stats);
                     if (statusNamesAsk(entries[expanded_index], group_detail)) break;
-                    observeTool(&summary, group_detail);
                     try status_indices.append(alloc, expanded_index);
                     continue;
                 }
@@ -1267,9 +1311,6 @@ fn buildWithStyleAndStats(
                 status_indices.items,
                 details,
                 &detail_indices,
-                summary,
-                cols,
-                style,
                 checkpoint,
             );
         }
@@ -1471,13 +1512,30 @@ test "grouped subagent status keeps the vertical continuation for middle rows" {
     defer projection.deinit(alloc);
 
     try std.testing.expectEqualStrings(
-        "● 4 tool calls · 4 subagent\n" ++
+        "● 4 tool calls · 4 subagents\n" ++
             "├ Subagent working · inspect auth\n│ glm-5.3-flash · max\n" ++
             "├ Subagent working · inspect auth\n│ glm-5.3-flash · max\n" ++
             "├ Subagent working · inspect auth\n│ glm-5.3-flash · max\n" ++
             "└ Subagent working · inspect auth\n  glm-5.3-flash · max",
         projection.entry_actions.items[0].override.bytes,
     );
+}
+
+test "group summary uses singular and plural subagent labels" {
+    const alloc = std.testing.allocator;
+    var summary: Summary = .{ .total = 2 };
+    summary.categories[command_category_index] = 1;
+    summary.categories[subagent_category_index] = 1;
+    const single = try formatGroupSummary(alloc, summary);
+    defer alloc.free(single);
+    try std.testing.expectEqualStrings("● 2 tool calls · 1 command · 1 subagent", single);
+
+    summary = .{ .total = 5 };
+    summary.categories[command_category_index] = 2;
+    summary.categories[subagent_category_index] = 3;
+    const plural = try formatGroupSummary(alloc, summary);
+    defer alloc.free(plural);
+    try std.testing.expectEqualStrings("● 5 tool calls · 3 subagents · 2 commands", plural);
 }
 
 test "small minimal tool groups surface canonical action targets" {
@@ -1573,6 +1631,95 @@ test "collapsed tool group keeps diff count accents" {
     );
 }
 
+test "collapsed tool group keeps diff counts when the path is clipped" {
+    const alloc = std.testing.allocator;
+    const saved_added = ui_render.diff_added_marker_style;
+    const saved_removed = ui_render.diff_removed_marker_style;
+    defer ui_render.diff_added_marker_style = saved_added;
+    defer ui_render.diff_removed_marker_style = saved_removed;
+    ui_render.diff_added_marker_style = "[G]";
+    ui_render.diff_removed_marker_style = "[R]";
+
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Wrote\x1b[0m \x1b[38;5;245mdocs/release-notes/very-long-file-name.md\x1b[0m \x1b[38;2;48;164;108m+143\x1b[0m\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Edited\x1b[0m \x1b[38;5;245msrc/ui/transcript/tool_group_projection.zig\x1b[0m \x1b[38;2;229;72;77m-27\x1b[0m\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Edited\x1b[0m \x1b[38;5;245msrc/ui/transcript/tool_group_projection.zig\x1b[0m \x1b[38;2;48;164;108m+12\x1b[0m \x1b[38;5;245m/\x1b[0m \x1b[38;2;229;72;77m-3\x1b[0m\n", .class = .tool_status } },
+    };
+    const details = [_]ToolDetailRecord{
+        .{ .entry_id = 1, .tool_name = @constCast("write_file"), .activity_kind = .write, .outcome = .completed },
+        .{ .entry_id = 2, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .outcome = .completed },
+        .{ .entry_id = 3, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .outcome = .completed },
+    };
+    const cols: u16 = 40;
+
+    var projection = try build(alloc, &entries, &details, cols);
+    defer projection.deinit(alloc);
+    const bytes = projection.entry_actions.items[0].override.bytes;
+
+    // The phrase ends in the ellipsis and the counts follow it, so each row
+    // fills the width exactly instead of losing its counts to the clip.
+    try std.testing.expectEqualStrings(
+        "● 3 tool calls · 2 edit · 1 write\n" ++
+            "├ Wrote docs/release-notes/very-lo… [G]+143\x1b[0m\n" ++
+            "├ Edited src/ui/transcript/tool_gro… [R]-27\x1b[0m\n" ++
+            "└ Edited src/ui/transcript/too… [G]+12\x1b[0m / [R]-3\x1b[0m",
+        bytes,
+    );
+    var rows = std.mem.splitScalar(u8, bytes, '\n');
+    _ = rows.next();
+    while (rows.next()) |row| {
+        try std.testing.expectEqual(@as(usize, cols), try widthWithoutTestMarkersForTest(alloc, row));
+    }
+}
+
+/// Visible width of a row once the "[G]" and "[R]" stand-ins for the diff
+/// marker styles are removed, since the stand-ins are visible text.
+fn widthWithoutTestMarkersForTest(alloc: std.mem.Allocator, row: []const u8) !usize {
+    const without_added = try std.mem.replaceOwned(u8, alloc, row, "[G]", "");
+    defer alloc.free(without_added);
+    const plain = try std.mem.replaceOwned(u8, alloc, without_added, "[R]", "");
+    defer alloc.free(plain);
+    return display_width.visibleWidthIgnoringAnsi(plain);
+}
+
+test "clipped diff counts fall back to a plain clip below half the row" {
+    const alloc = std.testing.allocator;
+    const saved_added = ui_render.diff_added_marker_style;
+    const saved_removed = ui_render.diff_removed_marker_style;
+    defer ui_render.diff_added_marker_style = saved_added;
+    defer ui_render.diff_removed_marker_style = saved_removed;
+    ui_render.diff_added_marker_style = "[G]";
+    ui_render.diff_removed_marker_style = "[R]";
+
+    const both = "● Edited\x1b[0m \x1b[38;5;245mmain.zig\x1b[0m \x1b[38;2;48;164;108m+12\x1b[0m \x1b[38;5;245m/\x1b[0m \x1b[38;2;229;72;77m-3\x1b[0m\n";
+    const wide = "● Edited\x1b[0m \x1b[38;5;245m文档文档文档文档文档文档.md\x1b[0m \x1b[38;2;229;72;77m-7\x1b[0m\n";
+    const cases = [_]struct { bytes: []const u8, cols: u16, row: []const u8 }{
+        // " +12 / -3" takes 9 of 18 cells: the counts still fit in half the row.
+        .{ .bytes = both, .cols = 18, .row = "└ Edited… [G]+12\x1b[0m / [R]-3\x1b[0m" },
+        // One cell narrower, the counts would take more than half the row,
+        // so the row clips from the right like any other row.
+        .{ .bytes = both, .cols = 17, .row = "└ Edited main.zi…" },
+        .{ .bytes = both, .cols = 12, .row = "└ Edited ma…" },
+        // A two-cell glyph that would cross the cut is dropped whole.
+        .{ .bytes = wide, .cols = 20, .row = "└ Edited 文档文… [R]-7\x1b[0m" },
+    };
+    for (cases) |case| {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = case.bytes, .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .outcome = .completed },
+        };
+        var projection = try build(alloc, &entries, &details, case.cols);
+        defer projection.deinit(alloc);
+        const bytes = projection.entry_actions.items[0].override.bytes;
+        const newline = std.mem.findScalar(u8, bytes, '\n').?;
+        const row = bytes[newline + 1 ..];
+        try std.testing.expectEqualStrings(case.row, row);
+        try std.testing.expect(try widthWithoutTestMarkersForTest(alloc, row) <= case.cols);
+    }
+}
+
 test "grouped command lines shell-highlight verbs and numeric flags" {
     const alloc = std.testing.allocator;
     const saved_added = ui_render.diff_added_marker_style;
@@ -1622,15 +1769,11 @@ test "expanded tool group keeps diff count accents" {
         .{ .entry_id = 1, .tool_name = @constCast("write_file"), .activity_kind = .write, .outcome = .completed },
     };
 
-    var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 80, .{
-        .marker_style = "<marker>",
-        .text_style = "<secondary>",
-        .reset_style = "<reset>",
-    }, .{}, null);
+    var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 80, null);
     defer projection.deinit(alloc);
     const expanded = projection.entry_actions.items[0].override.bytes;
 
-    try std.testing.expect(std.mem.find(u8, expanded, "\n└ Wrote note.txt [G]+143\x1b[0m") != null);
+    try std.testing.expectEqualStrings("● Wrote note.txt [G]+143\x1b[0m", expanded);
 }
 
 test "clipSummary clips styled text by visible width and closes open SGR" {
@@ -1735,8 +1878,7 @@ test "minimal command details expose running completed and failed process states
 test "completed command rows shell-highlight quoted strings without coloring the action" {
     const alloc = std.testing.allocator;
     const command = "printf 'hello world'";
-    const arguments_json = try std.fmt.allocPrint(
-        alloc,
+    const arguments_json = try alloc.print(
         "{{\"command\":{f}}}",
         .{std.json.fmt(command, .{})},
     );
@@ -1763,14 +1905,13 @@ test "completed command rows shell-highlight quoted strings without coloring the
     // The header, connector, and action label stay uncolored; the command
     // verb and quoted string pick up the syntax palette and close again.
     try std.testing.expect(std.mem.startsWith(u8, row, "● 1 tool call · 1 command\n└ Ran \x1b[38;5;252mprintf\x1b[39m "));
-    try std.testing.expect(std.mem.indexOf(u8, row, "\x1b[38;5;250m'hello world'\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, row, "\x1b[38;5;250m'hello world'\x1b[39m") != null);
 }
 
 test "minimal completed command rows reproject stored arguments at the current width" {
     const alloc = std.testing.allocator;
-    const command = "printf " ++ ("alpha-beta-gamma-delta-" ** 8);
-    const arguments_json = try std.fmt.allocPrint(
-        alloc,
+    const command = "printf " ++ text_utils.repeat("alpha-beta-gamma-delta-", 8);
+    const arguments_json = try alloc.print(
         "{{\"command\":{f}}}",
         .{std.json.fmt(command, .{})},
     );
@@ -1806,7 +1947,7 @@ test "minimal completed command rows reproject stored arguments at the current w
     var wide = try build(alloc, &entries, &details, 240);
     defer wide.deinit(alloc);
     try std.testing.expectEqualStrings(
-        "● 1 tool call · 1 command\n└ Ran \x1b[38;5;252mprintf\x1b[39m " ++ ("alpha-beta-gamma-delta-" ** 8),
+        "● 1 tool call · 1 command\n└ Ran \x1b[38;5;252mprintf\x1b[39m " ++ text_utils.repeat("alpha-beta-gamma-delta-", 8),
         wide.entry_actions.items[0].override.bytes,
     );
 
@@ -1822,9 +1963,8 @@ test "minimal completed command rows reproject stored arguments at the current w
     defer legacy.deinit(alloc);
     try std.testing.expect(std.mem.endsWith(u8, legacy.entry_actions.items[0].override.bytes, "..."));
 
-    const relative_command = "cd ./packages/cli && " ++ ("printf relative-path " ** 6);
-    const relative_arguments_json = try std.fmt.allocPrint(
-        alloc,
+    const relative_command = "cd ./packages/cli && " ++ text_utils.repeat("printf relative-path ", 6);
+    const relative_arguments_json = try alloc.print(
         "{{\"command\":{f}}}",
         .{std.json.fmt(relative_command, .{})},
     );
@@ -1852,7 +1992,7 @@ test "minimal completed command rows reproject stored arguments at the current w
     var relative = try build(alloc, &relative_entries, &relative_details, 240);
     defer relative.deinit(alloc);
     try std.testing.expectEqualStrings(
-        "● 1 tool call · 1 command\n└ Ran \x1b[38;5;252mcd\x1b[39m ./packages/cli \x1b[38;5;252m&&\x1b[39m \x1b[38;5;252mprintf\x1b[39m" ++ (" relative-path printf" ** 5) ++ " relative-path ",
+        "● 1 tool call · 1 command\n└ Ran \x1b[38;5;252mcd\x1b[39m ./packages/cli \x1b[38;5;252m&&\x1b[39m \x1b[38;5;252mprintf\x1b[39m" ++ text_utils.repeat(" relative-path printf", 5) ++ " relative-path ",
         relative.entry_actions.items[0].override.bytes,
     );
 
@@ -1877,15 +2017,15 @@ test "minimal completed command rows reproject stored arguments at the current w
     var compatibility = try build(alloc, &compatibility_entries, &compatibility_details, 240);
     defer compatibility.deinit(alloc);
     try std.testing.expectEqualStrings(
-        "● 1 tool call · 1 command\n└ Installed skill \x1b[38;5;252mprintf\x1b[39m " ++ ("alpha-beta-gamma-delta-" ** 8),
+        "● 1 tool call · 1 command\n└ Installed skill \x1b[38;5;252mprintf\x1b[39m " ++ text_utils.repeat("alpha-beta-gamma-delta-", 8),
         compatibility.entry_actions.items[0].override.bytes,
     );
 }
 
 test "completed session and tty command rows reproject stored commands at the current width" {
     const alloc = std.testing.allocator;
-    const tty_command = "bun run " ++ ("pipeline-stage-" ** 10);
-    const observe_command = "npm run " ++ ("dev-server-" ** 12);
+    const tty_command = "bun run " ++ text_utils.repeat("pipeline-stage-", 10);
+    const observe_command = "npm run " ++ text_utils.repeat("dev-server-", 12);
     const entries = [_]TranscriptEntry{
         .{ .raw_bytes = .{
             .id = 1,
@@ -1941,15 +2081,187 @@ test "completed session and tty command rows reproject stored commands at the cu
     defer wide.deinit(alloc);
     try std.testing.expectEqualStrings(
         "● 2 tool calls · 2 commands\n" ++
-            "├ Ran \x1b[38;5;252mbun\x1b[39m run " ++ ("pipeline-stage-" ** 10) ++ "\n" ++
-            "└ Observed \x1b[38;5;252mnpm\x1b[39m run " ++ ("dev-server-" ** 12),
+            "├ Ran \x1b[38;5;252mbun\x1b[39m run " ++ text_utils.repeat("pipeline-stage-", 10) ++ "\n" ++
+            "└ Observed \x1b[38;5;252mnpm\x1b[39m run " ++ text_utils.repeat("dev-server-", 12),
         wide.entry_actions.items[0].override.bytes,
     );
 }
 
+/// Paints expanded rows through the terminal engine so tests assert what the
+/// full transcript shows. Each row must already fit `cols`.
+fn paintExpandedRowsForTest(alloc: std.mem.Allocator, bytes: []const u8, cols: u16) !vt_emulator.Grid {
+    var rows: u16 = 0;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| : (rows += 1) {
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+    }
+    var grid = try vt_emulator.Grid.init(alloc, cols, rows);
+    errdefer grid.deinit();
+    try grid.feed(bytes);
+    return grid;
+}
+
+/// Visible text of grid rows `first..last` with tree glyphs and spaces
+/// removed, so a wrapped row compares equal to its source wherever the wrap
+/// fell. The caller owns the result.
+fn paintedTreeTextForTest(
+    alloc: std.mem.Allocator,
+    grid: *const vt_emulator.Grid,
+    first: u16,
+    last: u16,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(alloc);
+    var row = first;
+    while (row <= last) : (row += 1) {
+        row_text.clearRetainingCapacity();
+        try grid.rowTextTrimmed(row, &row_text);
+        var text: []const u8 = row_text.items;
+        for ([_][]const u8{ "├", "└", "│" }) |glyph| {
+            if (std.mem.startsWith(u8, text, glyph)) {
+                text = text[glyph.len..];
+                break;
+            }
+        }
+        for (text) |byte| {
+            if (byte != ' ') try out.append(alloc, byte);
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn withoutSpacesForTest(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (text) |byte| {
+        if (byte != ' ') try out.append(alloc, byte);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn lastContentCellForTest(grid: *const vt_emulator.Grid, row: u16) vt_emulator.Cell {
+    var col = grid.cols;
+    while (col > 1) : (col -= 1) {
+        const cell = grid.cellAt(row, col).?;
+        if (cell.width > 0 and cell.codepoint != ' ') return cell;
+    }
+    return grid.cellAt(row, 1).?;
+}
+
+test "Ctrl+O tool lines wrap under the detail indent and keep command styling" {
+    const alloc = std.testing.allocator;
+    const first_command = "printf 'alpha beta gamma delta epsilon zeta eta theta'";
+    const last_command = "printf 'iota kappa lambda mu nu xi omicron pi rho'";
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran\x1b[0m \x1b[38;5;245m" ++ first_command ++ "\x1b[0m\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Ran\x1b[0m \x1b[38;5;245m" ++ last_command ++ "\x1b[0m\n", .class = .tool_status } },
+    };
+    const details = [_]ToolDetailRecord{
+        .{
+            .entry_id = 1,
+            .tool_name = @constCast("shell"),
+            .activity_kind = .command,
+            .command_display = @constCast(first_command),
+            .command_action_label = @constCast("Ran"),
+            .outcome = .completed,
+        },
+        .{
+            .entry_id = 2,
+            .tool_name = @constCast("shell"),
+            .activity_kind = .command,
+            .command_display = @constCast(last_command),
+            .command_action_label = @constCast("Ran"),
+            .outcome = .completed,
+        },
+    };
+    const cols: u16 = 24;
+
+    var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, cols, null);
+    defer projection.deinit(alloc);
+    const rows = try alloc.print("{s}\n{s}", .{
+        projection.entry_actions.items[0].override.bytes,
+        projection.entry_actions.items[1].override.bytes,
+    });
+    defer alloc.free(rows);
+    try std.testing.expect(std.mem.find(u8, rows, "…") == null);
+
+    var grid = try paintExpandedRowsForTest(alloc, rows, cols);
+    defer grid.deinit();
+    // Each call starts its own line with its mark, its words at the response
+    // indent.
+    try std.testing.expectEqual(@as(u21, 'R'), grid.cellAt(1, 3).?.codepoint);
+    var second_row: u16 = 2;
+    while (second_row <= grid.rows and grid.cellAt(second_row, 3).?.codepoint != 'R') : (second_row += 1) {}
+    try std.testing.expect(second_row > 2 and second_row < grid.rows);
+
+    // Wrapped rows continue under the blank detail indent, and the quoted
+    // argument keeps its color across every wrap.
+    var row: u16 = 2;
+    while (row <= grid.rows) : (row += 1) {
+        if (row == second_row) continue;
+        for (1..5) |col| try std.testing.expectEqual(@as(u21, ' '), grid.cellAt(row, @intCast(col)).?.codepoint);
+        const first = grid.cellAt(row, 5).?;
+        try std.testing.expect(first.codepoint != ' ');
+        try std.testing.expect(!first.style.fg.eql(.default));
+    }
+
+    // Nothing is hidden: each call's rows hold its whole command.
+    const first_painted = try paintedTreeTextForTest(alloc, &grid, 1, second_row - 1);
+    defer alloc.free(first_painted);
+    const first_expected = try withoutSpacesForTest(alloc, "● Ran " ++ first_command);
+    defer alloc.free(first_expected);
+    try std.testing.expectEqualStrings(first_expected, first_painted);
+    const last_painted = try paintedTreeTextForTest(alloc, &grid, second_row, grid.rows);
+    defer alloc.free(last_painted);
+    const last_expected = try withoutSpacesForTest(alloc, "● Ran " ++ last_command);
+    defer alloc.free(last_expected);
+    try std.testing.expectEqualStrings(last_expected, last_painted);
+}
+
+test "Ctrl+O keeps each call's own state mark and its color" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "\x1b[31m⊘\x1b[0m Denied write note.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "\x1b[33m▪ Ran sleep 5\n", .class = .tool_status } },
+    };
+    const details = [_]ToolDetailRecord{
+        .{ .entry_id = 1, .tool_name = @constCast("write_file"), .activity_kind = .write, .outcome = .denied },
+        .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .outcome = .cancelled },
+    };
+
+    var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 80, null);
+    defer projection.deinit(alloc);
+    try std.testing.expectEqualStrings("\x1b[31m⊘\x1b[0m Denied write note.txt", projection.entry_actions.items[0].override.bytes);
+    // A mark whose color runs on ends it before the phrase.
+    const cancelled = projection.entry_actions.items[1].override.bytes;
+    try std.testing.expect(std.mem.startsWith(u8, cancelled, "\x1b[33m▪" ++ ui_render.reset_style ++ " Ran"));
+}
+
+test "Ctrl+O shows every call of a group on its own line, with no group header" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Read a.zig\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Ran zig build\n", .class = .tool_status } },
+    };
+    const details = [_]ToolDetailRecord{
+        .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read },
+        .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .outcome = .failed },
+    };
+
+    var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 16, null);
+    defer projection.deinit(alloc);
+    try std.testing.expectEqualStrings("● Read a.zig", projection.entry_actions.items[0].override.bytes);
+    const second = projection.entry_actions.items[1].override.bytes;
+    try std.testing.expect(std.mem.startsWith(u8, second, "● Ran"));
+    try std.testing.expect(std.mem.find(u8, second, "zig") != null);
+    try std.testing.expect(std.mem.find(u8, second, "tool call") == null);
+}
+
 test "expanded group children reproject stored commands at the current width" {
     const alloc = std.testing.allocator;
-    const command = "bun run " ++ ("pipeline-stage-" ** 10);
+    const command = "bun run " ++ text_utils.repeat("pipeline-stage-", 10);
     const entries = [_]TranscriptEntry{
         .{ .raw_bytes = .{
             .id = 1,
@@ -1968,17 +2280,28 @@ test "expanded group children reproject stored commands at the current width" {
         .command_process_presentation = .{ .exit_code = 0 },
     }};
 
-    var wide = try buildExpandedStyledInterruptible(alloc, &entries, &details, 400, .{}, .{}, null);
+    var wide = try buildExpandedStyledInterruptible(alloc, &entries, &details, 400, null);
     defer wide.deinit(alloc);
     try std.testing.expectEqualStrings(
-        "● 1 tool call · 1 command\n└ Ran \x1b[38;5;252mbun\x1b[39m run " ++ ("pipeline-stage-" ** 10),
+        "● Ran \x1b[38;5;252mbun\x1b[39m run " ++ text_utils.repeat("pipeline-stage-", 10),
         wide.entry_actions.items[0].override.bytes,
     );
 
-    var narrow = try buildExpandedStyledInterruptible(alloc, &entries, &details, 80, .{}, .{}, null);
+    // A narrower full transcript wraps the stored command instead of clipping
+    // it, and the frozen generation marker never returns.
+    var narrow = try buildExpandedStyledInterruptible(alloc, &entries, &details, 80, null);
     defer narrow.deinit(alloc);
-    try std.testing.expect(std.mem.endsWith(u8, narrow.entry_actions.items[0].override.bytes, "…\x1b[0m"));
-    try std.testing.expect(std.mem.find(u8, narrow.entry_actions.items[0].override.bytes, "...") == null);
+    const narrow_rows = narrow.entry_actions.items[0].override.bytes;
+    try std.testing.expect(std.mem.find(u8, narrow_rows, "…") == null);
+    try std.testing.expect(std.mem.find(u8, narrow_rows, "...") == null);
+    var grid = try paintExpandedRowsForTest(alloc, narrow_rows, 80);
+    defer grid.deinit();
+    try std.testing.expect(grid.rows > 1);
+    const painted = try paintedTreeTextForTest(alloc, &grid, 1, grid.rows);
+    defer alloc.free(painted);
+    const expected = try withoutSpacesForTest(alloc, "● Ran " ++ command);
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, painted);
 }
 
 test "command reprojection rejects a record carrying a different command" {
@@ -2010,7 +2333,7 @@ test "command reprojection rejects a record carrying a different command" {
 
 test "command reprojection keeps the row's own label across lifecycle states" {
     const alloc = std.testing.allocator;
-    const command = "printf " ++ ("alpha-beta-gamma-delta-" ** 8);
+    const command = "printf " ++ text_utils.repeat("alpha-beta-gamma-delta-", 8);
     const frozen_tail = "printf alpha-beta-gamma-delta-alpha-beta-gamma-delta-alpha-beta-gamma-delta-alpha-beta-gamma-delta-alpha-beta-gamma-";
 
     const Case = struct {
@@ -2032,8 +2355,7 @@ test "command reprojection keeps the row's own label across lifecycle states" {
     };
 
     for (cases, 0..) |case, index| {
-        const bytes = try std.fmt.allocPrint(
-            alloc,
+        const bytes = try alloc.print(
             "● {s}\x1b[0m \x1b[38;5;245m{s}...\x1b[0m\n",
             .{ case.label, frozen_tail },
         );
@@ -2058,7 +2380,7 @@ test "command reprojection keeps the row's own label across lifecycle states" {
         // row keeps its own label rather than the stored prediction.
         try std.testing.expect(std.mem.find(u8, row, "...") == null);
         try std.testing.expect(std.mem.find(u8, row, "alpha-beta-gamma-delta-alpha-beta-gamma-delta-alpha-beta-gamma-delta-alpha-beta-gamma-delta-alpha-beta-gamma-delta") != null);
-        const expected_prefix = try std.fmt.allocPrint(alloc, "\n└ {s} ", .{case.label});
+        const expected_prefix = try alloc.print("\n└ {s} ", .{case.label});
         defer alloc.free(expected_prefix);
         try std.testing.expect(std.mem.find(u8, row, expected_prefix) != null);
     }
@@ -2163,7 +2485,7 @@ test "tool-heavy groups render every canonical action" {
 test "minimal tool group keeps cancellation in the header and child row" {
     const alloc = std.testing.allocator;
     const entries = [_]TranscriptEntry{
-        .{ .raw_bytes = .{ .id = 1, .bytes = "■ Cancelled sleep 30 · What can di do differently?", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 1, .bytes = "▪ Cancelled sleep 30 · What can di do differently?", .class = .tool_status } },
     };
     const details = [_]ToolDetailRecord{
         .{ .entry_id = 1, .tool_name = @constCast("run_command"), .activity_kind = .command, .outcome = .cancelled },
@@ -2175,7 +2497,7 @@ test "minimal tool group keeps cancellation in the header and child row" {
     try std.testing.expectEqualStrings(
         "● 1 tool call · 1 command · 1 cancelled\n" ++
             "└ Cancelled \x1b[38;5;252msleep\x1b[39m 30\n\n" ++
-            "■ Cancelled sleep 30 · What can di do differently?",
+            "▪ Cancelled sleep 30 · What can di do differently?",
         projection.entry_actions.items[0].override.bytes,
     );
 }
@@ -2185,7 +2507,7 @@ test "minimal tool group clips cancellation to one child row" {
     const entries = [_]TranscriptEntry{
         .{ .raw_bytes = .{
             .id = 1,
-            .bytes = "■ Cancelled sleep waiting command words extend past line two",
+            .bytes = "▪ Cancelled sleep waiting command words extend past line two",
             .class = .tool_status,
         } },
     };
@@ -2235,8 +2557,8 @@ test "minimal tool group keeps later cancelled rows and hides other details" {
 test "cancelled actions remain inside the message-delimited block" {
     const alloc = std.testing.allocator;
     const entries = [_]TranscriptEntry{
-        .{ .raw_bytes = .{ .id = 1, .bytes = "■ Cancelled first", .class = .tool_status } },
-        .{ .raw_bytes = .{ .id = 2, .bytes = "■ Cancelled second", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 1, .bytes = "▪ Cancelled first", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "▪ Cancelled second", .class = .tool_status } },
         .{ .raw_bytes = .{ .id = 3, .bytes = "output", .class = .command_output } },
         .{ .raw_bytes = .{ .id = 4, .bytes = "read", .class = .tool_status } },
     };
@@ -2459,7 +2781,7 @@ fn checkPresentationGroupingAllocationFailures(alloc: std.mem.Allocator) !void {
 
 test "presentation grouping is atomic across allocation failures" {
     try std.testing.checkAllAllocationFailures(
-        std.testing.allocator,
+        testing_allocator.no_resize,
         checkPresentationGroupingAllocationFailures,
         .{},
     );
@@ -2766,7 +3088,7 @@ test "styled minimal summary preserves the clipped width" {
     try std.testing.expectEqual(@as(usize, 2), line_count);
 }
 
-test "expanded tool title stays primary while the group summary stays secondary" {
+test "Ctrl+O shows a tool call as its own line with no group header or tree marks" {
     const alloc = std.testing.allocator;
     const entries = [_]TranscriptEntry{
         .{ .raw_bytes = .{ .id = 1, .bytes = "Listed .", .class = .tool_status } },
@@ -2775,18 +3097,12 @@ test "expanded tool title stays primary while the group summary stays secondary"
         .{ .entry_id = 1, .tool_name = @constCast("glob_files"), .activity_kind = .list },
     };
 
-    var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 80, .{
-        .marker_style = "<marker>",
-        .text_style = "<secondary>",
-        .reset_style = "<reset>",
-    }, .{}, null);
+    var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 80, null);
     defer projection.deinit(alloc);
     const expanded = projection.entry_actions.items[0].override.bytes;
 
-    try std.testing.expect(std.mem.find(u8, expanded, "<secondary>1 tool call · 1 list<reset>") != null);
-    try std.testing.expect(std.mem.find(u8, expanded, "\n└ Listed .") != null);
-    try std.testing.expect(std.mem.find(u8, expanded, "\n│\n") == null);
-    try std.testing.expect(std.mem.find(u8, expanded, "<secondary>└ Listed .") == null);
+    // A line saved without a mark gets a plain one.
+    try std.testing.expectEqualStrings("● Listed .", expanded);
 }
 
 test "expanded tool relationships materialize at multiple widths" {
@@ -2797,12 +3113,6 @@ test "expanded tool relationships materialize at multiple widths" {
     const details = [_]ToolDetailRecord{
         .{ .entry_id = 1, .tool_name = @constCast("glob_files"), .activity_kind = .list },
     };
-    const style = SummaryStyle{
-        .marker_style = "\x1b[38;5;81m",
-        .text_style = "\x1b[1;3m",
-        .reset_style = "\x1b[0m",
-    };
-
     var relationships = try buildExpandedRelationshipsInterruptible(
         alloc,
         &entries,
@@ -2815,7 +3125,6 @@ test "expanded tool relationships materialize at multiple widths" {
         &relationships,
         0,
         2,
-        style,
         null,
     );
     defer narrow.deinit(alloc);
@@ -2824,7 +3133,6 @@ test "expanded tool relationships materialize at multiple widths" {
         &relationships,
         0,
         80,
-        style,
         null,
     );
     defer wide.deinit(alloc);
@@ -2833,10 +3141,7 @@ test "expanded tool relationships materialize at multiple widths" {
     while (narrow_lines.next()) |line| {
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 2);
     }
-    try std.testing.expectEqualStrings(
-        "\x1b[38;5;81m●\x1b[0m \x1b[1;3m1 tool call · 1 list\x1b[0m\n└ Listed .",
-        wide.entry_actions.items[0].override.bytes,
-    );
+    try std.testing.expectEqualStrings("● Listed .", wide.entry_actions.items[0].override.bytes);
 }
 
 test "ordinary append does not reopen a retained tool run" {
@@ -2982,7 +3287,7 @@ test "prose-prefixed command rows highlight only the trailing stored command" {
     const rows = projection.entry_actions.items[0].override.bytes;
 
     // The prose prefix stays plain in full; the trailing command highlights.
-    try std.testing.expect(std.mem.indexOf(u8, rows, "\n└ Reading project instructions before continuing: \x1b[38;5;252mcat\x1b[39m") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rows, "\x1b[38;5;252m&&\x1b[39m") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rows, "\x1b[38;5;252mprintf\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, rows, "\n└ Reading project instructions before continuing: \x1b[38;5;252mcat\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, rows, "\x1b[38;5;252m&&\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, rows, "\x1b[38;5;252mprintf\x1b[39m") != null);
 }

@@ -6,7 +6,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -27,6 +26,7 @@ import {
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
+import { savedSessionIds } from "./saved-sessions";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -181,13 +181,13 @@ async function waitForStatuslineValue(
   let latest: unknown;
   while (Date.now() < deadline) {
     if (existsSync(settingsPath)) {
-      latest = JSON.parse(readFileSync(settingsPath, "utf8")).statusLine?.[key];
+      latest = JSON.parse(readFileSync(settingsPath, "utf8")).status_line?.[key];
       if (latest === expected) return;
     }
     await Bun.sleep(100);
   }
   throw new Error(
-    `Timed out waiting for statusLine.${key}=${expected}; last=${JSON.stringify(latest)}`,
+    `Timed out waiting for status_line.${key}=${expected}; last=${JSON.stringify(latest)}`,
   );
 }
 
@@ -209,22 +209,6 @@ async function waitForStatuslineMenu(
     await Bun.sleep(100);
   }
   throw new Error(`Timed out waiting for status line menu.\nPane:\n${latest.join("\n")}`);
-}
-
-async function waitForUsageMenu(session: TmuxSession): Promise<string[]> {
-  const deadline = Date.now() + TIMEOUT;
-  let latest: string[] = [];
-  while (Date.now() < deadline) {
-    latest = await session.capturePaneGrid();
-    const pane = latest.join("\n");
-    if (
-      pane.includes("[30 days]") &&
-      pane.includes("esc close") &&
-      !pane.includes("Loading usage")
-    ) return latest;
-    await Bun.sleep(100);
-  }
-  throw new Error(`Timed out waiting for usage menu.\nPane:\n${latest.join("\n")}`);
 }
 
 async function waitForWorkspaceMenu(session: TmuxSession): Promise<string[]> {
@@ -621,7 +605,246 @@ function longAssistantResponse(): string {
   }).join("\n");
 }
 
+const RENAME_MENU_SKILLS: Record<string, string> = {
+  deploy: "ship the app to production",
+  fix: "fix the failing test",
+  review: "review a pull request",
+  "rename-files": "rename files in bulk",
+};
+
+/// Starts fx in a workspace whose skills share names with likely session
+/// titles, with a trace log, so /rename can be driven from the slash menu.
+async function startRenameMenuSession(): Promise<{ tracePath: string; stderrPath: string }> {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-rename-menu-")));
+  workDirs.push(root);
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  for (const [name, description] of Object.entries(RENAME_MENU_SKILLS)) {
+    const dir = join(workspace, ".agents", "skills", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "SKILL.md"),
+      `---\nname: ${name}\ndescription: ${description}\n---\n\nRENAME_MENU_SKILL_BODY\n`,
+    );
+  }
+  writeFileSync(
+    join(home, ".fx", "settings.json"),
+    JSON.stringify({ sandbox: "none", permission: {} }),
+  );
+  const stderrPath = join(root, "stderr.log");
+  const tracePath = join(root, "trace.log");
+  gateway = startFakeGateway([]);
+  session = await TmuxSession.create({
+    cwd: workspace,
+    env: {
+      HOME: home,
+      AI_GATEWAY_API_KEY: "fake-rename-menu-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      FX_TRACE: "1",
+      FX_TRACE_LOG: tracePath,
+    },
+    width: 110,
+    height: 30,
+    stderrPath,
+  });
+  await session.waitForComposer(10_000);
+  return { tracePath, stderrPath };
+}
+
+/// Waits until `ready` holds and the screen stops changing, so a menu that
+/// is about to appear has had its chance to.
+async function waitForSettledPane(
+  current: TmuxSession,
+  ready: (pane: string) => boolean,
+  timeoutMs = 5_000,
+): Promise<string> {
+  await current.waitForPane(ready, timeoutMs);
+  let previous = "";
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const pane = await current.capturePane();
+    if (pane === previous && ready(pane)) return pane;
+    previous = pane;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  throw new Error(`pane did not settle:\n${previous}`);
+}
+
+async function clearRenameComposer(current: TmuxSession): Promise<void> {
+  await current.sendKeys("C-u");
+  await current.waitForPane((pane) => hasEmptyComposer(pane), 5_000);
+}
+
 describe.skipIf(SKIP)("tui: slash menu", () => {
+  test(
+    "a command that needs an argument waits for it when chosen from the slash menu",
+    async () => {
+      const { stderrPath } = await startRenameMenuSession();
+      const s = session!;
+
+      // A prefix, then the menu's own "enter use".
+      await s.sendLiteralText("/ren");
+      await s.waitForText("rename the current session", 5_000);
+      await s.sendKeys("Enter");
+      await s.sendLiteralText("picked from menu");
+      let pane = await s.waitForPane((current) => composerContains(current, "picked from menu"), 5_000);
+      expect(pane).not.toContain("usage: /rename <title>");
+      expect(composerContains(pane, "/rename picked from menu")).toBe(true);
+      await s.sendKeys("Enter");
+      await s.waitForText('renamed to "picked from menu"', 5_000);
+
+      // The whole command name, then Enter.
+      await s.sendLiteralText("/rename");
+      await s.waitForText("rename the current session", 5_000);
+      await s.sendKeys("Enter");
+      await s.sendLiteralText("typed in full");
+      pane = await s.waitForPane((current) => composerContains(current, "typed in full"), 5_000);
+      expect(pane).not.toContain("usage: /rename <title>");
+      expect(composerContains(pane, "/rename typed in full")).toBe(true);
+      await s.sendKeys("Enter");
+      await s.waitForText('renamed to "typed in full"', 5_000);
+
+      // Other commands whose argument is required.
+      for (const [typed, command, description, usage] of [
+        ["/ima", "/image", "attach an image by path", "usage: /image <path>"],
+        ["/she", "/shell", "reload shell startup files", "usage: /shell reload"],
+      ] as const) {
+        await s.sendLiteralText(typed);
+        await s.waitForText(description, 5_000);
+        await s.sendKeys("Enter");
+        await s.sendLiteralText("arg");
+        pane = await s.waitForPane((current) => composerContains(current, "arg"), 5_000);
+        expect(pane).not.toContain(usage);
+        expect(composerContains(pane, `${command} arg`)).toBe(true);
+        await clearRenameComposer(s);
+      }
+
+      // A command whose argument is optional still runs on Enter.
+      await s.sendLiteralText("/permis");
+      await s.waitForText("choose what fx is allowed to do", 5_000);
+      await s.sendKeys("Enter");
+      await s.waitForText("Configured rules", 5_000);
+      await s.sendKeys("Escape");
+      await s.waitForPane((current) => hasEmptyComposer(current) && !current.includes("Configured rules"), 5_000);
+
+      // An empty title sent on purpose still says how to use the command.
+      await s.sendLiteralText("/rename ");
+      await s.waitForText("rename the current session", 5_000);
+      await s.sendKeys("Enter");
+      await s.waitForText("usage: /rename <title>", 5_000);
+
+      expect(gateway!.requests).toHaveLength(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a /rename title that matches a skill stays a title",
+    async () => {
+      const { tracePath, stderrPath } = await startRenameMenuSession();
+      const s = session!;
+
+      await s.sendLiteralText("/rename deploy");
+      let pane = await waitForSettledPane(s, (current) => composerContains(current, "/rename deploy"));
+      expect(pane).not.toContain("ship the app to production");
+      await s.sendKeys("Tab");
+      pane = await waitForSettledPane(s, () => true);
+      expect(composerContains(pane, "/rename deploy")).toBe(true);
+      await s.sendKeys("Enter");
+      await s.waitForText('renamed to "deploy"', 5_000);
+
+      for (const title of ["dep", "rename-files"]) {
+        await s.sendLiteralText(`/rename ${title}`);
+        await waitForSettledPane(s, (current) => composerContains(current, `/rename ${title}`));
+        await s.sendKeys("Enter");
+        await s.waitForText(`renamed to "${title}"`, 5_000);
+      }
+
+      // A $ mention picked inside a title never turns the rename into the skill.
+      await s.sendLiteralText("/rename ship $dep");
+      await s.waitForText("Agents · Workspace", 5_000);
+      for (let press = 0; press < 4; press += 1) {
+        await s.sendKeys("Enter");
+        pane = await waitForSettledPane(s, () => true);
+        if (hasEmptyComposer(pane)) break;
+      }
+      pane = await s.captureFullScrollback();
+      expect(pane).toContain('renamed to "ship');
+      expect(pane).not.toContain("requested skill loaded");
+      expect(gateway!.requests).toHaveLength(0);
+
+      // The same rule on another command that takes free text.
+      await clearRenameComposer(s);
+      await s.sendLiteralText("/launch review");
+      pane = await waitForSettledPane(s, (current) => composerContains(current, "/launch review"));
+      expect(pane).not.toContain("review a pull request");
+      await clearRenameComposer(s);
+
+      // Picking a skill from the slash menu still works, and the trace says
+      // what it replaced.
+      await s.sendLiteralText("/dep");
+      await s.waitForText("ship the app to production", 5_000);
+      await s.sendKeys("Tab");
+      await s.waitForPane(
+        (current) => composerContains(current, "deploy") && !composerContains(current, "/dep"),
+        5_000,
+      );
+      const deadline = Date.now() + 5_000;
+      let trace = "";
+      while (Date.now() < deadline) {
+        trace = readFileSync(tracePath, "utf8");
+        if (trace.includes("slash menu replaced composer text with skill=deploy")) break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      expect(trace).toContain("slash menu replaced composer text with skill=deploy dropped_bytes=4");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "rename titles lose wrapping quotes and rename errors name the problem",
+    async () => {
+      const { stderrPath } = await startRenameMenuSession();
+      const s = session!;
+
+      await s.sendText('/rename "quoted title"');
+      await s.waitForText('renamed to "quoted title"', 5_000);
+      expect(await s.captureFullScrollback()).not.toContain('""quoted');
+      expect(await s.paneTitle()).toBe("quoted title");
+
+      // Quotes with nothing inside are an empty title, not text to replace.
+      await s.sendText('/rename ""');
+      await s.waitForText("usage: /rename <title>", 5_000);
+      expect(await s.paneTitle()).toBe("quoted title");
+
+      await s.sendText(`/rename ${"x".repeat(241)}`);
+      await s.waitForText("title is too long (at most 240 bytes)", 5_000);
+      // The notice wraps after "renamed to", so wait for the quoted title.
+      await s.sendText(`/rename ${"y".repeat(240)}`);
+      await s.waitForText(`"${"y".repeat(100)}`, 5_000);
+
+      await s.sendLiteralText("/rename line one");
+      await s.pasteText("\nline two");
+      await s.sendKeys("Enter");
+      await s.waitForText("title must be one line", 5_000);
+
+      await s.sendText("/rename same");
+      await s.waitForText('renamed to "same"', 5_000);
+      await s.sendText("/rename same");
+      await s.waitForText('already named "same"', 5_000);
+
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
   test(
     "linked workspace skill is visible and usable from the skills menu",
     async () => {
@@ -740,10 +963,6 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         stderrPath: fixture.stderrPath,
       });
 
-      await session.waitForText(
-        "skills: 1 discovery issue; some skills may be missing (ctrl+o to view)",
-        10_000,
-      );
       await session.waitForComposer(10_000);
       await session.sendKeys("C-o");
       await session.waitForPane(
@@ -759,6 +978,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-o");
       await session.waitForComposer(5_000);
+      // The warning exists (Ctrl+O showed it) but never reaches the inline transcript.
+      const inline = await session.captureFullScrollback();
+      expect(inline).not.toContain("skills:");
+      expect(inline).not.toContain("skill discovery warning:");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
@@ -796,6 +1019,75 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         (pane) => composerContains(pane, "zig-best-practices"),
         5_000,
       );
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+
+      await session.sendKeys("C-u");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "fuzzy queries find commands, skills, and MCP servers",
+    async () => {
+      const fixture = createSkillRankingFixture();
+      writeFileSync(
+        join(fixture.home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcpServers: {
+            context7: { type: "http", url: "http://127.0.0.1:9/mcp" },
+            linear: { type: "http", url: "http://127.0.0.1:9/linear" },
+          },
+        }),
+      );
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 32,
+        stderrPath: fixture.stderrPath,
+      });
+      await session.waitForComposer(10_000);
+
+      // Each query holds its item's letters in order from the start of a
+      // word, and no item holds it as typed.
+      await session.sendLiteralText("/mdl");
+      await session.waitForPane(
+        (pane) => /Commands 1\b/.test(pane) && /^\s*\/model\s{2,}/m.test(pane),
+        5_000,
+      );
+      await session.sendKeys("C-u");
+
+      await session.sendLiteralText("$zbp");
+      const skills = await waitForSkillsMenu(session, 1);
+      expect(skills.some((line) => line.includes("zig-best-practices"))).toBe(true);
+      expect(skills.some((line) => line.includes("workflow-helper"))).toBe(false);
+      await session.sendKeys("Enter");
+      await session.waitForPane(
+        (pane) => composerContains(pane, "zig-best-practices"),
+        5_000,
+      );
+      await session.sendKeys("C-u");
+
+      const serverRow = (name: string) => new RegExp(`^\\s*(?:›\\s*)?${name}\\s{2,}.*profile\\s*$`, "m");
+      await session.sendText("/mcp");
+      await session.waitForPane(
+        (pane) => serverRow("context7").test(pane) && serverRow("linear").test(pane),
+        10_000,
+      );
+      await session.sendLiteralText("ctx7");
+      const filtered = await session.waitForText(/MCP servers\s+1 of 2/, 5_000);
+      expect(filtered).toMatch(serverRow("context7"));
+      expect(filtered).not.toMatch(serverRow("linear"));
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
 
       await session.sendKeys("C-u");
@@ -874,18 +1166,14 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.kill();
       session = null;
 
-      const sessionIds = readdirSync(join(home, ".fx", "sessions"), {
-        withFileTypes: true,
-      })
-        .filter((entry) => entry.name !== "latest" && entry.isDirectory())
-        .map((entry) => entry.name);
+      const sessionIds = savedSessionIds(home);
       expect(sessionIds).toHaveLength(1);
 
       // A resumed session keeps its title in the tab, even in a new folder.
       gateway.stop();
       gateway = startFakeGateway([]);
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} resume ${sessionIds[0]}`,
+        cmd: `${FX_BIN} --resume ${sessionIds[0]}`,
         cwd: resumedWorkspace,
         env: {
           ...env,
@@ -969,16 +1257,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       session = null;
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
-      const sessionIds = readdirSync(join(home, ".fx", "sessions"), {
-        withFileTypes: true,
-      })
-        .filter((entry) => entry.name !== "latest" && entry.isDirectory())
-        .map((entry) => entry.name);
+      const sessionIds = savedSessionIds(home);
       expect(sessionIds).toHaveLength(1);
       gateway.stop();
       gateway = startFakeGateway([]);
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} resume ${sessionIds[0]}`,
+        cmd: `${FX_BIN} --resume ${sessionIds[0]}`,
         cwd: workspace,
         env: {
           HOME: home,
@@ -1036,7 +1320,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       ).toBe(69);
       expect(closedComposerRow).toBe(73);
       await session.sendLiteralText("/");
-      await session.waitForText("Commands 36", 5_000);
+      await session.waitForText("Commands 40", 5_000);
       const afterSlash = await capture("after-slash");
       expect(visibleTranscriptTailRow(afterSlash)).toBe(60);
       expect(composerRow(afterSlash)).toBe(64);
@@ -1225,13 +1509,13 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("Down");
       await session.waitForText(
-        "manage local and remote MCP servers, resources, prompts, and project trust",
+        "manage MCP servers and their logins",
         5_000,
       );
       const scrolledGrid = await session.capturePaneGrid();
       const mcpRow = scrolledGrid.find((line) =>
         line.includes("/mcp") &&
-        line.includes("manage local and remote MCP servers, resources, prompts, and project trust")
+        line.includes("manage MCP servers and their logins")
       );
       expect(mcpRow).toBeDefined();
       expect(mcpRow!.indexOf("Extensions")).toBe(metadataColumn);
@@ -1297,7 +1581,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(modelRow).toContain("choose what model and reasoning effort to use");
       expect(modelRow).not.toContain("Model");
       expect(mcpRow).toContain(
-        "manage local and remote MCP servers, resources, prompts, and project trust",
+        "manage MCP servers and their logins",
       );
       expect(mcpRow).not.toContain("Extensions");
 
@@ -1561,7 +1845,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendText("/help");
-      let grid = await waitForHelpMenu(session, 36);
+      let grid = await waitForHelpMenu(session, 40);
       let pane = grid.join("\n");
       expect(pane).toContain("di v");
       expect(pane).toContain("Run /help for commands");
@@ -1577,7 +1861,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       grid = await waitForHelpMenu(session, 5);
       expect(grid.join("\n")).toContain("[General]");
       await session.sendKeys("BTab");
-      grid = await waitForHelpMenu(session, 36);
+      grid = await waitForHelpMenu(session, 40);
       expect(grid.join("\n")).toContain("[All]");
 
       await session.sendLiteralText("clipboard");
@@ -1588,11 +1872,11 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).not.toContain("/clear");
 
       await session.sendKeys("C-u");
-      await waitForHelpMenu(session, 36);
+      await waitForHelpMenu(session, 40);
       await session.sendKeys("Down");
       await session.sendKeys("Enter");
       pane = await session.waitForPane(
-        (current) => hasEmptyComposer(current) && !current.includes("Commands 36"),
+        (current) => hasEmptyComposer(current) && !current.includes("Commands 40"),
         5_000,
       );
       expect(composerContains(pane, "/clear")).toBe(false);
@@ -1601,7 +1885,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, 36);
+      await waitForHelpMenu(session, 40);
       await session.sendLiteralText("additional directories");
       await waitForHelpMenu(session, 1);
       await session.sendKeys("Enter");
@@ -1618,7 +1902,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, 36);
+      await waitForHelpMenu(session, 40);
       await session.sendLiteralText("no command can match this query");
       await session.waitForText("No commands found.", 5_000);
       await session.sendKeys("Escape");
@@ -1812,7 +2096,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("Right");
       grid = await waitForStatuslineMenu(session, "Context");
       pane = grid.join("\n");
-      expect(pane).not.toContain("saved to user settings");
+      expect(pane).not.toContain("saved to global settings");
       expect(pane).not.toMatch(/[*✓!✗⊘i] statusline:/);
       await waitForStatuslineValue(settingsPath, "session", true);
 
@@ -1820,7 +2104,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("Right");
       grid = await waitForStatuslineMenu(session, "Workspace");
       pane = grid.join("\n");
-      expect(pane).not.toContain("saved to user settings");
+      expect(pane).not.toContain("saved to global settings");
       await waitForStatuslineValue(settingsPath, "workspace", true);
 
       await session.sendKeys("Escape");
@@ -1842,457 +2126,6 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
 
-      await session.sendText("/quit");
-      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
-      session = null;
-    },
-    TEST_TIMEOUT,
-  );
-
-  test(
-    "usage and cost commands open one compact inline dashboard",
-    async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cost-menu-")));
-      workDirs.push(root);
-      const home = join(root, "home");
-      const workspace = join(root, "workspace");
-      mkdirSync(join(home, ".fx"), { recursive: true });
-      mkdirSync(workspace, { recursive: true });
-
-      session = await TmuxSession.create({
-        cwd: workspace,
-        env: {
-          HOME: home,
-          AI_GATEWAY_API_KEY: undefined,
-          VERCEL_OIDC_TOKEN: undefined,
-          FX_AUTO_UPGRADE: "0",
-        },
-        width: 100,
-        height: 30,
-      });
-      await session.waitForComposer(10_000);
-
-      await session.sendText("/cost");
-      let grid = await waitForUsageMenu(session);
-      let pane = grid.join("\n");
-      expect(pane).toContain("Tracking has not started");
-      expect(pane).not.toMatch(/^[*✓!✗⊘i] usage/m);
-
-      await session.sendKeys("Escape");
-      await session.waitForComposer(5_000);
-      await session.sendText("/usage");
-      grid = await waitForUsageMenu(session);
-      pane = grid.join("\n");
-      expect(pane).toContain("[30 days]");
-
-      await session.sendKeys("Escape");
-      await session.waitForComposer(5_000);
-      await session.sendText("/quit");
-      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
-      session = null;
-    },
-    TEST_TIMEOUT,
-  );
-
-  test(
-    "usage dashboard preserves ledger totals when recovery storage is unsafe",
-    async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-usage-recovery-")));
-      workDirs.push(root);
-      const home = join(root, "home");
-      const workspace = join(root, "workspace");
-      const fxDir = join(home, ".fx");
-      mkdirSync(fxDir, { recursive: true, mode: 0o700 });
-      mkdirSync(workspace, { recursive: true });
-      const now = Date.now();
-      writeFileSync(
-        join(fxDir, "usage.jsonl"),
-        JSON.stringify({
-          schema_version: 1,
-          kind: "coverage",
-          started_at_ms: now - 40 * 24 * 60 * 60 * 1000,
-        }) + "\n",
-        { mode: 0o600 },
-      );
-      writeFileSync(join(fxDir, "usage.lock"), "", { mode: 0o600 });
-      const outside = join(root, "outside");
-      writeFileSync(outside, "not a session directory");
-      symlinkSync(outside, join(fxDir, "sessions"));
-
-      session = await TmuxSession.create({
-        cwd: workspace,
-        env: {
-          HOME: home,
-          AI_GATEWAY_API_KEY: undefined,
-          VERCEL_OIDC_TOKEN: undefined,
-          FX_AUTO_UPGRADE: "0",
-        },
-        width: 100,
-        height: 30,
-      });
-      await session.waitForComposer(10_000);
-      await session.sendText("/usage");
-      const pane = (await waitForUsageMenu(session)).join("\n");
-      expect(pane).not.toContain("Usage unavailable");
-      expect(pane).toContain("Partial data · some usage may be missing");
-      expect(pane).toMatch(/0 tokens/);
-
-      await session.sendKeys("Escape");
-      await session.waitForComposer(5_000);
-      await session.sendText("/quit");
-      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
-      session = null;
-    },
-    TEST_TIMEOUT,
-  );
-
-  test(
-    "usage dashboard reopen discovers usage created after its initial snapshot",
-    async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-usage-late-")));
-      workDirs.push(root);
-      const home = join(root, "home");
-      const workspace = join(root, "workspace");
-      mkdirSync(home, { recursive: true, mode: 0o700 });
-      mkdirSync(workspace, { recursive: true });
-
-      session = await TmuxSession.create({
-        cwd: workspace,
-        env: {
-          HOME: home,
-          AI_GATEWAY_API_KEY: undefined,
-          VERCEL_OIDC_TOKEN: undefined,
-          FX_AUTO_UPGRADE: "0",
-        },
-        width: 100,
-        height: 30,
-      });
-      await session.waitForComposer(10_000);
-      await session.sendText("/usage");
-      await session.waitForText("Tracking has not started", TIMEOUT);
-      await session.sendKeys("Escape");
-      await session.waitForComposer(5_000);
-
-      const fxDir = join(home, ".fx");
-      const now = Date.now();
-      writeFileSync(
-        join(fxDir, "usage.jsonl"),
-        [
-          JSON.stringify({
-            schema_version: 1,
-            kind: "coverage",
-            started_at_ms: now - 40 * 24 * 60 * 60 * 1000,
-          }),
-          JSON.stringify({
-            schema_version: 1,
-            kind: "generation",
-            fact: {
-              id: "gen_01ARZ3NDEKTSV4RRFFQ69G5FAV",
-              created_at_ms: now - 1_000,
-              model: "provider/a",
-              input_tokens: 10,
-              output_tokens: 2,
-              cache_read_tokens: 1,
-              cache_write_tokens: 0,
-              reasoning_tokens: 1,
-              total_cost: 0.25,
-            },
-          }),
-        ].join("\n") + "\n",
-        { mode: 0o600 },
-      );
-      writeFileSync(join(fxDir, "usage.lock"), "", { mode: 0o600 });
-
-      await session.sendText("/usage");
-      const pane = await session.waitForText(/12 tokens/, TIMEOUT);
-      expect(pane).toContain("provider/a");
-
-      await session.sendKeys("Escape");
-      await session.waitForComposer(5_000);
-      await session.sendText("/quit");
-      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
-      session = null;
-    },
-    TEST_TIMEOUT,
-  );
-
-  test(
-    "usage dashboard retry recovers after profile initialization becomes safe",
-    async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-usage-retry-")));
-      workDirs.push(root);
-      const home = join(root, "home");
-      const workspace = join(root, "workspace");
-      mkdirSync(home, { recursive: true, mode: 0o700 });
-      mkdirSync(workspace, { recursive: true });
-      const unsafeTarget = join(root, "unsafe-profile");
-      mkdirSync(unsafeTarget, { mode: 0o700 });
-      symlinkSync(unsafeTarget, join(home, ".fx"));
-
-      session = await TmuxSession.create({
-        cwd: workspace,
-        env: {
-          HOME: home,
-          AI_GATEWAY_API_KEY: undefined,
-          VERCEL_OIDC_TOKEN: undefined,
-          FX_AUTO_UPGRADE: "0",
-        },
-        width: 100,
-        height: 30,
-      });
-      await session.waitForComposer(10_000);
-      await session.sendText("/usage");
-      await session.waitForText(
-        "Usage unavailable · press r to retry",
-        TIMEOUT,
-      );
-
-      rmSync(join(home, ".fx"));
-      const fxDir = join(home, ".fx");
-      mkdirSync(fxDir, { mode: 0o700 });
-      const now = Date.now();
-      writeFileSync(
-        join(fxDir, "usage.jsonl"),
-        [
-          JSON.stringify({
-            schema_version: 1,
-            kind: "coverage",
-            started_at_ms: now - 40 * 24 * 60 * 60 * 1000,
-          }),
-          JSON.stringify({
-            schema_version: 1,
-            kind: "generation",
-            fact: {
-              id: "gen_01ARZ3NDEKTSV4RRFFQ69G5FAV",
-              created_at_ms: now - 1_000,
-              model: "provider/a",
-              input_tokens: 10,
-              output_tokens: 2,
-              cache_read_tokens: 1,
-              cache_write_tokens: 0,
-              reasoning_tokens: 1,
-              total_cost: 0.25,
-            },
-          }),
-        ].join("\n") + "\n",
-        { mode: 0o600 },
-      );
-      writeFileSync(join(fxDir, "usage.lock"), "", { mode: 0o600 });
-
-      await session.sendLiteral("R");
-      const pane = await session.waitForText(/12 tokens/, TIMEOUT);
-      expect(pane).not.toContain("Usage unavailable");
-
-      await session.sendKeys("Escape");
-      await session.waitForComposer(5_000);
-      await session.sendText("/quit");
-      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
-      session = null;
-    },
-    TEST_TIMEOUT,
-  );
-
-  test(
-    "usage dashboard reaches Session when every rolling scope is unavailable",
-    async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-usage-corrupt-")));
-      workDirs.push(root);
-      const home = join(root, "home");
-      const workspace = join(root, "workspace");
-      const fxDir = join(home, ".fx");
-      mkdirSync(fxDir, { recursive: true, mode: 0o700 });
-      mkdirSync(workspace, { recursive: true });
-      writeFileSync(join(fxDir, "usage.jsonl"), "{\"broken\":true}\n", {
-        mode: 0o600,
-      });
-      writeFileSync(join(fxDir, "usage.lock"), "", { mode: 0o600 });
-
-      session = await TmuxSession.create({
-        cwd: workspace,
-        env: {
-          HOME: home,
-          AI_GATEWAY_API_KEY: undefined,
-          VERCEL_OIDC_TOKEN: undefined,
-          FX_AUTO_UPGRADE: "0",
-        },
-        width: 100,
-        height: 30,
-      });
-      await session.waitForComposer(10_000);
-      await session.sendText("/usage");
-      let pane = await session.waitForText(
-        "Usage unavailable · press r to retry",
-        TIMEOUT,
-      );
-      expect(pane).toContain("[30 days]");
-
-      await session.sendKeys("Left");
-      pane = await session.waitForText("[7 days]", TIMEOUT);
-      expect(pane).toContain("Usage unavailable · press r to retry");
-      await session.sendKeys("Left");
-      pane = await session.waitForText("[24 hours]", TIMEOUT);
-      expect(pane).toContain("Usage unavailable · press r to retry");
-      await session.sendKeys("Left");
-      pane = await session.waitForText("[Session]", TIMEOUT);
-      expect(pane).toMatch(/0 tokens/);
-      expect(pane).toContain("Session activity");
-
-      await session.sendKeys("Escape");
-      await session.waitForComposer(5_000);
-      await session.sendText("/quit");
-      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
-      session = null;
-    },
-    TEST_TIMEOUT,
-  );
-
-  test(
-    "usage dashboard changes scope, selects and expands models, and refreshes",
-    async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-usage-menu-")));
-      workDirs.push(root);
-      const home = join(root, "home");
-      const workspace = join(root, "workspace");
-      const fxDir = join(home, ".fx");
-      mkdirSync(fxDir, { recursive: true, mode: 0o700 });
-      mkdirSync(workspace, { recursive: true });
-      const now = Date.now();
-      const fact = (
-        id: string,
-        model: string,
-        createdAtMs: number,
-        input: number,
-        output: number,
-        cost: number,
-      ) => ({
-        schema_version: 1,
-        kind: "generation",
-        fact: {
-          id,
-          created_at_ms: createdAtMs,
-          model,
-          input_tokens: input,
-          output_tokens: output,
-          cache_read_tokens: 1,
-          cache_write_tokens: 0,
-          reasoning_tokens: 1,
-          total_cost: cost,
-        },
-      });
-      const usagePath = join(fxDir, "usage.jsonl");
-      writeFileSync(
-        usagePath,
-        [
-          JSON.stringify({
-            schema_version: 1,
-            kind: "coverage",
-            started_at_ms: now - 40 * 24 * 60 * 60 * 1000,
-          }),
-          JSON.stringify(
-            fact(
-              "gen_01ARZ3NDEKTSV4RRFFQ69G5FAV",
-              "provider/a",
-              now - 60 * 60 * 1000,
-              100,
-              20,
-              1,
-            ),
-          ),
-          JSON.stringify(
-            fact(
-              "gen_01ARZ3NDEKTSV4RRFFQ69G5FAW",
-              "provider/b",
-              now - 2 * 24 * 60 * 60 * 1000,
-              10,
-              2,
-              0.1,
-            ),
-          ),
-          JSON.stringify(
-            fact(
-              "gen_01ARZ3NDEKTSV4RRFFQ69G5FAX",
-              "provider/c",
-              now - 10 * 24 * 60 * 60 * 1000,
-              4,
-              1,
-              0.01,
-            ),
-          ),
-        ].join("\n") + "\n",
-        { mode: 0o600 },
-      );
-      writeFileSync(join(fxDir, "usage.lock"), "", { mode: 0o600 });
-
-      session = await TmuxSession.create({
-        cwd: workspace,
-        env: {
-          HOME: home,
-          AI_GATEWAY_API_KEY: undefined,
-          VERCEL_OIDC_TOKEN: undefined,
-          FX_AUTO_UPGRADE: "0",
-        },
-        width: 120,
-        height: 36,
-      });
-      await session.waitForComposer(10_000);
-      await session.sendText("/usage");
-      let pane = await session.waitForText(/137 tokens/, TIMEOUT);
-      expect(pane).toContain("[30 days]");
-
-      await session.sendKeys("Tab");
-      pane = await session.waitForText("[7 days]", TIMEOUT);
-      expect(pane).toMatch(/132 tokens/);
-      await session.sendKeys("Tab");
-      pane = await session.waitForText("[24 hours]", TIMEOUT);
-      expect(pane).toMatch(/120 tokens/);
-      await session.sendKeys("Tab");
-      pane = await session.waitForText("[Session]", TIMEOUT);
-      expect(pane).toMatch(/0 tokens/);
-      expect(pane).toContain("Session activity");
-      await session.sendKeys("BTab");
-      await session.waitForText("[24 hours]", TIMEOUT);
-      await session.sendKeys("Right");
-      await session.waitForText("[7 days]", TIMEOUT);
-
-      await session.sendKeys("Down");
-      pane = await session.waitForText(/❯ provider\/b/, TIMEOUT);
-      await session.sendKeys("Enter");
-      pane = await session.waitForText(/Input 10 · Output 2/, TIMEOUT);
-      expect(pane).toContain("Requests 1");
-      await session.resizeWindow(72, 16);
-      pane = await session.waitForText(/Input 10 · Output 2/, TIMEOUT);
-      expect(pane).toMatch(/❯ provider\/b/);
-      await session.resizeWindow(120, 36);
-      pane = await session.waitForText(/Input 10 · Output 2/, TIMEOUT);
-      expect(pane).toMatch(/❯ provider\/b/);
-
-      appendFileSync(
-        usagePath,
-        JSON.stringify(
-          fact(
-            "gen_01ARZ3NDEKTSV4RRFFQ69G5FAY",
-            "provider/d",
-            now - 500,
-            4,
-            1,
-            0.01,
-          ),
-        ) + "\n",
-      );
-      await session.sendLiteral("R");
-      pane = await session.waitForText(/137 tokens/, TIMEOUT);
-      expect(pane).toMatch(/❯ provider\/b/);
-
-      appendFileSync(usagePath, "{\"broken\":true}\n");
-      await session.sendLiteral("R");
-      pane = await session.waitForText(
-        "Refresh failed · showing previous data",
-        TIMEOUT,
-      );
-      expect(pane).toMatch(/137 tokens/);
-
-      await session.sendKeys("Escape");
-      await session.waitForComposer(5_000);
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
@@ -2647,7 +2480,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
 
       await session.sendText("/help");
-      grid = await waitForHelpMenu(session, 36);
+      grid = await waitForHelpMenu(session, 40);
       expect(grid.join("\n")).toContain("Run /help for commands");
       expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
       expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
@@ -2810,7 +2643,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           VERCEL_OIDC_TOKEN: undefined,
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_MODEL: currentModel,
           FX_AUTO_UPGRADE: "0",
           FX_RECORD: fixture.tapePath,
@@ -2867,7 +2700,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).not.toContain("xAI");
       expect(pane).not.toContain("Z.AI");
       expect(pane).toContain(currentModel);
-      expect(pane).toContain("1M context · 32K output · Fast");
+      expect(pane).toContain("1M context · 32K output · Fast mode");
       expect(pane).toContain("Note: Gateway catalog is authenticated with an API key");
       const headerRow = grid.findIndex((line) => line.includes("Models 4"));
       const firstModelRow = grid.findIndex((line) => line.includes("openai/gpt-5.4"));
@@ -2989,7 +2822,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           VERCEL_OIDC_TOKEN: undefined,
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_MODEL: currentModel,
           FX_AUTO_UPGRADE: "0",
         },
@@ -3097,6 +2930,69 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "model picker revalidates the catalog so a model released mid-session appears without a restart",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const currentModel = "acme/original-model";
+      const releasedModel = "acme/released-model";
+      const catalog = [
+        { id: currentModel, type: "language", released: 100, tags: ["tool-use"] },
+        { id: "acme/second-model", type: "language", released: 90, tags: ["tool-use"] },
+      ];
+      gateway = startFakeGateway([], { models: () => catalog });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-models-refresh-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: currentModel,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 32,
+      });
+      await session.waitForComposer(10_000);
+      const closePicker = async () => {
+        await session!.sendKeys("Escape");
+        await session!.waitForPane((current) => !current.includes("tab provider"), 5_000);
+      };
+
+      await session.sendKeys("C-p");
+      await waitForModelsMenu(session, 2);
+      await closePicker();
+      // Wait out the picker's reopen floor first, so a revalidation from a
+      // slow startup's first open has landed before the baseline is read.
+      await Bun.sleep(5_500);
+      const requestsAfterStartup = gateway.modelRequests.length;
+
+      // The gateway ships a model while fx runs. Opening the picker lists the
+      // cached models and revalidates in the background; the open menu then
+      // picks up the new model.
+      catalog.unshift({ id: releasedModel, type: "language", released: 200, tags: ["tool-use"] });
+      await session.sendKeys("C-p");
+      const grid = await waitForModelsMenu(session, 3);
+      expect(grid.join("\n")).toContain(releasedModel);
+      expect(gateway.modelRequests.length).toBe(requestsAfterStartup + 1);
+
+      // Reopening right away reuses the catalog it just fetched.
+      await closePicker();
+      await session.sendKeys("C-p");
+      await waitForModelsMenu(session, 3);
+      expect(gateway.modelRequests.length).toBe(requestsAfterStartup + 1);
+
+      await closePicker();
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "model inline catalog keeps shared-prefix ids distinguishable at narrow widths",
     async () => {
       const fixture = createModelsMenuFixture();
@@ -3123,7 +3019,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           VERCEL_OIDC_TOKEN: undefined,
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_MODEL: modelIds[0],
           FX_AUTO_UPGRADE: "0",
         },
@@ -3174,7 +3070,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           VERCEL_OIDC_TOKEN: undefined,
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_MODEL: "openai/gpt-4o",
           FX_AUTO_UPGRADE: "0",
         },
@@ -3196,6 +3092,82 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane.split("\n").find((line) => line.startsWith("auto · "))).toBe(`auto · deepseek-v4-pro-0813 · ${fixture.workspace}`);
       expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8")).models.gateway).toBe(selectedModel);
       expect(await session.paneTitle()).toBe(runningBinaryTitle(fixture.workspace));
+      expect(session.isAlive()).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "model completion lists newer model versions first",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      // The Gateway lists models oldest first. The newest models fill the
+      // picker's highlight slots, so the sol models keep the catalog's order.
+      const catalog: Array<[string, number]> = [
+        ["openai/gpt-5.6-sol", 100],
+        ["openai/gpt-5.6-sol-fast", 100],
+        ["openai/gpt-6-sol", 200],
+        ["openai/gpt-6-sol-fast", 200],
+        ["openai/gpt-6.1-sol", 300],
+        ["openai/gpt-6.1-sol-fast", 300],
+        ["openai/gpt-6.1-terra", 400],
+        ["openai/gpt-6.1-terra-fast", 400],
+      ];
+      gateway = startFakeGateway([], {
+        models: catalog.map(([id, released]) => ({
+          id,
+          type: "language",
+          released,
+          tags: ["tool-use"],
+          context_window: 400_000,
+        })),
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-model-order-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: "openai/gpt-6.1-terra",
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 32,
+      });
+      await session.waitForComposer(10_000);
+
+      const solRows = (pane: string) =>
+        pane
+          .split("\n")
+          .filter((line) => !isComposerLine(line))
+          .map((line) => line.trim().split(/\s+/)[0] ?? "")
+          .filter((id) => /^openai\/gpt-[\d.]+-sol/.test(id));
+
+      await session.sendLiteralText("/model sol");
+      const pane = await session.waitForPane((current) => solRows(current).length === 6, 10_000);
+      expect(solRows(pane)).toEqual([
+        "openai/gpt-6.1-sol",
+        "openai/gpt-6.1-sol-fast",
+        "openai/gpt-6-sol",
+        "openai/gpt-6-sol-fast",
+        "openai/gpt-5.6-sol",
+        "openai/gpt-5.6-sol-fast",
+      ]);
+
+      await session.sendKeys("C-u");
+      await session.waitForPane(
+        (current) => hasEmptyComposer(current) && solRows(current).length === 0,
+        5_000,
+      );
       expect(session.isAlive()).toBe(true);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
 
@@ -3246,7 +3218,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
             VERCEL_OIDC_TOKEN: undefined,
             FX_GATEWAY_BASE_URL: gateway.baseUrl,
             FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-            FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
             FX_MODEL: currentModel,
             FX_AUTO_UPGRADE: "0",
           },
@@ -3686,13 +3658,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         height: 36,
       });
 
-      const diagnosticSummary =
-        "skills: 1 discovery issue; some skills may be missing (ctrl+o to view)";
-      await session.waitForText(diagnosticSummary, 10_000);
       await session.waitForComposer(10_000);
-      expect(await session.captureFullScrollback()).not.toContain(
-        "skill discovery warning:",
-      );
       await session.sendKeys("C-o");
       await session.waitForText("skill discovery warning:", 5_000);
       const tracePathPattern = tracePath
@@ -3704,6 +3670,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
       await session.sendKeys("C-o");
       await session.waitForComposer(5_000);
+      const inline = await session.captureFullScrollback();
+      expect(inline).not.toContain("skills:");
+      expect(inline).not.toContain("skill discovery warning:");
       const startupDiagnosticCount = fileMarkerCount(
         tracePath,
         fixture.malformedMarker,
@@ -3754,12 +3723,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
       expect(loadScrollback).not.toContain("1 tool call");
 
-      expect(
-        countOccurrences(
-          await session.captureFullScrollback(),
-          diagnosticSummary,
-        ),
-      ).toBe(1);
+      const finalScrollback = await session.captureFullScrollback();
+      expect(finalScrollback).not.toContain("discovery issue");
+      expect(finalScrollback).not.toContain("skill discovery warning:");
       expect(session.isAlive()).toBe(true);
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -3792,7 +3758,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendLiteralText("/");
-      await session.waitForText("Commands 36", 5_000);
+      await session.waitForText("Commands 40", 5_000);
 
       for (let i = 0; i < 5; i += 1) {
         await session.sendKeys("Down");

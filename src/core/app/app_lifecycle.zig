@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const agent_steps = @import("../config/agent_steps.zig");
+const env_settings = @import("../config/env_settings.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -10,6 +11,7 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const request_recovery = @import("../agent/runtime/request_recovery.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const shared_theme = @import("../shared/theme.zig");
@@ -25,6 +27,7 @@ const transcript_presentation = @import("../output/transcript_presentation.zig")
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const prompt_cache_policy = @import("../config/prompt_cache_policy.zig");
+const program_status = @import("../../ui/terminal/program_status.zig");
 const terminal_diff = @import("../../ui/render_engine/terminal_diff.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 
@@ -38,11 +41,12 @@ pub const ResizeHandler = shell_runtime.ResizeHandler;
 pub const default_permission_mode = config_runtime.default_permission_mode;
 
 /// Compile-time terminal restoration for one async-signal-safe `write(2)` call.
-/// Resets terminal modes and ends with a newline before the next shell prompt.
-const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l";
+/// Resets terminal modes, clears fx's program status, and ends with a newline
+/// before the next shell prompt.
+const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ program_status.clear_sequence;
 const abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[<u\x1b[>4;0m\n";
 const tmux_abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[>4;0m\n";
-const normal_exit_restore_prefix = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l";
+const normal_exit_restore_prefix = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ program_status.clear_sequence;
 const normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[<u\x1b[>4;0m";
 const tmux_normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[>4;0m";
 const alternate_screen_enter = "\x1b[?1049h";
@@ -80,13 +84,93 @@ fn tmuxAbnormalExitHandler(sig: std.posix.SIG) callconv(.c) void {
     abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, sig);
 }
 
+/// SIGHUP and SIGTERM close fx: a closed window, a logout, or a reboot. The
+/// handler only wakes `closerMain`, which saves the model request in flight
+/// outside signal context, marked as a clean close, so the next launch
+/// resumes it without counting a crash (`RequestRecovery.closeActive`,
+/// `tests/tla/recovery/Resume.tla` NoFalseCrashQuestion). It then restores
+/// the terminal and re-raises as the handler did before. Without that
+/// thread, the handler restores and re-raises itself. A terminal that hangs
+/// up closes fx the same way (`closeOnHangup`).
+var close_pipe: [2]std.posix.fd_t = .{ -1, -1 };
+var close_signal: std.atomic.Value(i32) = .init(0);
+var closer_tmux = false;
+var closer_started = false;
+
+/// Must remain async-signal-safe: one atomic exchange and one `write(2)`.
+fn closeSignalHandler(sig: std.posix.SIG) callconv(.c) void {
+    if (close_signal.cmpxchgStrong(0, @intCast(@backingInt(sig)), .seq_cst, .seq_cst) != null) return;
+    const byte = [1]u8{1};
+    _ = std.c.write(close_pipe[1], &byte, 1);
+}
+
+fn closerMain() void {
+    var byte: [1]u8 = undefined;
+    while (true) {
+        const read = std.c.read(close_pipe[0], &byte, 1);
+        if (read == 1) break;
+        if (read < 0 and std.posix.errno(read) == .INTR) continue;
+        return;
+    }
+    const sig: std.posix.SIG = @fromBackingInt(@intCast(close_signal.load(.seq_cst)));
+    const saved = request_recovery.RequestRecovery.closeActive();
+    debug_trace.logf("app", "event=closing signal={d} records_saved={d}", .{ close_signal.load(.seq_cst), saved });
+    if (closer_tmux) {
+        abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, sig);
+    } else {
+        abnormalExitHandlerWithRestore(abnormal_exit_restore, sig);
+    }
+}
+
+/// A terminal that hangs up is a closed window too, and fx often sees the
+/// hang-up before SIGHUP. With a turn running, fx closes here as `closerMain`
+/// does: it saves the request in flight marked clean and ends by SIGHUP, so
+/// the turn stays open and the next launch resumes it
+/// (`tests/tla/recovery/Resume.tla` Close). A graceful shutdown would cancel
+/// the turn as Esc does, and nothing would send it again. Returns only when
+/// no turn is running.
+pub fn closeOnHangup(turn_running: bool) void {
+    if (!turn_running) return;
+    const saved = request_recovery.RequestRecovery.closeActive();
+    debug_trace.logf("app", "event=closing cause=hangup records_saved={d} turn=left_open", .{saved});
+    if (io_mod.getenv("TMUX") != null) {
+        abnormalExitHandlerWithRestore(tmux_abnormal_exit_restore, std.posix.SIG.HUP);
+    } else {
+        abnormalExitHandlerWithRestore(abnormal_exit_restore, std.posix.SIG.HUP);
+    }
+    // SIGHUP is blocked in this thread: end at once, with the status it
+    // gives, as a death by SIGHUP would.
+    std.c._exit(128 + @as(c_int, @intCast(@backingInt(std.posix.SIG.HUP))));
+}
+
+/// Starts the closer once per process. False when it cannot run.
+fn startCloser(tmux: bool) bool {
+    if (closer_started) return true;
+    // Close-on-exec, so the commands and servers fx starts do not inherit it.
+    close_pipe = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return false;
+    closer_tmux = tmux;
+    const thread = std.Thread.spawn(.{}, closerMain, .{}) catch |err| {
+        debug_trace.logf("app", "closer unavailable err={s}", .{@errorName(err)});
+        _ = std.c.close(close_pipe[0]);
+        _ = std.c.close(close_pipe[1]);
+        close_pipe = .{ -1, -1 };
+        return false;
+    };
+    thread.detach();
+    closer_started = true;
+    return true;
+}
+
 /// Install handlers for SIGTERM and SIGHUP so an externally-terminated
-/// fx restores terminal state before dying. SIGINT is not included
-/// because raw mode disables terminal-generated SIGINT.
+/// fx saves the request in flight and restores terminal state before dying.
+/// SIGINT is not included because raw mode disables terminal-generated
+/// SIGINT.
 pub fn installAbnormalExitHandlers(tmux: ?[]const u8) void {
     if (!shell_runtime.supports_resize_signal) return;
 
-    const handler: std.posix.Sigaction.handler_fn = if (tmux == null)
+    const handler: std.posix.Sigaction.handler_fn = if (startCloser(tmux != null))
+        closeSignalHandler
+    else if (tmux == null)
         abnormalExitHandler
     else
         tmuxAbnormalExitHandler;
@@ -174,6 +258,8 @@ pub const StartupState = struct {
     statusline_session: bool = true,
     statusline_workspace: bool = true,
     session_title_generation: bool = true,
+    /// Resolved `cache_warming` preference.
+    cache_warming: bool = true,
     notification_turn_end: bool = false,
     notification_attention_required: bool = false,
     notification_max: bool = false,
@@ -342,6 +428,8 @@ pub const StartupStatus = struct {
     selected_model: []const u8,
     owned_selected_model: ?[]u8 = null,
     model_origin: ModelOrigin = .default,
+    /// The reasoning effort a new session starts with, as `StartupState` resolves it.
+    effort: types.ReasoningEffort = .auto,
     ultrafast_mode: bool = false,
     auth: auth_runtime.StatusSnapshot = .{},
     permission_mode: PermissionMode,
@@ -375,6 +463,11 @@ pub const BootstrapConfig = struct {
     terminal_title: host.TerminalTitle,
     footer_rows: u16,
     startup_min_body_rows: u16 = 0,
+    /// The terminal still shows the screen of the fx build this launch
+    /// replaces after an update, and the first frame clears it and draws the
+    /// conversation from the top. Startup leaves that screen where it is
+    /// instead of scrolling it to keep rows free for the welcome.
+    takes_over_screen: bool = false,
     default_model: []const u8,
     default_agent_step_limit: usize,
     secret_store: host.SecretStore,
@@ -412,9 +505,11 @@ pub fn loadStartupStateWithAuthMode(
     default_agent_step_limit: usize,
     auth_mode: credentials.AuthMode,
 ) !StartupState {
-    return loadStartupStateForRun(alloc, transport, secret_store, default_model, default_agent_step_limit, auth_mode, null);
+    return loadStartupStateForRun(alloc, transport, secret_store, default_model, default_agent_step_limit, auth_mode, null, null);
 }
 
+/// `provider_override` is the run's `--provider`; it wins over FX_PROVIDER and
+/// settings and binds configured provider names like the launch flag does.
 /// `model_override` is the run's `--model`. It stands in for a provider without
 /// a saved model; callers still apply it over the selected or resumed model.
 pub fn loadStartupStateForRun(
@@ -424,10 +519,27 @@ pub fn loadStartupStateForRun(
     default_model: []const u8,
     default_agent_step_limit: usize,
     auth_mode: credentials.AuthMode,
+    provider_override: ?model_provider.ProviderId,
     model_override: ?[]const u8,
 ) !StartupState {
+    return loadStartupStateForRunWithOverrides(alloc, transport, secret_store, default_model, default_agent_step_limit, auth_mode, provider_override, model_override, &.{});
+}
+
+/// `loadStartupStateForRun` with one run's `--config` values applied as the top
+/// settings layer (`fx ask --config key=value`).
+pub fn loadStartupStateForRunWithOverrides(
+    alloc: Allocator,
+    transport: oauth_transport.Provider,
+    secret_store: host.SecretStore,
+    default_model: []const u8,
+    default_agent_step_limit: usize,
+    auth_mode: credentials.AuthMode,
+    provider_override: ?model_provider.ProviderId,
+    model_override: ?[]const u8,
+    settings_overrides: []const config_runtime.SettingOverride,
+) !StartupState {
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-    return loadStartupStateFromOwnedWorkspace(alloc, transport, secret_store, workspace_root, default_model, default_agent_step_limit, auth_mode, null, .refresh_if_needed, null, model_override);
+    return loadStartupStateWithKeychainRead(alloc, transport, secret_store, workspace_root, default_model, default_agent_step_limit, auth_mode, null, .refresh_if_needed, provider_override, model_override, .blocking, settings_overrides);
 }
 
 pub fn loadStartupStateWithoutCredentials(alloc: Allocator, default_model: []const u8, default_agent_step_limit: usize) !StartupState {
@@ -509,7 +621,7 @@ pub fn loadInteractiveStartupState(
     model_override: ?[]const u8,
 ) !StartupState {
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-    return loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, secret_store, workspace_root, default_model, default_agent_step_limit, auth_mode, null, .stored, provider_override, model_override, .deferred);
+    return loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, secret_store, workspace_root, default_model, default_agent_step_limit, auth_mode, null, .stored, provider_override, model_override, .deferred, &.{});
 }
 
 pub fn loadStartupStatus(
@@ -571,6 +683,7 @@ pub fn loadStartupStatusWithAuthMode(
         .selected_model = selected_model.value,
         .owned_selected_model = selected_model.owned,
         .model_origin = ModelOrigin.of(settings, configured_selection.provider, run_model),
+        .effort = settings.effort orelse .auto,
         .ultrafast_mode = detailed.ultrafast_mode_env_override orelse (settings.ultrafast_mode orelse false),
         .auth = auth_status,
         .permission_mode = loadPermissionMode(settings.permission_mode),
@@ -645,7 +758,7 @@ fn loadStartupStateFromOwnedWorkspace(
     provider_override: ?model_provider.ProviderId,
     model_override: ?[]const u8,
 ) !StartupState {
-    return loadStartupStateWithKeychainRead(alloc, transport, secret_store, owned_workspace_root, default_model, default_agent_step_limit, auth_mode, profile_home, credential_mode, provider_override, model_override, .blocking);
+    return loadStartupStateWithKeychainRead(alloc, transport, secret_store, owned_workspace_root, default_model, default_agent_step_limit, auth_mode, profile_home, credential_mode, provider_override, model_override, .blocking, &.{});
 }
 
 fn loadStartupStateWithKeychainRead(
@@ -661,6 +774,7 @@ fn loadStartupStateWithKeychainRead(
     provider_override: ?model_provider.ProviderId,
     model_override: ?[]const u8,
     keychain_read: KeychainRead,
+    settings_overrides: []const config_runtime.SettingOverride,
 ) !StartupState {
     var state = StartupState{
         .agent_step_limit = default_agent_step_limit,
@@ -675,6 +789,7 @@ fn loadStartupStateWithKeychainRead(
     else
         try config_runtime.loadMergedSettingsDetailed(alloc, state.workspace_root);
     defer detailed.deinit(alloc);
+    try config_runtime.applySettingOverrides(alloc, &detailed.settings, settings_overrides);
     const settings = &detailed.settings;
     // A malformed process override must never silently fall through to a
     // potentially paid profile preference, regardless of credential mode.
@@ -730,13 +845,12 @@ fn loadStartupStateWithKeychainRead(
     if (hasProcessModelOverride()) state.model_source = .process_override;
     state.config_diagnostics = detailed.diagnostics;
     detailed.diagnostics = &.{};
-    state.prompt_history_enabled = settings.prompt_history_enabled orelse true;
     state.prompt_history_store_allowed = detailed.prompt_history_store_allowed;
     state.credential_source_preference = settings.credential_source;
     if (auth_mode == .local and !state.model_requests_blocked) {
         if (credential_mode) |mode| defer_or_resolve: {
             if (keychain_read == .deferred and mode == .stored and keychainReadDeferrable(
-                builtin.os.tag == .macos,
+                builtin.target.os.tag == .macos,
                 secret_store.isDisabled(),
                 state.provider,
                 settings.credential_source,
@@ -762,10 +876,22 @@ fn loadStartupStateWithKeychainRead(
             state.fx_login_status = resolution.fx_login_status;
         }
     }
+    try resolveSettings(alloc, &state, &detailed);
+
+    return state;
+}
+
+/// Turns merged settings into the values a run uses, defaults and `FX_*`
+/// overrides included. The session and `fx config get` both read settings
+/// through it, so the two can't disagree. Call it with `state.agent_step_limit`
+/// holding the default and `state.model_source` already set.
+pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const config_runtime.DetailedSettings) !void {
+    const settings = &detailed.settings;
+    state.prompt_history_enabled = settings.prompt_history_enabled orelse true;
     state.permission_mode = loadPermissionMode(settings.permission_mode);
     state.yolo_acknowledged = settings.yolo_acknowledged orelse false;
     state.permission_rules = try types.dupePermissionRuleSet(alloc, settings.permission_rules);
-    state.agent_step_limit = loadAgentStepLimit(default_agent_step_limit, settings.max_agent_steps);
+    state.agent_step_limit = loadAgentStepLimit(state.agent_step_limit, settings.max_agent_steps);
     state.max_tool_result_bytes = tool_result_limits.resolveMaxToolResultBytes(settings.max_tool_result_bytes, tool_result_limits.default_max_tool_result_bytes);
     state.auto_compact_percent = compactor.resolvePercent(settings.auto_compact_percent, io_mod.getenv("FX_AUTO_COMPACT_PERCENT"));
     state.auto_compact_warm_percent = compactor.resolveWarmPercent(settings.auto_compact_warm_percent, io_mod.getenv("FX_AUTO_COMPACT_WARM_PERCENT"), state.auto_compact_percent);
@@ -813,14 +939,19 @@ fn loadStartupStateWithKeychainRead(
     state.statusline_session = settings.statusline_session orelse true;
     state.statusline_workspace = settings.statusline_workspace orelse true;
     state.session_title_generation = settings.session_titles orelse true;
+    state.cache_warming = settings.cache_warming orelse true;
     const sound_override = soundEnvOverride();
     const sound_on_override: ?bool = if (sound_override) |level| level != .off else null;
     const max_override: ?bool = if (sound_override) |level| level == .max else null;
     state.notification_turn_end = sound_on_override orelse settings.notification_turn_end orelse notification_sound.default_enabled;
     state.notification_attention_required = sound_on_override orelse settings.notification_attention_required orelse notification_sound.default_enabled;
     state.notification_max = max_override orelse settings.notification_max orelse false;
+}
 
-    return state;
+/// `FX_THEME`, which beats the `theme` setting. An empty value counts as unset.
+pub fn themeEnvOverride() ?[]const u8 {
+    const value = io_mod.getenv("FX_THEME") orelse return null;
+    return if (value.len > 0) value else null;
 }
 
 const StartupFastMode = struct {
@@ -905,9 +1036,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !StartupState {
     // builtin variant and skip the OSC 11 probe; any other value names a theme
     // file under ~/.fx/themes.
     var configured_theme: ?[]const u8 = state.theme;
-    if (io_mod.getenv("FX_THEME")) |value| {
-        if (value.len > 0) configured_theme = value;
-    }
+    if (themeEnvOverride()) |value| configured_theme = value;
     if (if (configured_theme) |value| shared_theme.classifyValue(value) else null) |choice| {
         switch (choice) {
             .pin_light, .pin_dark => {
@@ -952,7 +1081,12 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !StartupState {
         break :blk row;
     };
     var launch_start_row = start_row;
-    const effective_startup_min_body_rows = try prepareStartupViewport(
+    const effective_startup_min_body_rows = if (cfg.takes_over_screen) kept: {
+        // Scrolling here would move the old screen up until the first frame
+        // clears it.
+        debug_trace.logf("render", "launch_scrollback_push skipped start_row={d} reason=first_frame_clears_terminal", .{start_row});
+        break :kept cfg.startup_min_body_rows;
+    } else try prepareStartupViewport(
         cfg.shell,
         cfg.metrics,
         &launch_start_row,
@@ -1089,7 +1223,7 @@ pub fn writeLastShutdownReport(alloc: Allocator, trace: *const ShutdownStageTrac
 }
 
 fn writeLastShutdownReportInner(alloc: Allocator, trace: *const ShutdownStageTrace) !void {
-    const home = io_mod.getenv("HOME") orelse return;
+    const home = io_mod.homeDir() orelse return;
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -1108,10 +1242,10 @@ fn writeLastShutdownReportInner(alloc: Allocator, trace: *const ShutdownStageTra
     try out.writer.writeAll("]}");
 
     var home_dir = io_mod.VerifiedDir{
-        .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), home, .{ .iterate = true }),
+        .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }),
     };
     defer home_dir.close();
-    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDir(&home_dir, profile_paths.root_dir_name);
+    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDir(&home_dir, profile_paths.rootName());
     defer fx_dir.close();
     var diagnostics = try io_mod.openOrCreateVerifiedPrivateDir(&fx_dir, profile_paths.diagnostics_dir_name);
     defer diagnostics.close();
@@ -1126,7 +1260,7 @@ fn writeLastShutdownReportInner(alloc: Allocator, trace: *const ShutdownStageTra
 /// Reads the persisted shutdown breakdown for the /trace report. Returns the
 /// owned file contents; caller frees. Missing or unreadable file is null.
 pub fn readLastShutdownReport(alloc: Allocator) ?[]u8 {
-    const home = io_mod.getenv("HOME") orelse return null;
+    const home = io_mod.homeDir() orelse return null;
     const path = profile_paths.lastShutdownReportPath(alloc, home) catch return null;
     defer alloc.free(path);
     var file = std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{}) catch return null;
@@ -1206,6 +1340,7 @@ fn resumeTerminalAfterJobControl(
     try terminal.captureOriginalTermios();
     try terminal.enableRawMode();
     try enableInteractiveTerminalModes(shell, metrics);
+    debug_trace.logf("app", "event=job_control_resume_redraw dropped=terminal_screen_and_scrollback reason=resumed_after_suspend", .{});
     try shell.requestTerminalReset(metrics);
     shell.render_requests.request(.first_frame);
 }
@@ -1558,6 +1693,59 @@ fn loadPermissionMode(configured: ?PermissionMode) PermissionMode {
     return config_runtime.parsePermissionMode(mode) orelse fallback;
 }
 
+/// The permission mode startup would load now, including `FX_PERMISSION_MODE`.
+/// Long-running hosts read it when a session starts, so a mode saved by
+/// another fx process since startup applies. `home_dir` defaults to `HOME`.
+pub fn loadSavedPermissionMode(alloc: Allocator, home_dir: ?[]const u8, workspace_root: []const u8) !PermissionMode {
+    var paths = if (home_dir) |home|
+        try config_runtime.discoverPathsFromHome(alloc, home, workspace_root)
+    else
+        try config_runtime.discoverPaths(alloc, workspace_root);
+    defer paths.deinit(alloc);
+    var settings = try config_runtime.loadStartupStatusSettingsFromPaths(alloc, paths);
+    defer settings.deinit(alloc);
+    return loadPermissionMode(settings.permission_mode);
+}
+
+test "loadSavedPermissionMode reads the mode saved after startup" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    var env = try TestEnv.install(alloc, &.{.{ .key = "HOME", .value = home_root }});
+    defer env.deinit();
+    try std.testing.expectEqual(default_permission_mode, try loadSavedPermissionMode(alloc, null, workspace_root));
+
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"permission_mode\":\"ask\"}\n");
+    try std.testing.expectEqual(PermissionMode.ask, try loadSavedPermissionMode(alloc, null, workspace_root));
+
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"permission_mode\":\"yolo\"}\n");
+    try std.testing.expectEqual(PermissionMode.yolo, try loadSavedPermissionMode(alloc, home_root, workspace_root));
+}
+
+test "loadSavedPermissionMode keeps the FX_PERMISSION_MODE override" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"permission_mode\":\"yolo\"}\n");
+
+    var env = try TestEnv.install(alloc, &.{
+        .{ .key = "HOME", .value = home_root },
+        .{ .key = "FX_PERMISSION_MODE", .value = "ask" },
+    });
+    defer env.deinit();
+    try std.testing.expectEqual(PermissionMode.ask, try loadSavedPermissionMode(alloc, null, home_root));
+}
+
 fn loadAgentStepLimit(fallback: usize, configured: ?usize) usize {
     return agent_steps.resolveMaxAgentStepsWithOverride(
         configured,
@@ -1709,35 +1897,14 @@ fn loadStartupStatusModel(alloc: Allocator, default_model: []const u8, configure
 }
 
 fn credentialOnboardingDisabled() bool {
-    const value = io_mod.getenv("FX_SKIP_ONBOARDING") orelse return false;
+    const value = io_mod.getenv("FX_TEST_SKIP_ONBOARDING") orelse return false;
     const trimmed = std.mem.trim(u8, value, " \t\r\n");
     if (trimmed.len == 0) return false;
     return !std.mem.eql(u8, trimmed, "0") and !std.ascii.eqlIgnoreCase(trimmed, "false");
 }
 
-const SoundEnvLevel = enum { off, on, max };
-
-fn soundEnvOverride() ?SoundEnvLevel {
-    const value = io_mod.getenv("FX_SOUND") orelse return null;
-    const trimmed = std.mem.trim(u8, value, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    if (std.ascii.eqlIgnoreCase(trimmed, "max")) return .max;
-    const off = std.mem.eql(u8, trimmed, "0") or
-        std.ascii.eqlIgnoreCase(trimmed, "false") or
-        std.ascii.eqlIgnoreCase(trimmed, "off");
-    return if (off) .off else .on;
-}
-
-var stable_test_environ: ?*std.process.Environ.Map = null;
-
-fn stableEmptyTestEnviron() !*const std.process.Environ.Map {
-    if (stable_test_environ) |map| return map;
-
-    const alloc = std.heap.page_allocator;
-    const map = try alloc.create(std.process.Environ.Map);
-    map.* = std.process.Environ.Map.init(alloc);
-    stable_test_environ = map;
-    return map;
+fn soundEnvOverride() ?env_settings.SoundPreset {
+    return env_settings.soundPreset(io_mod.getenv("FX_SOUND") orelse return null);
 }
 
 const EnvEntry = struct {
@@ -1750,8 +1917,6 @@ const TestEnv = struct {
     map: std.process.Environ.Map,
 
     fn install(alloc: Allocator, entries: []const EnvEntry) !*TestEnv {
-        _ = try stableEmptyTestEnviron();
-
         const self = try alloc.create(TestEnv);
         errdefer alloc.destroy(self);
 
@@ -1770,9 +1935,7 @@ const TestEnv = struct {
     }
 
     fn deinit(self: *TestEnv) void {
-        if (stable_test_environ) |map| {
-            io_mod.setEnvironMap(map);
-        }
+        io_mod.resetEnvironForTest();
         self.map.deinit();
         const alloc = self.alloc;
         alloc.destroy(self);
@@ -2282,18 +2445,29 @@ test "full transcript drift recovery is explicit and scoped to lifecycle" {
 
 test "abnormal exit restoration leaves the alternate screen" {
     try std.testing.expect(std.mem.startsWith(u8, abnormal_exit_restore, "\x1b[?2026l"));
-    try std.testing.expect(std.mem.indexOf(u8, abnormal_exit_restore, "\x1b[?2026l").? <
-        std.mem.indexOf(u8, abnormal_exit_restore, ui_terminal.alternate_screen_leave_sequence).?);
+    try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?2026l").? <
+        std.mem.find(u8, abnormal_exit_restore, ui_terminal.alternate_screen_leave_sequence).?);
     try std.testing.expect(std.mem.startsWith(
         u8,
         normal_exit_restore,
         ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l",
     ));
-    try std.testing.expect(std.mem.indexOf(u8, abnormal_exit_restore, "\x1b[?1000l") != null);
-    try std.testing.expect(std.mem.indexOf(u8, abnormal_exit_restore, "\x1b[?1006l") != null);
-    try std.testing.expect(std.mem.indexOf(u8, abnormal_exit_restore, "\x1b[?1049l") != null);
-    try std.testing.expect(std.mem.indexOf(u8, abnormal_exit_restore, "\x1b[?2031l") != null);
-    try std.testing.expect(std.mem.indexOf(u8, normal_exit_restore, "\x1b[?2031l") != null);
+    try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?1000l") != null);
+    try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?1006l") != null);
+    try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?1049l") != null);
+    try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?2031l") != null);
+    try std.testing.expect(std.mem.find(u8, normal_exit_restore, "\x1b[?2031l") != null);
+}
+
+test "exit and suspend restoration clear the program status record" {
+    for ([_][]const u8{
+        normal_exit_restore,
+        tmux_normal_exit_restore,
+        abnormal_exit_restore,
+        tmux_abnormal_exit_restore,
+    }) |restore| {
+        try std.testing.expect(std.mem.find(u8, restore, program_status.clear_sequence) != null);
+    }
 }
 
 test "terminal keyboard stack restore stays paired with enable policy" {
@@ -2444,10 +2618,10 @@ test "shutdown cleanup erases from footer frame top after frame commit" {
 }
 
 test "startup credential modes select a refresh policy, never a narrower source set" {
-    const modes = std.meta.fields(CredentialLoadMode);
+    const modes = @typeInfo(CredentialLoadMode).@"enum".field_names;
     try std.testing.expectEqual(@as(usize, 2), modes.len);
-    try std.testing.expectEqualStrings("stored", modes[0].name);
-    try std.testing.expectEqualStrings("refresh_if_needed", modes[1].name);
+    try std.testing.expectEqualStrings("stored", modes[0]);
+    try std.testing.expectEqualStrings("refresh_if_needed", modes[1]);
 }
 
 test "loadStartupState applies core env overrides" {
@@ -2495,8 +2669,7 @@ test "ultrafast startup separates profile preferences from process overrides" {
     defer alloc.free(profile_off_root);
     const profile_on_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "profile-on");
     defer alloc.free(profile_on_root);
-    const settings = try std.fmt.allocPrint(
-        alloc,
+    const settings = try alloc.print(
         "{{\"workspaces\":{{\"{s}\":{{\"ultrafast_mode\":false}},\"{s}\":{{\"ultrafast_mode\":true}}}}}}\n",
         .{ profile_off_root, profile_on_root },
     );
@@ -2577,8 +2750,7 @@ test "loadStartupState defaults fast mode off and requires bound explicit prefer
     const codex_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "codex");
     defer std.testing.allocator.free(codex_root);
 
-    const fixture = try std.fmt.allocPrint(
-        std.testing.allocator,
+    const fixture = try std.testing.allocator.print(
         "{{\"workspaces\":{{\"{s}\":{{\"model\":\"openai/gpt-5\"}},\"{s}\":{{\"fast_mode\":false}},\"{s}\":{{\"model\":\"zai/glm-5.3\",\"fast_mode\":true}},\"{s}\":{{\"model\":\"provider/fast-toggle\",\"fast_mode\":true,\"fast_mode_model_bound\":true}},\"{s}\":{{\"provider\":\"codex\",\"codex_model\":\"gpt-5.4-mini\"}}}}}}\n",
         .{ configured_root, disabled_root, legacy_fast_root, bound_fast_root, codex_root },
     );
@@ -2641,8 +2813,7 @@ test "loadStartupState resolves startup scrollback default and explicit false" {
     const disabled_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "disabled");
     defer std.testing.allocator.free(disabled_root);
 
-    const fixture = try std.fmt.allocPrint(
-        std.testing.allocator,
+    const fixture = try std.testing.allocator.print(
         "{{\"workspaces\":{{\"{s}\":{{\"startup_scrollback\":false}}}}}}\n",
         .{disabled_root},
     );
@@ -2787,7 +2958,7 @@ test "loadStartupState diagnoses the retired fuzzy skill setting" {
 
 test "credential onboarding can be skipped independently from Keychain" {
     var env = try TestEnv.install(std.testing.allocator, &.{
-        .{ .key = "FX_SKIP_ONBOARDING", .value = "1" },
+        .{ .key = "FX_TEST_SKIP_ONBOARDING", .value = "1" },
         .{ .key = "FX_DISABLE_KEYCHAIN", .value = "1" },
     });
     defer env.deinit();
@@ -2835,10 +3006,10 @@ test "interactive launch leaves a Keychain credential unresolved for the caller"
     var keychain_store = host.unavailable_secret_store;
     keychain_store.is_disabled_fn = keychainEnabledForTest;
     for ([_]KeychainRead{ .blocking, .deferred }) |keychain_read| {
-        var state = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, keychain_store, try alloc.dupe(u8, workspace_root), "default/model", 25, .local, null, .stored, null, null, keychain_read);
+        var state = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, keychain_store, try alloc.dupe(u8, workspace_root), "default/model", 25, .local, null, .stored, null, null, keychain_read, &.{});
         defer state.deinit(alloc);
         try std.testing.expect(state.credential == null);
-        if (keychain_read == .deferred and builtin.os.tag == .macos) {
+        if (keychain_read == .deferred and builtin.target.os.tag == .macos) {
             const request = state.deferred_credential orelse return error.TestExpectedDeferredCredential;
             try std.testing.expectEqual(model_provider.ProviderId.gateway, request.provider);
             try std.testing.expectEqual(@as(?credentials.Source, .fx_login), request.preferred);

@@ -26,10 +26,7 @@ pub const ToolCallValidationResult = runtime_tool_contracts.ToolCallValidationRe
 pub const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
 pub const TurnProgress = runtime_deps.TurnProgress;
 pub const TextEmission = runtime_deps.TextEmission;
-pub const ParentTurnDeliveryAck = runtime_deps.ParentTurnDeliveryAck;
-pub const PreparedParentTurnContext = runtime_deps.PreparedParentTurnContext;
-pub const RouteRecoveryDecision = runtime_deps.RouteRecoveryDecision;
-pub const RouteRecoveryRequest = runtime_deps.RouteRecoveryRequest;
+pub const OutOfCreditsChoice = runtime_deps.OutOfCreditsChoice;
 pub const CredentialRefreshMode = runtime_deps.CredentialRefreshMode;
 pub const SemanticPresentationSink = runtime_assistant_stream.SemanticPresentationSink;
 pub const LifecycleContext = runtime_lifecycle.LifecycleContext;
@@ -47,6 +44,8 @@ pub const classifyProviderExecutedResultStatus = runtime_execution_memory.classi
 pub const normalizeAssistantTextForDisplay = runtime_assistant_stream.normalizeAssistantTextForDisplay;
 
 test {
+    _ = @import("runtime/observation.zig");
+    _ = @import("runtime/gateway_step.zig");
     _ = @import("stream_provider.zig");
     _ = @import("../compactor/compactor.zig");
     _ = @import("runtime/parallel_execution.zig");
@@ -54,7 +53,15 @@ test {
     _ = @import("runtime/tests/tool_flow.zig");
     _ = @import("runtime/tests/interruption_flow.zig");
     _ = @import("runtime/tests/finalization_flow.zig");
+    _ = @import("runtime/agent.zig");
+    _ = @import("runtime/cache_warming.zig");
+    _ = @import("runtime/cache_warmer.zig");
+    _ = @import("runtime/finalization.zig");
+    _ = @import("runtime/model_call_record.zig");
     _ = @import("runtime/orchestrator.zig");
+    _ = @import("runtime/resend_strategy.zig");
+    _ = @import("runtime/request_recovery.zig");
+    _ = @import("runtime/request_image_budget.zig");
     _ = @import("runtime/text_completion.zig");
     _ = @import("runtime/vision_contracts.zig");
 }

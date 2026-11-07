@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -15,7 +14,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EVAL_MODEL, HAS_API_KEY, runFx } from "../evals/eval-helpers";
 import { pngPixelSize, solidPng } from "./fixtures/image-encoding";
-import { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
+import { sessionDir } from "./saved-sessions";
+import { confirmationReplay, fakeGatewayHeldDecision, fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 
 const TIMEOUT = 20_000;
 const MODEL = "openai/gpt-5";
@@ -174,6 +174,8 @@ function startFakeGateway(
 ) {
   const requests: GatewayRequest[] = [];
   const classifierRequests: GatewayRequest[] = [];
+  const confirmationRequests: GatewayRequest[] = [];
+  const confirmations = confirmationReplay();
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
@@ -186,8 +188,15 @@ function startFakeGateway(
       if (req.method !== "POST") return new Response("not found", { status: 404 });
       const body = await req.text();
       if (body.includes("\"permission_decision\"")) {
+        const confirmation = confirmations.replay(body);
+        if (confirmation) {
+          confirmationRequests.push({ body });
+          return confirmation;
+        }
         classifierRequests.push({ body });
-        return permissionDecision(options.classifierDecision);
+        return confirmations.record(body, options.classifierDecision === "caution"
+          ? fakeGatewayHeldDecision()(body)
+          : permissionDecision(options.classifierDecision));
       }
       if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayTitleDefault();
       requests.push({ body });
@@ -204,6 +213,7 @@ function startFakeGateway(
     chatUrl: `http://127.0.0.1:${server.port}/v4/ai/language-model`,
     requests,
     classifierRequests,
+    confirmationRequests,
     remainingResponseCount() {
       return responses.length;
     },
@@ -238,13 +248,12 @@ function gatewayEnv(
 ) {
   return {
     HOME: home,
-    FX_PROVIDER: "gateway",
     AI_GATEWAY_API_KEY: "fake-file-paths-key",
     VERCEL_OIDC_TOKEN: undefined,
     FX_GATEWAY_BASE_URL: gateway.baseUrl,
     FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-    FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl,
-    FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
     FX_MODEL: MODEL,
     FX_AUTO_UPGRADE: "0",
     ...extra,
@@ -312,6 +321,7 @@ async function runTerminalToolScenario(args: {
   name: string;
   input: object;
   unsetHome?: boolean;
+  home?: string;
   expectedResultRequest: string[];
 }) {
   const gateway = startFakeGateway([
@@ -326,7 +336,7 @@ async function runTerminalToolScenario(args: {
         env: gatewayEnv(
           args.root,
           gateway,
-          args.unsetHome ? undefined : args.root.home,
+          args.unsetHome ? undefined : (args.home ?? args.root.home),
         ),
         timeoutMs: TIMEOUT,
       },
@@ -349,159 +359,28 @@ async function runTerminalToolScenario(args: {
 }
 
 describe("filesystem path handling", () => {
-  for (const scenario of ["search", "missing-index", "old-backend"] as const) {
-    test(`fuzzy_search ${scenario} uses bounded read-only zbed protocol`, async () => {
-      const root = createIsolatedRoot();
-      const backend = join(root.root, "zbed-fixture");
-      const query = "index; $(touch sentinel)";
-      writeFileSync(backend, `#!/bin/sh
-if [ "$1" = help ]; then
-  printf '%s\\n' '${scenario === "old-backend" ? "old search CLI" : "zbed-search-readonly-v1"}'
-  exit 0
-fi
-[ "$1" = search-readonly ] || exit 9
-[ "$#" -eq 8 ] || exit 10
-printf 'literal query=%s\\n' "$2"
-printf '%s\\n' 'src/example.zig:7 token refresh implementation'
-touch backend-searched
-`);
-      chmodSync(backend, 0o700);
-      if (scenario !== "missing-index") {
-        mkdirSync(join(root.workspace, ".zbed"));
-        writeFileSync(join(root.workspace, ".zbed", "index.bin"), "fixture index");
-      }
-      const gateway = startFakeGateway([
-        toolCall("fuzzy_fixture", "fuzzy_search", { query, limit: 7 }),
-        (body) => {
-          const output = toolResultOutput(body, "fuzzy_fixture");
-          if (scenario === "search") {
-            expect(output).toContain(`literal query=${query}`);
-            expect(output).toContain("src/example.zig:7 token refresh implementation");
-            expect(output).toContain("may be stale");
-          } else if (scenario === "old-backend") {
-            expect(output).toContain("does not advertise zbed-search-readonly-v1");
-          } else {
-            expect(output).toContain("never builds or refreshes one");
-          }
-          return finalText("fuzzy search handled");
-        },
-      ]);
-      try {
-        const result = await runFx(
-          ["ask", "--auto", "--json", "--no-save", "Run the requested semantic search once."],
-          {
-            cwd: root.workspace,
-            env: gatewayEnv(root, gateway, root.home, {
-              FX_ZBED_BIN: backend,
-              FX_ZBED_MODEL_DIR: root.root,
-            }),
-            timeoutMs: TIMEOUT,
-          },
-        );
-        const json = parseFxJson(result);
-        expect(json.tool_calls).toEqual([{ name: "fuzzy_search", status: scenario === "search" ? "success" : "error" }]);
-        expect(gateway.remainingResponseCount()).toBe(0);
-        expect(existsSync(join(root.workspace, "sentinel"))).toBe(false);
-        expect(existsSync(join(root.workspace, "backend-searched"))).toBe(scenario === "search");
-        if (scenario === "missing-index") expect(existsSync(join(root.workspace, ".zbed"))).toBe(false);
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    }, TIMEOUT);
-  }
-
-  test.skipIf(!process.env.FX_E2E_ZBED_BIN || !process.env.FX_E2E_ZBED_MODEL_DIR)(
-    "fuzzy_search real backend finds an indexed concept without changing the index",
-    async () => {
-      const root = createIsolatedRoot();
-      const binary = process.env.FX_E2E_ZBED_BIN!;
-      const model = process.env.FX_E2E_ZBED_MODEL_DIR!;
-      const gateway = startFakeGateway([
-        toolCall("real_fuzzy", "fuzzy_search", { query: "authentication session tokens" }),
-        (body) => {
-          const output = toolResultOutput(body, "real_fuzzy");
-          expect(output).toContain("auth.txt:1");
-          expect(output).toContain("refreshes expired session tokens");
-          return finalText("semantic implementation found");
-        },
-      ]);
-      try {
-        writeFileSync(join(root.workspace, "auth.txt"), "User authentication refreshes expired session tokens.\n");
-        writeFileSync(join(root.workspace, "paint.txt"), "Paint the wall bright yellow with a roller.\n");
-        execFileSync(binary, ["index", root.workspace, "--model-dir", model], { stdio: "pipe" });
-        const indexPath = join(root.workspace, ".zbed", "index.bin");
-        const before = readFileSync(indexPath);
-        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Find the authentication implementation."], {
-          cwd: root.workspace,
-          env: gatewayEnv(root, gateway, root.home, { FX_ZBED_BIN: binary, FX_ZBED_MODEL_DIR: model }),
-          timeoutMs: TIMEOUT,
-        });
-        const json = parseFxJson(result);
-        expect(json.tool_calls).toEqual([{ name: "fuzzy_search", status: "success" }]);
-        expect(json.output).toBe("semantic implementation found");
-        expect(readFileSync(indexPath)).toEqual(before);
-        expect(gateway.remainingResponseCount()).toBe(0);
-        expect(result.stderr).not.toMatch(/panic|abort|error:/i);
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    }, TIMEOUT,
-  );
-
-  test("shell search rewrite keeps hidden and ignored text matches", async () => {
-    const root = createIsolatedRoot();
-    const gateway = startFakeGateway([
-      toolCall("search_rewrite", "shell", { request: {
-        action: "run",
-        command: "grep -ranFH needle .",
-        profile: "clean",
-        yield_time_ms: 1000,
-      } }),
-      (body) => {
-        const output = toolResultOutput(body, "search_rewrite");
-        expect(output).toContain("./visible.txt:1:needle visible");
-        expect(output).toContain("./.hidden.txt:1:needle hidden");
-        expect(output).toContain("./ignored.txt:1:needle ignored");
-        return finalText("search verified");
-      },
-    ]);
-    try {
-      writeFileSync(join(root.workspace, "visible.txt"), "needle visible\n");
-      writeFileSync(join(root.workspace, ".hidden.txt"), "needle hidden\n");
-      writeFileSync(join(root.workspace, "ignored.txt"), "needle ignored\n");
-      writeFileSync(join(root.workspace, ".ignore"), "ignored.txt\n");
-      const result = await runFx(
-        ["ask", "--yolo", "--json", "--no-save", "Search the fixture once."],
-        {
-          cwd: root.workspace,
-          env: gatewayEnv(root, gateway, root.home),
-          timeoutMs: TIMEOUT,
-        },
-      );
-      const json = parseFxJson(result);
-      expect(json.tool_calls).toEqual([expect.objectContaining({
-        name: "shell", status: "success",
-        command_result: expect.objectContaining({
-          command: expect.stringContaining("command rg --no-config"),
-          exit_code: 0,
-        }),
-      })]);
-      expect(json.output).toBe("search verified");
-      expect(gateway.remainingResponseCount()).toBe(0);
-      expect(result.stderr).not.toMatch(/panic|abort|error:/i);
-    } finally {
-      gateway.stop();
-      rmSync(root.root, { recursive: true, force: true });
-    }
-  }, TIMEOUT);
-
-  for (const supportsImages of [true, false]) {
+  const readImageCases = [
+    {
+      name: "read_file attaches a workspace image inline for a vision model",
+      modelTags: ["tool-use", "vision", "file-input"],
+      inline: true,
+    },
+    {
+      // The catalog lists the default model, spacexai/grok-4.7, with vision
+      // and without file-input, which covers documents rather than images.
+      name: "read_file attaches a workspace image inline for a vision model without file input",
+      modelTags: ["reasoning", "tool-use", "implicit-caching", "vision", "structured-output"],
+      inline: true,
+    },
+    {
+      name: "read_file image is withheld with guidance for a text-only model",
+      modelTags: ["tool-use"],
+      inline: false,
+    },
+  ];
+  for (const imageCase of readImageCases) {
     test(
-      supportsImages
-        ? "read_file attaches a workspace image inline for a vision model"
-        : "read_file image is withheld with guidance for a text-only model",
+      imageCase.name,
       async () => {
         const root = createIsolatedRoot();
         const pngBase64 =
@@ -511,11 +390,7 @@ touch backend-searched
             toolCall("read_image_1", "read_file", { path: "pixel.png" }),
             finalText("image inspected"),
           ],
-          {
-            modelTags: supportsImages
-              ? ["tool-use", "vision", "file-input"]
-              : ["tool-use"],
-          },
+          { modelTags: imageCase.modelTags },
         );
         try {
           writeFileSync(
@@ -546,7 +421,7 @@ touch backend-searched
             ) as Record<string, unknown> | undefined;
           expect(part).toBeDefined();
           const output = part!.output as Record<string, unknown>;
-          if (supportsImages) {
+          if (imageCase.inline) {
             expect(output.type).toBe("content");
             expect(contentText(output)).toContain("image attached");
             expect(contentText(output)).not.toContain("binary or non-utf8");
@@ -850,8 +725,12 @@ touch backend-searched
       } finally {
         firstGateway.stop();
       }
-      const artifact = join(root.home, ".fx", "sessions", sessionId, "tool-results", handle);
-      expect(existsSync(artifact)).toBe(true);
+      // The stored image is one of the session's blobs; damage it on disk.
+      const blobs = join(sessionDir(root.home, sessionId), "blobs");
+      const stored = readdirSync(blobs).filter((name) => readFileSync(join(blobs, name), "utf8").includes(pngBase64));
+      expect(stored).toHaveLength(1);
+      const artifact = join(blobs, stored[0]!);
+      chmodSync(artifact, 0o600);
       writeFileSync(artifact, "this is not valid stored image json");
 
       const secondGateway = startFakeGateway(
@@ -911,14 +790,6 @@ touch backend-searched
       } finally {
         firstGateway.stop();
       }
-      // The edit snapshots are large, so they live behind a handle and stay
-      // out of the log that resume reads.
-      const events = readFileSync(
-        join(root.home, ".fx", "sessions", sessionId, "events.jsonl"),
-        "utf8",
-      );
-      expect(events).toMatch(/"content_handle":"diff-[0-9a-f]{16}-[0-9a-f]{16}\.json"/);
-      expect(events).not.toContain("PARITY_LINE_001_");
 
       const secondGateway = startFakeGateway([finalText("parity follow-up done")]);
       try {
@@ -1740,6 +1611,38 @@ touch backend-searched
   );
 
   test(
+    "grep_files searches a file larger than 200 KiB by path and by include",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        mkdirSync(join(root.workspace, "src"), { recursive: true });
+        // 3,000 lines of 100 bytes, then the match on line 3,001.
+        writeFileSync(
+          join(root.workspace, "src", "big.txt"),
+          `${"x".repeat(99)}\n`.repeat(3000) + "LARGE_FILE_NEEDLE\n",
+        );
+        const cases = [
+          { id: "grep_large_path_1", input: { pattern: "LARGE_FILE_NEEDLE", path: "src/big.txt" } },
+          { id: "grep_large_include_1", input: { pattern: "LARGE_FILE_NEEDLE", include: "src/*.txt" } },
+        ];
+        for (const scenario of cases) {
+          await runFirstCallToolScenario({
+            root,
+            id: scenario.id,
+            name: "grep_files",
+            input: scenario.input,
+            expectedResultRequest: [],
+            expectedResultOutput: ["big.txt:3001", "LARGE_FILE_NEEDLE"],
+          });
+        }
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "glob pattern cannot escape the separately approved search root",
     async () => {
       const root = createIsolatedRoot();
@@ -1863,6 +1766,31 @@ touch backend-searched
         });
 
         expect(existsSync(literalWorkspacePath)).toBe(false);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "relative HOME is treated like a missing HOME instead of aborting",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        await runTerminalToolScenario({
+          root,
+          id: "read_relative_home_1",
+          name: "read_file",
+          input: { path: "~/fx-path-fixture.txt" },
+          home: "relative/home",
+          expectedResultRequest: ["HomeNotSet"],
+        });
+
+        // Nothing resolves against the workspace: no tilde folder, and no
+        // profile written under the relative path.
+        expect(existsSync(join(root.workspace, "~"))).toBe(false);
+        expect(existsSync(join(root.workspace, "relative"))).toBe(false);
       } finally {
         rmSync(root.root, { recursive: true, force: true });
       }

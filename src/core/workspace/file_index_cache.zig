@@ -164,7 +164,7 @@ fn encodeFile(alloc: Allocator, payload: []const u8) !std.Io.Writer.Allocating {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll(magic);
-    try out.writer.writeByte(@intFromEnum(packed_payload.codec));
+    try out.writer.writeByte(@backingInt(packed_payload.codec));
     var digest: [Sha256.digest_length]u8 = undefined;
     Sha256.hash(payload, &digest, .{});
     try out.writer.writeAll(&digest);
@@ -257,7 +257,7 @@ pub fn saveTo(alloc: Allocator, home: []const u8, roots: []const []const u8, can
         if (written > 0) try writer.writeByte(',');
         try writer.writeAll("{\"path\":");
         try std.json.Stringify.value(candidate.path, .{}, writer);
-        try writer.print(",\"kind\":{d}}}", .{@intFromEnum(candidate.kind)});
+        try writer.print(",\"kind\":{d}}}", .{@backingInt(candidate.kind)});
         written += 1;
         if (payload.written().len > max_bytes) return error.IndexCacheTooLarge;
     }

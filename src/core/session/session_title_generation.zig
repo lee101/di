@@ -1,12 +1,13 @@
 const std = @import("std");
+const observation = @import("../agent/runtime/observation.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const session_display_metadata = @import("session_display_metadata.zig");
-const session_store = @import("session_store.zig");
 const session = @import("session.zig");
 const stream_provider = @import("../agent/stream_provider.zig");
 const gateway_step = @import("../agent/runtime/gateway_step.zig");
 const types = @import("../shared/types.zig");
+const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -17,6 +18,11 @@ pub const max_generated_title_bytes: usize = 60;
 /// Only a bounded excerpt of the first prompt is sent for title generation.
 pub const max_prompt_excerpt_bytes: usize = 2048;
 pub const default_timeout_ms: u32 = 15_000;
+/// How long a turn that has ended still waits for its title before it
+/// cancels the call. The title runs alongside the whole turn, so only a
+/// call slower than the turn waits at all, and a stuck one holds the turn's
+/// end for at most this long instead of `default_timeout_ms`.
+pub const after_turn_grace_ms: u32 = 2_000;
 const max_output_tokens: u32 = 128;
 const content_capture_limit: usize = 4 * 1024;
 
@@ -93,6 +99,7 @@ fn capUtf8(text: []const u8, max_bytes: usize) []const u8 {
 }
 
 pub const Request = struct {
+    observer: ?*observation.Observer = null,
     stream_provider: stream_provider.Provider,
     model: []const u8,
     api_key: []const u8,
@@ -162,6 +169,8 @@ pub fn run(alloc: Allocator, request: Request) !Outcome {
         request.stream_provider,
         alloc,
         .{
+            .observer = request.observer,
+            .purpose = .title,
             .credential = credential,
             .session_id = request.session_id,
             .model = request.model,
@@ -182,11 +191,6 @@ pub fn run(alloc: Allocator, request: Request) !Outcome {
             .cancel_flag = request.cancel_flag,
             .provider_attempt_owner = .transport,
         },
-        // Cosmetic side calls stay out of the session usage ledger: a title
-        // call without generation metadata would otherwise degrade the
-        // session's billing completeness and inflate its token totals.
-        null,
-        alloc,
     ) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (request.cancel_flag.load(.seq_cst)) return .{ .unavailable = .{ .reason = .cancelled } };
@@ -224,6 +228,8 @@ pub const Task = struct {
     /// Terminal state of the attempt, readable once `done` is set.
     pub const Status = enum { pending, generated, unavailable };
 
+    /// Borrowed; a caller installing this must join the task before releasing it.
+    observer: ?*observation.Observer = null,
     thread: ?std.Thread = null,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -245,6 +251,7 @@ pub const Task = struct {
     failure_detail: []const u8 = "",
 
     pub const Init = struct {
+        observer: ?*observation.Observer = null,
         session_id: []const u8,
         model: []const u8,
         prompt_excerpt: []const u8,
@@ -274,6 +281,7 @@ pub const Task = struct {
 
         const task = try alloc.create(Task);
         task.* = .{
+            .observer = init.observer,
             .session_id = session_id,
             .model = model,
             .prompt_excerpt = prompt_excerpt,
@@ -308,6 +316,29 @@ pub const Task = struct {
         self.cancel_requested.store(true, .release);
     }
 
+    /// Joins like `join`, but cancels the call once `owner_cancel` is set or
+    /// `grace_ms` has passed, so a finished or cancelled turn does not wait
+    /// out the title deadline. The session then keeps its derived title.
+    pub fn joinOrCancel(self: *Task, owner_cancel: *const std.atomic.Value(bool), grace_ms: u32) void {
+        const zio = io_mod.getIo();
+        const grace_end = std.Io.Clock.Timestamp.fromNow(zio, .{ .clock = .awake, .raw = .fromMilliseconds(grace_ms) });
+        while (!self.isDone()) {
+            const reason: ?[]const u8 = if (owner_cancel.load(.seq_cst))
+                "turn_cancelled"
+            else if (!std.Io.Clock.Timestamp.now(zio, .awake).compare(.lt, grace_end))
+                "grace_expired"
+            else
+                null;
+            if (reason) |why| {
+                debug_trace.logf("session", "event=title_generation_dropped reason={s} session={s}", .{ why, self.session_id });
+                self.cancel();
+                break;
+            }
+            io_mod.sleep(10 * std.time.ns_per_ms);
+        }
+        self.join();
+    }
+
     /// Cancels, joins, frees every owned copy, and destroys the task.
     pub fn destroy(self: *Task) void {
         self.cancel();
@@ -337,6 +368,7 @@ pub const Task = struct {
         defer self.done.store(true, .release);
         const alloc = std.heap.c_allocator;
         const outcome = run(alloc, .{
+            .observer = self.observer,
             .stream_provider = self.stream_provider,
             .model = self.model,
             .api_key = self.api_key orelse "",
@@ -370,30 +402,6 @@ pub const Task = struct {
     }
 };
 
-/// Installs a generated title only while the session still carries its
-/// automatic title (none persisted yet, or still equal to the locally derived
-/// one). A title the user set with `/rename` never compares equal to the
-/// derived title unless they retyped it, so their title is never overwritten.
-/// Returns true when the generated title was installed.
-pub fn installGeneratedTitle(
-    alloc: Allocator,
-    loaded: *session_store.LoadedWritableSession,
-    history: []const session.HistoryTurn,
-    title: []const u8,
-) !bool {
-    var display = try session_display_metadata.deriveFromHistory(alloc, history);
-    defer display.deinit(alloc);
-    const persisted = try loaded.conversationTitle(alloc);
-    defer if (persisted) |value| alloc.free(value);
-    if (persisted) |value| {
-        if (!display.present or !std.mem.eql(u8, value, display.title)) {
-            debug_trace.logf("session", "event=title_generation_apply result=dropped reason=user_title_present", .{});
-            return false;
-        }
-    }
-    return loaded.renameConversation(alloc, title);
-}
-
 test "shouldGenerate requires an enabled, supported, untitled first submit" {
     const open = Gate{
         .setting_enabled = true,
@@ -420,7 +428,7 @@ test "promptExcerpt trims and bounds usable text" {
     try std.testing.expect(promptExcerpt("/compact") == null);
     try std.testing.expectEqualStrings("/compact extra", promptExcerpt("/compact extra").?);
 
-    const long = "x" ** (max_prompt_excerpt_bytes + 100);
+    const long = text_utils.repeat("x", max_prompt_excerpt_bytes + 100);
     try std.testing.expectEqual(@as(usize, max_prompt_excerpt_bytes), promptExcerpt(long).?.len);
 }
 
@@ -466,7 +474,7 @@ test "sanitizeGeneratedTitle normalizes model output" {
 
 test "sanitizeGeneratedTitle enforces the byte cap on a UTF-8 boundary" {
     const alloc = std.testing.allocator;
-    const long = (try sanitizeGeneratedTitle(alloc, "word " ** 40)).?;
+    const long = (try sanitizeGeneratedTitle(alloc, text_utils.repeat("word ", 40))).?;
     defer alloc.free(long);
     try std.testing.expect(long.len <= max_generated_title_bytes);
     try std.testing.expect(std.unicode.utf8ValidateSlice(long));
@@ -484,12 +492,12 @@ test "sanitizeGeneratedTitle bounds oversized single-line model output" {
     const alloc = std.testing.allocator;
     // A pathological title response can emit several KB on one line; the cap
     // must hold without overrunning the pre-sized strip buffer.
-    const oversized = "x" ** 4096;
+    const oversized = text_utils.repeat("x", 4096);
     const capped = (try sanitizeGeneratedTitle(alloc, oversized)).?;
     defer alloc.free(capped);
     try std.testing.expectEqual(@as(usize, max_generated_title_bytes), capped.len);
 
-    const oversized_with_controls = ("ab\x07" ** 1024) ++ "";
+    const oversized_with_controls = text_utils.repeat("ab\x07", 1024) ++ "";
     const stripped = (try sanitizeGeneratedTitle(alloc, oversized_with_controls)).?;
     defer alloc.free(stripped);
     try std.testing.expect(stripped.len <= max_generated_title_bytes);
@@ -566,7 +574,10 @@ test "run sanitizes provider content into a generated title" {
         }
     };
     var cancelled = std.atomic.Value(bool).init(false);
+    var capture: @import("../agent/runtime/observation_testing.zig").Capture = .{};
+    var observer = capture.observer();
     const outcome = try run(std.testing.allocator, .{
+        .observer = &observer,
         .stream_provider = .{ .stream_fn = Fake.stream },
         .model = "test/title",
         .api_key = "key",
@@ -579,6 +590,9 @@ test "run sanitizes provider content into a generated title" {
     };
     defer std.testing.allocator.free(title);
     try std.testing.expectEqualStrings("Fix the renderer", title);
+    try std.testing.expectEqual(@as(usize, 1), capture.count(.model_start));
+    try std.testing.expectEqual(capture.count(.model_start), capture.count(.model_end));
+    try std.testing.expectEqual(@as(usize, 1), capture.purposes[@backingInt(observation.ModelPurpose.title)]);
 }
 
 test "run treats unsanitizable output as unavailable" {
@@ -656,4 +670,82 @@ test "run honors an already-set cancel flag" {
         },
         .unavailable => |failure| try std.testing.expectEqual(FailureReason.cancelled, failure.reason),
     }
+}
+
+/// Stands in for a gateway that never sends response headers. It returns
+/// once the title call is cancelled, or after a bound, so a regression fails
+/// instead of hanging.
+const HeadWaitProvider = struct {
+    fn stream(_: ?*anyopaque, _: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
+        try request.admission.admit();
+        const started = io_mod.milliTimestamp();
+        while (!request.cancel_flag.load(.seq_cst)) {
+            if (io_mod.milliTimestamp() - started > 5_000) return error.TitleCallNotCancelled;
+            io_mod.sleep(std.time.ns_per_ms);
+        }
+        return error.Cancelled;
+    }
+};
+
+test "joinOrCancel cancels a title call when the turn is cancelled" {
+    const task = try Task.create(.{
+        .session_id = "session-1",
+        .model = "test/title",
+        .prompt_excerpt = "fix the renderer",
+        .api_key = "key",
+        .stream_provider = .{ .stream_fn = HeadWaitProvider.stream },
+    });
+    defer task.destroy();
+    try task.spawn();
+    var turn_cancel = std.atomic.Value(bool).init(true);
+    task.joinOrCancel(&turn_cancel, after_turn_grace_ms);
+    try std.testing.expectEqual(Task.Status.unavailable, task.status);
+    try std.testing.expectEqual(FailureReason.cancelled, task.failure_reason.?);
+}
+
+test "joinOrCancel cancels a title call that outlasts the grace after the turn" {
+    const task = try Task.create(.{
+        .session_id = "session-1",
+        .model = "test/title",
+        .prompt_excerpt = "fix the renderer",
+        .api_key = "key",
+        .stream_provider = .{ .stream_fn = HeadWaitProvider.stream },
+    });
+    defer task.destroy();
+    try task.spawn();
+    var turn_cancel = std.atomic.Value(bool).init(false);
+    const started = io_mod.milliTimestamp();
+    task.joinOrCancel(&turn_cancel, 50);
+    // The call itself would have waited out its 15 s deadline.
+    try std.testing.expect(io_mod.milliTimestamp() - started < 2_000);
+    try std.testing.expectEqual(Task.Status.unavailable, task.status);
+    try std.testing.expectEqual(FailureReason.cancelled, task.failure_reason.?);
+}
+
+test "joinOrCancel keeps a title that answers within the grace" {
+    const Slow = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
+            try request.admission.admit();
+            io_mod.sleep(30 * std.time.ns_per_ms);
+            return .{ .completed = .{ .completion = .{
+                .content = "Fix the renderer",
+                .finish_reason = .stop,
+            }, .ownership = .borrowed } };
+        }
+    };
+    const task = try Task.create(.{
+        .session_id = "session-1",
+        .model = "test/title",
+        .prompt_excerpt = "fix the renderer",
+        .api_key = "key",
+        .stream_provider = .{ .stream_fn = Slow.stream },
+    });
+    defer task.destroy();
+    try task.spawn();
+    var turn_cancel = std.atomic.Value(bool).init(false);
+    task.joinOrCancel(&turn_cancel, after_turn_grace_ms);
+    try std.testing.expectEqual(Task.Status.generated, task.status);
+    const title = task.takeTitle().?;
+    defer std.heap.c_allocator.free(title);
+    try std.testing.expectEqualStrings("Fix the renderer", title);
 }

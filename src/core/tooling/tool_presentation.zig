@@ -5,6 +5,7 @@ const managed_execution = @import("../execution/managed_execution.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const shared_theme = @import("../shared/theme.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const terminal_contracts = @import("../terminal/contracts.zig");
@@ -68,41 +69,60 @@ pub fn subagentAction(
         else => return null,
     } else outer;
     const action = tool_args.optionalStringArg(args, "action") orelse return null;
-    const named = std.mem.eql(u8, action, "message");
-    if (!named and !std.mem.eql(u8, action, "run")) return null;
-    if (state == .feedback and !named) return null;
-    const raw_name = if (named) tool_args.optionalStringArg(args, "agent") orelse return null else "Subagent";
-    const raw_preview = tool_args.optionalStringArg(args, if (named) "message" else "task") orelse return null;
+    // A close names the subagent it removes, with nothing to preview.
+    if (std.mem.eql(u8, action, "close")) {
+        const raw_closed = tool_args.optionalStringArg(args, "agent") orelse return null;
+        const closed = try text_utils.encodeTerminalSafe(scratch, raw_closed, 64);
+        const label = switch (state) {
+            .active, .pending => try alloc.print("closing {s}", .{closed.bytes}),
+            .stopped => |reason| if (std.mem.eql(u8, reason, "Failed"))
+                try alloc.print("couldn't close {s}", .{closed.bytes})
+            else
+                try alloc.print("{s} {s}", .{ reason, closed.bytes }),
+            .identity, .completed, .feedback => try alloc.print("closed {s}", .{closed.bytes}),
+        };
+        errdefer alloc.free(label);
+        return .{ .label = label, .detail = try alloc.dupe(u8, "") };
+    }
+    // Otherwise only a message names a subagent and carries text to preview.
+    if (!std.mem.eql(u8, action, "message")) return null;
+    const raw_name = tool_args.optionalStringArg(args, "agent") orelse return null;
+    const raw_preview = tool_args.optionalStringArg(args, "message") orelse return null;
     const name = try text_utils.encodeTerminalSafe(scratch, raw_name, 64);
     const preview = try subagentPreview(scratch, raw_preview);
     const label = switch (state) {
         .identity => try alloc.dupe(u8, name.bytes),
-        .active => try std.fmt.allocPrint(alloc, "{s} working", .{name.bytes}),
-        .pending => try std.fmt.allocPrint(alloc, "{s} still running", .{name.bytes}),
-        .completed => try std.fmt.allocPrint(alloc, "{s} {s}", .{ name.bytes, if (named) "replied" else "finished" }),
-        .feedback => |delivery| try std.fmt.allocPrint(alloc, "{s} feedback {s}", .{ name.bytes, switch (delivery) {
+        .active => try alloc.print("{s} working", .{name.bytes}),
+        .pending => try alloc.print("{s} still running", .{name.bytes}),
+        // The message returns before the subagent works on it; its reply
+        // arrives later, as a report.
+        .completed => try alloc.print("sent to {s}", .{name.bytes}),
+        .feedback => |delivery| try alloc.print("{s} feedback {s}", .{ name.bytes, switch (delivery) {
             .queued => "queued",
             .applied => "applied",
             .not_applied => "not applied",
         } }),
         .stopped => |reason| if (std.mem.eql(u8, reason, "Failed"))
-            try std.fmt.allocPrint(alloc, "{s} failed", .{name.bytes})
+            try alloc.print("{s} failed", .{name.bytes})
         else if (std.mem.eql(u8, reason, "Busy"))
-            try std.fmt.allocPrint(alloc, "{s} busy; message not sent", .{name.bytes})
+            try alloc.print("{s} busy; message not sent", .{name.bytes})
         else if (std.mem.eql(u8, reason, "Cancelled") or std.mem.eql(u8, reason, "Interrupted"))
-            try std.fmt.allocPrint(alloc, "{s} interrupted", .{name.bytes})
+            try alloc.print("{s} interrupted", .{name.bytes})
         else
-            try std.fmt.allocPrint(alloc, "{s} {s}", .{ reason, name.bytes }),
+            try alloc.print("{s} {s}", .{ reason, name.bytes }),
     };
     errdefer alloc.free(label);
     const detail = if (preview.len == 0)
         try alloc.dupe(u8, "")
     else
-        try std.fmt.allocPrint(alloc, "· {s}", .{preview});
+        try alloc.print("· {s}", .{preview});
     return .{ .label = label, .detail = detail };
 }
 
-fn subagentPreview(alloc: Allocator, raw: []const u8) Allocator.Error![]u8 {
+/// The preview a subagent row shows for `raw`: runs of whitespace, line
+/// breaks included, become one space, made terminal-safe and cut to 120
+/// bytes. Caller owns the result.
+pub fn subagentPreview(alloc: Allocator, raw: []const u8) Allocator.Error![]u8 {
     var buffer: [124]u8 = undefined;
     var len: usize = 0;
     var pending_space = false;
@@ -169,22 +189,24 @@ pub fn subagentFailureLabel(alloc: Allocator, call: ToolCall, output: []const u8
 
 test "subagent pending result does not claim completion" {
     const alloc = std.testing.allocator;
-    const call = ToolCall{ .id = "call", .name = "subagent", .arguments_json = "{\"action\":\"run\",\"task\":\"work\"}" };
+    const call = ToolCall{ .id = "call", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"worker\",\"message\":\"work\"}" };
     const line = (try subagentStatusLine(alloc, call, "{\"ok\":true,\"pending\":true}")).?;
     defer alloc.free(line);
-    try std.testing.expectEqualStrings("Subagent still running · work", line);
+    try std.testing.expectEqualStrings("worker still running · work", line);
     try std.testing.expect((try subagentStatusLine(alloc, call, "{\"ok\":true,\"result\":\"done\"}")) == null);
 }
 
 test "subagent rows project request identity state and bounded safe previews" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { args: []const u8, state: SubagentActionState, label: []const u8, detail: []const u8 }{
-        .{ .args = "{\"request\":{\"action\":\"run\",\"task\":\" Check\\n cancellation\\tcleanup \"}}", .state = .active, .label = "Subagent working", .detail = "· Check cancellation cleanup" },
-        .{ .args = "{\"action\":\"run\",\"task\":\"Check cleanup\"}", .state = .completed, .label = "Subagent finished", .detail = "· Check cleanup" },
-        .{ .args = "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Check replay\",\"instructions\":\"Never display this\"}}", .state = .completed, .label = "reviewer replied", .detail = "· Check replay" },
+        .{ .args = "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\" Check\\n cancellation\\tcleanup \"}}", .state = .active, .label = "reviewer working", .detail = "· Check cancellation cleanup" },
+        .{ .args = "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Check replay\",\"instructions\":\"Never display this\"}}", .state = .completed, .label = "sent to reviewer", .detail = "· Check replay" },
         .{ .args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Check again\"}", .state = .{ .stopped = "Failed" }, .label = "reviewer failed", .detail = "· Check again" },
         .{ .args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Check again\"}", .state = .{ .stopped = "Cancelled" }, .label = "reviewer interrupted", .detail = "· Check again" },
-        .{ .args = "{\"action\":\"run\",\"task\":\"Check again\"}", .state = .{ .stopped = "Denied" }, .label = "Denied Subagent", .detail = "· Check again" },
+        .{ .args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Check again\"}", .state = .{ .stopped = "Denied" }, .label = "Denied reviewer", .detail = "· Check again" },
+        .{ .args = "{\"action\":\"close\",\"agent\":\"tester\"}", .state = .completed, .label = "closed tester", .detail = "" },
+        .{ .args = "{\"action\":\"close\",\"agent\":\"tester\"}", .state = .active, .label = "closing tester", .detail = "" },
+        .{ .args = "{\"action\":\"close\",\"agent\":\"tester\"}", .state = .{ .stopped = "Failed" }, .label = "couldn't close tester", .detail = "" },
     };
     for (cases) |case| {
         const action = (try subagentAction(alloc, .{ .id = "child", .name = "subagent", .arguments_json = case.args }, case.state)).?;
@@ -192,7 +214,7 @@ test "subagent rows project request identity state and bounded safe previews" {
         try std.testing.expectEqualStrings(case.label, action.label);
         try std.testing.expectEqualStrings(case.detail, action.detail);
     }
-    for ([_][]const u8{ "{", "[]", "{\"request\":null}", "{\"action\":\"inspect\"}", "{\"action\":\"message\",\"message\":\"hello\"}" }) |args| {
+    for ([_][]const u8{ "{", "[]", "{\"request\":null}", "{\"action\":\"inspect\"}", "{\"action\":\"message\",\"message\":\"hello\"}", "{\"action\":\"run\",\"task\":\"gone\"}", "{\"action\":\"wait\"}" }) |args| {
         try std.testing.expectEqual(@as(?SubagentAction, null), try subagentAction(alloc, .{ .id = "child", .name = "subagent", .arguments_json = args }, .active));
     }
     const unsafe = (try subagentAction(alloc, .{ .id = "child", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"a\\u001b[2J\",\"message\":\"Check 日本語\\u001b[31m\"}" }, .active)).?;
@@ -200,7 +222,7 @@ test "subagent rows project request identity state and bounded safe previews" {
     try std.testing.expect(text_utils.isTerminalSafe(unsafe.label));
     try std.testing.expect(text_utils.isTerminalSafe(unsafe.detail));
     try std.testing.expect(std.mem.find(u8, unsafe.detail, "日本語") != null);
-    const long = try subagentPreview(alloc, "日本語" ** 100);
+    const long = try subagentPreview(alloc, text_utils.repeat("日本語", 100));
     defer alloc.free(long);
     try std.testing.expect(long.len <= 120);
     try std.testing.expect(text_utils.isTerminalSafe(long));
@@ -239,7 +261,7 @@ test "subagent receipts describe message delivery rather than child completion" 
 pub fn formatSubagentPlainAction(alloc: Allocator, call: ToolCall, state: SubagentActionState) Allocator.Error!?[]u8 {
     const action = try subagentAction(alloc, call, state) orelse return null;
     defer action.deinit(alloc);
-    return try std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ action.label, if (action.detail.len == 0) "" else " ", action.detail });
+    return try alloc.print("{s}{s}{s}", .{ action.label, if (action.detail.len == 0) "" else " ", action.detail });
 }
 
 pub const RunCommandActivity = struct {
@@ -363,7 +385,7 @@ pub fn formatRunCommandPermissionLabel(
         max_run_command_activity_bytes,
     );
     const suffix = try commandApprovalLabelSuffix(scratch, "shell", command);
-    return std.fmt.allocPrint(alloc, "shell.run {s}{s}", .{ encoded.bytes, suffix });
+    return alloc.print("shell.run {s}{s}", .{ encoded.bytes, suffix });
 }
 
 pub fn isAdvertisedDynamicMcpName(registry: tool_dispatch.Registry, name: []const u8, advertised: []const []const u8) bool {
@@ -512,7 +534,7 @@ fn resolveTerminalSessionTargetFromRows(
         max_encoded_bytes -| "session ".len,
     );
     defer encoded.deinit(alloc);
-    return try std.fmt.allocPrint(alloc, "session {s}", .{encoded.bytes});
+    return try alloc.print("session {s}", .{encoded.bytes});
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
@@ -621,6 +643,15 @@ fn formatTerminalDisplayTarget(
     return encoded.bytes;
 }
 
+/// The action label of an MCP tool's row while it runs, and once it ran.
+pub const mcp_running_label = "Running MCP";
+pub const mcp_ran_label = "Ran MCP";
+
+/// A tool row's status line: a bold label, then the value in tool text.
+pub fn formatToolActionValue(alloc: Allocator, label: []const u8, value: []const u8) Allocator.Error![]u8 {
+    return alloc.print("● {s}\x1b[0m {s}{s}\x1b[0m", .{ label, shared_theme.current().tool_stdout_style, value });
+}
+
 /// Borrows the name from the prepared action without replacing resource labels.
 pub fn resolvedSkillName(call: ToolCall, presentation: tool_dispatch.CallPresentation) ?[]const u8 {
     if (presentation.label_arg_kind != .name) return null;
@@ -636,9 +667,8 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     }
     if (file_mutation_contract.isToolName(call.name)) {
         const spec = input.tool_registry.lookup(call.name) orelse
-            return std.fmt.allocPrint(alloc, "Working: {s}", .{call.name});
-        return std.fmt.allocPrint(
-            alloc,
+            return alloc.print("Working: {s}", .{call.name});
+        return alloc.print(
             "{s} {s}",
             .{ spec.action_label, input.display_target orelse spec.label_arg_default },
         );
@@ -647,7 +677,7 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     if (try formatRunCommandActivity(alloc, input.tool_registry, input.workspace_root, call)) |activity| {
         defer alloc.free(activity.detail);
         const action_label = if (activity.compatibility_tool) |tool| tool.action_label else "Running";
-        return std.fmt.allocPrint(alloc, "{s} {s}", .{ action_label, activity.detail });
+        return alloc.print("{s} {s}", .{ action_label, activity.detail });
     }
 
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
@@ -657,26 +687,67 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     const spec = input.tool_registry.lookup(call.name) orelse {
         if (isProviderSearchAlias(call.name)) {
             const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch {
-                return std.fmt.allocPrint(alloc, "Searching web", .{});
+                return alloc.print("Searching web", .{});
             };
-            return std.fmt.allocPrint(alloc, "Searching {s}", .{try formatWebSearchActionDetail(scratch, args)});
+            return alloc.print("Searching {s}", .{try formatWebSearchActionDetail(scratch, args)});
         }
-        if (input.is_available_dynamic_mcp_tool) return std.fmt.allocPrint(alloc, "MCP: {s}", .{call.name});
-        return std.fmt.allocPrint(alloc, "Working: {s}", .{call.name});
+        if (input.is_available_dynamic_mcp_tool) return alloc.print("MCP: {s}", .{call.name});
+        return alloc.print("Working: {s}", .{call.name});
     };
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch {
-        return std.fmt.allocPrint(alloc, "Working: {s}", .{call.name});
+        return alloc.print("Working: {s}", .{call.name});
     };
 
     const presentation = tool_dispatch.presentationForArgs(spec.*, args);
     if (spec.executor_kind == .web_search) {
-        return std.fmt.allocPrint(alloc, "{s} {s}", .{ presentation.action_label, try formatWebSearchActionDetail(scratch, args) });
+        return alloc.print("{s} {s}", .{ presentation.action_label, try formatWebSearchActionDetail(scratch, args) });
     }
     const value = input.display_target orelse
+        call.resolved_display_target orelse
         resolvedSkillName(call, presentation) orelse
         tool_dispatch.presentationLabelValue(presentation, args) orelse
         presentation.label_arg_default;
-    return std.fmt.allocPrint(alloc, "{s} {s}", .{ presentation.action_label, value });
+    return alloc.print("{s} {s}", .{ presentation.action_label, value });
+}
+
+/// Names an earlier call in the row of a later call that reads its saved
+/// output: the command it ran, the path or URL it read, or the name of an MCP
+/// tool. Returns null when the call has none of these, or when its command
+/// cannot be described, so a label never fails the turn that shows it. The
+/// text is terminal-safe. The caller owns the returned allocation.
+pub fn savedOutputSourceLabel(
+    alloc: Allocator,
+    registry: tool_dispatch.Registry,
+    workspace_root: []const u8,
+    call: ToolCall,
+) Allocator.Error!?[]const u8 {
+    const command_activity = formatRunCommandActivity(alloc, registry, workspace_root, call) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (command_activity) |activity| return activity.detail;
+    const spec = registry.lookup(call.name) orelse {
+        if (isProviderSearchAlias(call.name)) return null;
+        return try encodeSourceLabel(alloc, call.name);
+    };
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena(scratch_state);
+    const args = tool_args.parseToolArgsObject(scratch_state.allocator(), call.arguments_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const presentation = tool_dispatch.presentationForArgs(spec.*, args);
+    switch (presentation.label_arg_kind) {
+        .path, .url => {},
+        else => return null,
+    }
+    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return null;
+    return try encodeSourceLabel(alloc, value);
+}
+
+fn encodeSourceLabel(alloc: Allocator, raw: []const u8) ![]const u8 {
+    const encoded = try text_utils.encodeTerminalSafe(alloc, raw, max_run_command_activity_bytes);
+    return encoded.bytes;
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
@@ -686,7 +757,7 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
     const scratch = scratch_state.allocator();
 
     if (try runCommandCompatibilitySource(scratch, registry, call)) |source| {
-        return std.fmt.allocPrint(alloc, "{s} {s}", .{ source.tool.name, source.command });
+        return alloc.print("{s} {s}", .{ source.tool.name, source.command });
     }
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch {
         return try alloc.dupe(u8, call.name);
@@ -698,8 +769,7 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
     }
     const spec = registry.lookup(call.name) orelse return try alloc.dupe(u8, call.name);
     if (file_mutation_contract.isToolName(call.name)) {
-        return std.fmt.allocPrint(
-            alloc,
+        return alloc.print(
             "{s} {s}",
             .{ call.name, spec.label_arg_default },
         );
@@ -709,12 +779,12 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
     if (spec.label_arg_kind == .command) {
         const suffix = try commandApprovalLabelSuffix(scratch, call.name, value);
         if (tool_args.optionalStringArg(args, "cwd")) |cwd| {
-            return std.fmt.allocPrint(alloc, "{s} {s} @ {s}{s}", .{ call.name, value, cwd, suffix });
+            return alloc.print("{s} {s} @ {s}{s}", .{ call.name, value, cwd, suffix });
         }
-        return std.fmt.allocPrint(alloc, "{s} {s}{s}", .{ call.name, value, suffix });
+        return alloc.print("{s} {s}{s}", .{ call.name, value, suffix });
     }
 
-    return std.fmt.allocPrint(alloc, "{s} {s}", .{ call.name, value });
+    return alloc.print("{s} {s}", .{ call.name, value });
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
@@ -733,13 +803,11 @@ pub fn formatWebSearchActionDetail(alloc: Allocator, args: std.json.ObjectMap) !
 pub fn formatWebSearchProgressPlain(alloc: Allocator, progress: types.WebSearchProgress) ![]u8 {
     var query_buf: [160]u8 = undefined;
     return switch (progress) {
-        .query_started => |query| std.fmt.allocPrint(
-            alloc,
+        .query_started => |query| alloc.print(
             "Searching {s}",
             .{text_utils.clippedLabel(&query_buf, query, 120)},
         ),
-        .results_received => |entry| std.fmt.allocPrint(
-            alloc,
+        .results_received => |entry| alloc.print(
             "Found {d} result{s} for {s}",
             .{ entry.result_count, if (entry.result_count == 1) "" else "s", text_utils.clippedLabel(&query_buf, entry.query, 120) },
         ),
@@ -750,8 +818,8 @@ pub fn formatWebSearchProgressPlain(alloc: Allocator, progress: types.WebSearchP
 pub fn formatWebFetchProgressPlain(alloc: Allocator, progress: types.WebFetchProgress) ![]u8 {
     var url_buf: [types.WebFetchCompletion.max_url_len]u8 = undefined;
     return switch (progress) {
-        .fetching => |url| std.fmt.allocPrint(alloc, "Fetching {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
-        .converting => |url| std.fmt.allocPrint(alloc, "Converting {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
+        .fetching => |url| alloc.print("Fetching {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
+        .converting => |url| alloc.print("Converting {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
     };
 }
 
@@ -782,12 +850,12 @@ fn commandApprovalLabelSuffix(alloc: Allocator, tool_name: []const u8, command: 
     const risk_text = if (risk) |note| stripNotePrefix(note) else null;
     if (risk_text) |note| {
         if (safer) |alternative| {
-            return std.fmt.allocPrint(alloc, " (risk: {s}; {s})", .{ note, alternative });
+            return alloc.print(" (risk: {s}; {s})", .{ note, alternative });
         }
-        return std.fmt.allocPrint(alloc, " (risk: {s})", .{note});
+        return alloc.print(" (risk: {s})", .{note});
     }
     if (safer) |alternative| {
-        return std.fmt.allocPrint(alloc, " ({s})", .{alternative});
+        return alloc.print(" ({s})", .{alternative});
     }
     return "";
 }
@@ -1015,9 +1083,8 @@ test "run command activity projects line boundaries without changing other bytes
 
 test "run command detail uses the caller bound without changing activity labels" {
     const alloc = std.testing.allocator;
-    const command = "printf " ++ ("alpha-beta-gamma-delta-" ** 8);
-    const arguments_json = try std.fmt.allocPrint(
-        alloc,
+    const command = "printf " ++ text_utils.repeat("alpha-beta-gamma-delta-", 8);
+    const arguments_json = try alloc.print(
         "{{\"command\":{f}}}",
         .{std.json.fmt(command, .{})},
     );
@@ -1047,7 +1114,7 @@ test "run command detail uses the caller bound without changing activity labels"
     try std.testing.expect(activity.detail.len <= max_run_command_activity_bytes);
     try std.testing.expect(std.mem.endsWith(u8, activity.detail, "..."));
 
-    const hidden_workspace_path = "printf " ++ ("prefix-" ** 20) ++ " /Users/example/workspace/file";
+    const hidden_workspace_path = "printf " ++ text_utils.repeat("prefix-", 20) ++ " /Users/example/workspace/file";
     try std.testing.expectEqual(
         @as(?[]u8, null),
         try formatRunCommandDetailBounded(
@@ -1140,7 +1207,7 @@ test "run command activity hides only a leading no-op current directory prefix" 
     };
 
     for (cases) |case| {
-        const arguments_json = try std.fmt.allocPrint(alloc, "{{\"command\":{f}}}", .{std.json.fmt(case.command, .{})});
+        const arguments_json = try alloc.print("{{\"command\":{f}}}", .{std.json.fmt(case.command, .{})});
         defer alloc.free(arguments_json);
         const activity = (try formatRunCommandActivity(alloc, test_tool_registry, "", .{
             .id = "current_directory_command",
@@ -1177,7 +1244,7 @@ test "tool presentation formats bounded web search action detail" {
 
 test "tool presentation bounds a large multiline run command activity" {
     const alloc = std.testing.allocator;
-    const arguments_json = "{\"command\":\"" ++ ("é\\r\\n" ** 20_000) ++ "\"}";
+    const arguments_json = "{\"command\":\"" ++ text_utils.repeat("é\\r\\n", 20_000) ++ "\"}";
     const label = try formatPlainAction(alloc, .{
         .tool_registry = test_tool_registry,
         .call = .{
@@ -1215,6 +1282,16 @@ test "tool presentation formats permission labels" {
     defer alloc.free(risk);
     try expectContains(risk, "risk: command may discard version-control state");
     try expectContains(risk, "safer: inspect git status first");
+
+    // A quoted assignment value does not hide the command behind it.
+    const assigned = try formatPermissionLabel(alloc, test_tool_registry, .{
+        .id = "assigned",
+        .name = "run_command",
+        .arguments_json = "{\"command\":\"CI='x ls' rm -rf /tmp/x\"}",
+    });
+    defer alloc.free(assigned);
+    try expectContains(assigned, "risk: command may remove files forcefully");
+    try expectContains(assigned, "safer: inspect targets first");
 }
 
 test "tool presentation preserves plain action fallbacks" {
@@ -1263,7 +1340,7 @@ test "tool presentation uses the resolved skill name for location calls" {
 }
 
 test "captured display target uses retained command without consuming output" {
-    if (comptime builtin.os.tag == .wasi) return;
+    if (comptime builtin.target.os.tag == .wasi) return;
     const alloc = std.testing.allocator;
     var executions = managed_execution.Runtime.init(alloc);
     defer executions.deinit();
@@ -1278,7 +1355,7 @@ test "captured display target uses retained command without consuming output" {
             .fingerprint = .init(admission.CommandContext{
                 .command = command,
                 .resolved_cwd = "/tmp",
-                .target_os = builtin.os.tag,
+                .target_os = builtin.target.os.tag,
                 .environment = .legacy,
             }),
             .source = .yolo,
@@ -1326,7 +1403,7 @@ test "captured display target uses retained command without consuming output" {
 
 test "terminal display target bounds and sanitizes command metadata" {
     const alloc = std.testing.allocator;
-    const target = try formatTerminalDisplayTarget(alloc, "/tmp/workspace", "/tmp/workspace/build\n\x1b[31m" ++ ("é" ** 120), max_run_command_activity_bytes);
+    const target = try formatTerminalDisplayTarget(alloc, "/tmp/workspace", "/tmp/workspace/build\n\x1b[31m" ++ text_utils.repeat("é", 120), max_run_command_activity_bytes);
     defer alloc.free(target);
     try std.testing.expect(std.mem.startsWith(u8, target, "./build "));
     try std.testing.expect(target.len <= max_run_command_activity_bytes);
@@ -1338,7 +1415,7 @@ test "terminal display target bounds and sanitizes command metadata" {
 
 test "terminal display target bounded variant keeps the launch command up to the caller bound" {
     const alloc = std.testing.allocator;
-    const command = "bun run " ++ ("pipeline-stage-" ** 30);
+    const command = "bun run " ++ text_utils.repeat("pipeline-stage-", 30);
     const compact = try formatTerminalDisplayTarget(alloc, "", command, max_run_command_activity_bytes);
     defer alloc.free(compact);
     try std.testing.expect(compact.len <= max_run_command_activity_bytes);
@@ -1506,4 +1583,45 @@ test "tool presentation frees all formatted output with a normal allocator" {
 
 fn expectContains(text: []const u8, needle: []const u8) !void {
     try std.testing.expect(std.mem.find(u8, text, needle) != null);
+}
+
+test "read_tool_result rows use the resolved source and the request kind" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    const page: ToolCall = .{
+        .id = "page",
+        .name = "read_tool_result",
+        .arguments_json = "{\"request\":{\"handle\":\"fx-command-replay-0123.bin\"}}",
+    };
+    const generic = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = page });
+    defer alloc.free(generic);
+    try std.testing.expectEqualStrings("Reading more command output", generic);
+
+    var resolved = page;
+    resolved.resolved_display_target = "more output from zig build test";
+    const named = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = resolved });
+    defer alloc.free(named);
+    try std.testing.expectEqualStrings("Reading more output from zig build test", named);
+}
+
+test "saved output sources name commands, paths, URLs, and MCP tools" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    const cases = [_]struct { call: ToolCall, expected: ?[]const u8 }{
+        .{ .call = .{ .id = "run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"zig build test\"}" }, .expected = "zig build test" },
+        .{ .call = .{ .id = "file", .name = "read_file", .arguments_json = "{\"path\":\"src/\\u001b[2Jmain.zig\"}" }, .expected = "src/\\x1b[2Jmain.zig" },
+        .{ .call = .{ .id = "fetch", .name = "web_fetch", .arguments_json = "{\"url\":\"https://fx.sh/docs\"}" }, .expected = "https://fx.sh/docs" },
+        .{ .call = .{ .id = "mcp", .name = "mcp_linear_list_issues", .arguments_json = "{}" }, .expected = "mcp_linear_list_issues" },
+        .{ .call = .{ .id = "grep", .name = "grep_files", .arguments_json = "{\"pattern\":\"needle\"}" }, .expected = null },
+        .{ .call = .{ .id = "bad", .name = "read_file", .arguments_json = "not json" }, .expected = null },
+    };
+    for (cases) |case| {
+        const label = try savedOutputSourceLabel(alloc, registry, "/workspace", case.call);
+        defer if (label) |value| alloc.free(value);
+        if (case.expected) |expected| {
+            try std.testing.expectEqualStrings(expected, label orelse return error.TestExpectedSourceLabel);
+        } else {
+            try std.testing.expect(label == null);
+        }
+    }
 }

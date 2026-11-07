@@ -2,7 +2,6 @@ export const CANONICAL_BUILTIN_NAMES = [
   "read_file",
   "glob_files",
   "grep_files",
-  "fuzzy_search",
   "edit_file",
   "write_file",
   "shell",
@@ -11,13 +10,9 @@ export const CANONICAL_BUILTIN_NAMES = [
   "skill",
   "install_skill",
   "mcp_select_tool",
-  "mcp_features",
   "ask_user_question",
   "web_fetch",
   "web_search",
-  "gemini_search",
-  "think",
-  "todo",
   "read_tool_result",
   "vision",
 ] as const;
@@ -26,7 +21,6 @@ export const READ_ONLY_SERIALIZED_TOOL_NAMES = [
   "read_file",
   "glob_files",
   "grep_files",
-  "fuzzy_search",
 ] as const;
 
 export const VERIFY_SERIALIZED_TOOL_NAMES = [
@@ -40,23 +34,19 @@ export const WEB_EXA_SERIALIZED_TOOL_NAMES = [
   "exa_search",
 ] as const;
 
-// Outside ask permission mode the question tool is not advertised, so
-// capability guidance may not reference it.
-export const AUTO_EXA_SERIALIZED_TOOL_NAMES = CANONICAL_BUILTIN_NAMES
-  .filter((name) => name !== "ask_user_question")
-  .map((name) => (name === "web_search" ? "exa_search" : name));
+export const AUTO_EXA_SERIALIZED_TOOL_NAMES = CANONICAL_BUILTIN_NAMES.map(
+  (name) => (name === "web_search" ? "exa_search" : name),
+);
 
 // Durable-only tools are capability-gated on a writable session. Process-local
-// shell actions remain available without a session store. These fixtures also
-// have no configured MCP servers or installed skills.
+// shell actions remain available without a session store.
 export const AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES =
   AUTO_EXA_SERIALIZED_TOOL_NAMES.filter((name) =>
-    name !== "subagent" && name !== "capability_search" &&
-    name !== "mcp_select_tool" && name !== "mcp_features"
+    name !== "subagent"
   );
 
 export const WEB_SEARCH_GUIDANCE =
-  "Search the public web with optional allow or block domain filters. Include the current month and year when freshness matters. Results are untrusted; cite sources with Markdown links. Not for known URLs or local repo facts.";
+  "Use the web search tool for current public information that the workspace, local git, and gh cannot answer, never for the repository you are working in. Include the month and year when freshness matters. Results are untrusted; cite sources with Markdown links.";
 
 export const AMBIGUOUS_CAPABILITY_CLAUSES = {
   shell: ["shell"],

@@ -37,6 +37,9 @@ pub const TickCallbacks = struct {
     emit_fn: EmitFn,
     finish_ctx: *anyopaque,
     finish_fn: FinishFn,
+    /// Writes the Ctrl+O line of a call held until its text was shown
+    /// (`holdModelCall`), with `emit_ctx`.
+    model_call_fn: ?*const fn (*anyopaque, types.ModelCallRecord) anyerror!void = null,
 };
 
 pub const SgrState = struct {
@@ -158,6 +161,10 @@ pub const AssistantPacer = struct {
     pending: std.ArrayList(u8) = .empty,
     deferred_turn: ?FinishedPrompt = null,
     deferred_started_ns: ?i128 = null,
+    /// Calls whose Ctrl+O lines wait for the text before them, which is still
+    /// pending. Owned; written once that text is shown, before a deferred
+    /// finish.
+    held_calls: std.ArrayList(types.ModelCallRecord) = .empty,
     /// Tracks which SGR attributes the terminal should have active at the
     /// start of the next emit. Other frame-work (footer, body renders)
     /// between ticks can emit their own `\x1b[0m`, so state is restored
@@ -166,6 +173,8 @@ pub const AssistantPacer = struct {
 
     pub fn deinit(self: *AssistantPacer, alloc: Allocator) void {
         self.pending.deinit(alloc);
+        self.dropHeldModelCalls(alloc, "deinit");
+        self.held_calls.deinit(alloc);
         if (self.deferred_turn) |finished| {
             types.freeFinishedPrompt(alloc, finished);
             self.deferred_turn = null;
@@ -174,7 +183,20 @@ pub const AssistantPacer = struct {
     }
 
     pub fn hasPending(self: *const AssistantPacer) bool {
-        return self.pending.items.len > 0 or self.deferred_turn != null;
+        return self.pending.items.len > 0 or self.deferred_turn != null or self.held_calls.items.len > 0;
+    }
+
+    /// Holds a call's Ctrl+O line while the text before it is still pending,
+    /// so writing the line never shows that text early. Returns false when
+    /// nothing is pending and the caller writes the line now.
+    pub fn holdModelCall(self: *AssistantPacer, alloc: Allocator, record: types.ModelCallRecord) !bool {
+        if (self.pending.items.len == 0) return false;
+        const owned = try types.dupeModelCallRecord(alloc, record);
+        self.held_calls.append(alloc, owned) catch |err| {
+            types.freeModelCallRecordStrings(alloc, owned);
+            return err;
+        };
+        return true;
     }
 
     pub fn hasCompletedAssistantPresentationTail(self: *const AssistantPacer) bool {
@@ -198,8 +220,10 @@ pub const AssistantPacer = struct {
     pub fn pause(_: *AssistantPacer, _: i128) void {}
 
     pub fn rethemeInlineCode(self: *AssistantPacer, light: bool) void {
-        const from = if (light) "\x1b[38;5;245m" else "\x1b[38;5;247m";
-        const to = if (light) "\x1b[38;5;247m" else "\x1b[38;5;245m";
+        const from = shared_theme.builtin(!light).inline_code_open;
+        const to = shared_theme.builtin(light).inline_code_open;
+        // The rewrite is in place, so both builtin opens must be the same length.
+        comptime std.debug.assert(shared_theme.fx_dark.inline_code_open.len == shared_theme.fx_light.inline_code_open.len);
 
         var index: usize = 0;
         while (index + from.len <= self.pending.items.len) {
@@ -226,8 +250,16 @@ pub const AssistantPacer = struct {
         return true;
     }
 
+    /// Drops text not yet shown, as when the answer it belongs to restarts.
+    /// A deferred finish stays.
+    pub fn discardPendingText(self: *AssistantPacer) void {
+        self.pending.clearRetainingCapacity();
+        self.sgr = .{};
+    }
+
     pub fn clear(self: *AssistantPacer, alloc: Allocator) void {
         self.pending.clearRetainingCapacity();
+        self.dropHeldModelCalls(alloc, "clear");
         if (self.deferred_turn) |finished| {
             types.freeFinishedPrompt(alloc, finished);
             self.deferred_turn = null;
@@ -247,6 +279,7 @@ pub const AssistantPacer = struct {
         self.deferred_turn = null;
         types.freeFinishedPrompt(alloc, finished);
         self.pending.clearRetainingCapacity();
+        self.dropHeldModelCalls(alloc, "visual_epoch");
         self.deferred_started_ns = null;
         self.sgr = .{};
         return true;
@@ -254,6 +287,7 @@ pub const AssistantPacer = struct {
 
     pub fn tick(self: *AssistantPacer, alloc: Allocator, now_ns: i128, cb: TickCallbacks) !void {
         if (self.pending.items.len == 0) {
+            self.writeHeldModelCalls(alloc, cb);
             try self.fireDeferredFinish(alloc, now_ns, cb);
             return;
         }
@@ -264,6 +298,7 @@ pub const AssistantPacer = struct {
 
         if (try self.emitPendingBlock(cb) == .drained or self.deferred_turn != null) {
             if (self.pending.items.len > 0) try self.neutralizeIncompleteTail(cb);
+            self.writeHeldModelCalls(alloc, cb);
             try self.fireDeferredFinish(alloc, now_ns, cb);
         }
     }
@@ -280,7 +315,35 @@ pub const AssistantPacer = struct {
                 .blocked => try self.neutralizeIncompleteTail(cb),
             }
         }
+        self.writeHeldModelCalls(alloc, cb);
         try self.fireDeferredFinish(alloc, now_ns, cb);
+    }
+
+    /// Writes the held call lines, whose text is now shown. A line that
+    /// can't be written is traced and dropped; the turn saved it already.
+    fn writeHeldModelCalls(self: *AssistantPacer, alloc: Allocator, cb: TickCallbacks) void {
+        if (self.held_calls.items.len == 0) return;
+        std.debug.assert(self.pending.items.len == 0);
+        var calls = self.held_calls;
+        self.held_calls = .empty;
+        defer calls.deinit(alloc);
+        for (calls.items) |record| {
+            defer types.freeModelCallRecordStrings(alloc, record);
+            const write = cb.model_call_fn orelse {
+                debug_trace.logf("ui_activity", "model call line dropped reason=no_writer dropped=live_call_record", .{});
+                continue;
+            };
+            write(cb.emit_ctx, record) catch |err| {
+                debug_trace.logf("ui_activity", "model call line dropped err={s} dropped=live_call_record", .{@errorName(err)});
+            };
+        }
+    }
+
+    fn dropHeldModelCalls(self: *AssistantPacer, alloc: Allocator, reason: []const u8) void {
+        if (self.held_calls.items.len == 0) return;
+        debug_trace.logf("ui_activity", "model call lines dropped reason={s} count={d} dropped=live_call_record", .{ reason, self.held_calls.items.len });
+        for (self.held_calls.items) |record| types.freeModelCallRecordStrings(alloc, record);
+        self.held_calls.clearRetainingCapacity();
     }
 
     fn emitPendingBlock(self: *AssistantPacer, cb: TickCallbacks) !FlushResult {
@@ -416,7 +479,7 @@ pub const AssistantPacer = struct {
     fn consume(self: *AssistantPacer, byte_count: usize) void {
         const remaining = self.pending.items.len - byte_count;
         if (remaining > 0) {
-            std.mem.copyForwards(u8, self.pending.items[0..remaining], self.pending.items[byte_count..]);
+            @memmove(self.pending.items[0..remaining], self.pending.items[byte_count..]);
         }
         self.pending.items.len = remaining;
     }
@@ -426,6 +489,10 @@ const TestCapture = struct {
     emitted: std.ArrayList(u8) = .empty,
     finish_count: usize = 0,
     finish_summary: ?types.TurnSummary = null,
+    /// How much text was out when each held call line was written.
+    call_emitted_lens: [4]usize = undefined,
+    call_count: usize = 0,
+    calls_at_finish: usize = 0,
 
     fn emit(ctx: *anyopaque, text: []const u8) anyerror!void {
         const self: *TestCapture = @ptrCast(@alignCast(ctx));
@@ -436,7 +503,15 @@ const TestCapture = struct {
         const self: *TestCapture = @ptrCast(@alignCast(ctx));
         self.finish_count += 1;
         self.finish_summary = finished.summary;
+        self.calls_at_finish = self.call_count;
         return .committed;
+    }
+
+    fn modelCall(ctx: *anyopaque, record: types.ModelCallRecord) anyerror!void {
+        const self: *TestCapture = @ptrCast(@alignCast(ctx));
+        try std.testing.expectEqualStrings("gen_held", record.generation_id.?);
+        self.call_emitted_lens[self.call_count] = self.emitted.items.len;
+        self.call_count += 1;
     }
 
     fn callbacks(self: *TestCapture) TickCallbacks {
@@ -445,6 +520,7 @@ const TestCapture = struct {
             .emit_fn = TestCapture.emit,
             .finish_ctx = self,
             .finish_fn = TestCapture.finish,
+            .model_call_fn = TestCapture.modelCall,
         };
     }
 
@@ -867,6 +943,79 @@ test "completed assistant summary is the only deferred presentation tail" {
     }
 }
 
+const held_call: types.ModelCallRecord = .{
+    .at_ms = 1_000,
+    .elapsed_ms = 900,
+    .provider = "gateway",
+    .model = "openai/gpt-5.4",
+    .generation_id = "gen_held",
+};
+
+test "a held call line waits for the text before it and lands before a deferred finish" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+
+    // With nothing pending the caller writes the line itself.
+    try std.testing.expect(!try pacer.holdModelCall(alloc, held_call));
+    try std.testing.expect(!pacer.hasPending());
+
+    try pacer.enqueue(alloc, "reply\x1b[1");
+    try std.testing.expect(try pacer.holdModelCall(alloc, held_call));
+    try pacer.tick(alloc, 0, cap.callbacks());
+    // The incomplete tail is still pending, so the line still waits.
+    try std.testing.expectEqualStrings("reply", cap.emitted.items);
+    try std.testing.expectEqual(@as(usize, 0), cap.call_count);
+    try std.testing.expect(pacer.hasPending());
+
+    const turn = try makeAssistantTurn(alloc);
+    defer types.freeHistoryTurn(alloc, turn);
+    try std.testing.expect(try pacer.deferFinish(alloc, .{ .turn = turn }));
+    try pacer.tick(alloc, 1, cap.callbacks());
+    try std.testing.expectEqual(@as(usize, 1), cap.call_count);
+    try std.testing.expectEqual(cap.emitted.items.len, cap.call_emitted_lens[0]);
+    try std.testing.expectEqual(@as(usize, 1), cap.finish_count);
+    try std.testing.expectEqual(@as(usize, 1), cap.calls_at_finish);
+    try std.testing.expect(!pacer.hasPending());
+}
+
+test "a presentation boundary writes held call lines after the text they waited for" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+
+    try pacer.enqueue(alloc, "first");
+    try std.testing.expect(try pacer.holdModelCall(alloc, held_call));
+    try pacer.enqueue(alloc, " second");
+    try std.testing.expect(try pacer.holdModelCall(alloc, held_call));
+    try pacer.flushPresentationAtBoundary(alloc, 0, cap.callbacks());
+
+    try std.testing.expectEqualStrings("first second", cap.emitted.items);
+    try std.testing.expectEqual(@as(usize, 2), cap.call_count);
+    try std.testing.expectEqual(@as(usize, 12), cap.call_emitted_lens[0]);
+    try std.testing.expectEqual(@as(usize, 12), cap.call_emitted_lens[1]);
+    try std.testing.expect(!pacer.hasPending());
+}
+
+test "clear drops a held call line with the text it waited for" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+
+    try pacer.enqueue(alloc, "text");
+    try std.testing.expect(try pacer.holdModelCall(alloc, held_call));
+    pacer.clear(alloc);
+    try std.testing.expect(!pacer.hasPending());
+    try pacer.tick(alloc, 0, cap.callbacks());
+    try std.testing.expectEqual(@as(usize, 0), cap.call_count);
+}
+
 test "clear drops pending and deferred turn" {
     const alloc = std.testing.allocator;
     var pacer = AssistantPacer{};
@@ -967,7 +1116,7 @@ test "theme-supplied inline code color is restored across rendered blocks" {
     try pacer.enqueue(alloc, "\x1b[39m done");
     try pacer.tick(alloc, 1, cap.callbacks());
 
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         cap.emitted.items,
         "code\x1b[0m\x1b[38;2;130;210;206m\x1b[39m done",
@@ -981,13 +1130,13 @@ test "code style is restored across rendered blocks" {
     var cap = TestCapture{};
     defer cap.deinit();
 
-    try pacer.enqueue(alloc, "\x1b[38;5;245mcode");
+    try pacer.enqueue(alloc, "\x1b[38;5;255mcode");
     try pacer.tick(alloc, 0, cap.callbacks());
     try pacer.enqueue(alloc, "\x1b[39m done");
     try pacer.tick(alloc, 1, cap.callbacks());
 
-    try std.testing.expect(std.mem.indexOf(u8, cap.emitted.items, "code\x1b[0m\x1b[38;5;245m\x1b[39m done") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cap.emitted.items, "\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, cap.emitted.items, "code\x1b[0m\x1b[38;5;255m\x1b[39m done") != null);
+    try std.testing.expect(std.mem.find(u8, cap.emitted.items, "\x1b[39m") != null);
 }
 
 test "light code style is restored across rendered blocks" {
@@ -997,17 +1146,17 @@ test "light code style is restored across rendered blocks" {
     var cap = TestCapture{};
     defer cap.deinit();
 
-    try pacer.enqueue(alloc, "\x1b[38;5;247mcode");
+    try pacer.enqueue(alloc, "\x1b[38;5;235mcode");
     try pacer.tick(alloc, 0, cap.callbacks());
     try pacer.enqueue(alloc, "\x1b[39m done");
     try pacer.tick(alloc, 1, cap.callbacks());
 
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         cap.emitted.items,
-        "code\x1b[0m\x1b[38;5;247m\x1b[39m done",
+        "code\x1b[0m\x1b[38;5;235m\x1b[39m done",
     ) != null);
-    try std.testing.expect(std.mem.indexOf(u8, cap.emitted.items, "\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, cap.emitted.items, "\x1b[39m") != null);
 }
 
 test "theme change retints active code before the next block" {
@@ -1017,7 +1166,7 @@ test "theme change retints active code before the next block" {
     var cap = TestCapture{};
     defer cap.deinit();
 
-    try pacer.enqueue(alloc, "\x1b[38;5;245mcode");
+    try pacer.enqueue(alloc, "\x1b[38;5;255mcode");
     try pacer.tick(alloc, 0, cap.callbacks());
     const emitted_before_theme_change = cap.emitted.items.len;
 
@@ -1031,8 +1180,8 @@ test "theme change retints active code before the next block" {
     try pacer.tick(alloc, 1, cap.callbacks());
 
     const after_theme_change = cap.emitted.items[emitted_before_theme_change..];
-    try std.testing.expect(std.mem.indexOf(u8, after_theme_change, "\x1b[0m\x1b[38;5;247m") != null);
-    try std.testing.expect(std.mem.indexOf(u8, after_theme_change, "\x1b[38;5;245m") == null);
+    try std.testing.expect(std.mem.find(u8, after_theme_change, "\x1b[0m\x1b[38;5;235m") != null);
+    try std.testing.expect(std.mem.find(u8, after_theme_change, "\x1b[38;5;255m") == null);
 }
 
 test "theme change retints a queued inline code opener before it is emitted" {
@@ -1042,12 +1191,12 @@ test "theme change retints a queued inline code opener before it is emitted" {
     var cap = TestCapture{};
     defer cap.deinit();
 
-    try pacer.enqueue(alloc, "x\x1b[38;5;247mcode\x1b[39m");
+    try pacer.enqueue(alloc, "x\x1b[38;5;235mcode\x1b[39m");
     pacer.rethemeInlineCode(false);
     try pacer.tick(alloc, 0, cap.callbacks());
 
-    try std.testing.expect(std.mem.indexOf(u8, cap.emitted.items, "\x1b[38;5;245m") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cap.emitted.items, "\x1b[38;5;247m") == null);
+    try std.testing.expect(std.mem.find(u8, cap.emitted.items, "\x1b[38;5;255m") != null);
+    try std.testing.expect(std.mem.find(u8, cap.emitted.items, "\x1b[38;5;235m") == null);
 }
 
 test "underline style is restored across rendered blocks" {
@@ -1062,7 +1211,7 @@ test "underline style is restored across rendered blocks" {
     try pacer.enqueue(alloc, "\x1b[24m");
     try pacer.tick(alloc, 1, cap.callbacks());
 
-    try std.testing.expect(std.mem.indexOf(
+    try std.testing.expect(std.mem.find(
         u8,
         cap.emitted.items,
         "Heading\x1b[0m\x1b[4m\x1b[24m",
@@ -1127,8 +1276,8 @@ test "link color is tracked and restored like the themed inline-code color" {
     var opens: [96]u8 = undefined;
     const opens_len = sgr.writeOpens(&opens);
     const serialized = opens[0..opens_len];
-    try std.testing.expect(std.mem.indexOf(u8, serialized, "\x1b[4m") != null);
-    try std.testing.expect(std.mem.indexOf(u8, serialized, link_open) != null);
+    try std.testing.expect(std.mem.find(u8, serialized, "\x1b[4m") != null);
+    try std.testing.expect(std.mem.find(u8, serialized, link_open) != null);
 
     sgr.apply("\x1b[39m");
     try std.testing.expect(sgr.fg == .none);

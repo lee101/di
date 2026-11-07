@@ -235,7 +235,7 @@ test "incompressible and corrupt inputs are handled" {
     try std.testing.expectEqual(Codec.none, c.codec);
     try std.testing.expectError(error.CorruptCompressedData, decompress(alloc, .zstd, "not zstd at all", 100));
     try std.testing.expectError(error.CorruptCompressedData, decompress(alloc, .deflate, "garbage garbage garbage", 100));
-    const big = try compress(alloc, "a" ** 5000, .{});
+    const big = try compress(alloc, &@as([5000]u8, @splat('a')), .{});
     defer alloc.free(big.bytes);
     try std.testing.expectError(error.OutputTooLarge, decompress(alloc, big.codec, big.bytes, 100));
 }

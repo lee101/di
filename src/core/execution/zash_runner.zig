@@ -58,8 +58,8 @@ pub fn spawn(
     env: ?*const std.process.Environ.Map,
 ) SpawnError!std.process.Child {
     if (comptime !supported) unreachable;
-    const cwd_z = try scratch.dupeZ(u8, cwd);
-    const command_z = try scratch.dupeZ(u8, command);
+    const cwd_z = try scratch.dupeSentinel(u8, cwd, 0);
+    const command_z = try scratch.dupeSentinel(u8, command, 0);
     const envp = try buildEnvp(scratch, env);
 
     var out_pipe: [2]std.c.fd_t = undefined;
@@ -156,7 +156,7 @@ var consecutive_failures = std.atomic.Value(usize).init(0);
 var open_until_ms = std.atomic.Value(i64).init(0);
 var denied_mutex: std.Io.Mutex = .init;
 var denied: [max_denied][max_word]u8 = undefined;
-var denied_len: [max_denied]u8 = [_]u8{0} ** max_denied;
+var denied_len: [max_denied]u8 = @splat(0);
 var denied_count: usize = 0;
 var denied_loaded = false;
 
@@ -380,8 +380,8 @@ fn ensureDeniedLoaded() void {
     defer alloc.free(raw);
     var lines = std.mem.splitScalar(u8, raw, '\n');
     var seen: [max_denied][max_word]u8 = undefined;
-    var seen_len: [max_denied]u8 = [_]u8{0} ** max_denied;
-    var seen_hits: [max_denied]u8 = [_]u8{0} ** max_denied;
+    var seen_len: [max_denied]u8 = @splat(0);
+    var seen_hits: [max_denied]u8 = @splat(0);
     var seen_count: usize = 0;
     while (lines.next()) |line| {
         if (std.mem.find(u8, line, "\"verdict\":\"not_found\"") != null) continue;

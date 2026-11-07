@@ -1,6 +1,11 @@
 const std = @import("std");
 const types = @import("../shared/types.zig");
 const model_provider = @import("model_provider.zig");
+const image_route = @import("../images/image_route.zig");
+
+/// The provider syntax for the cache markers on messages flagged with
+/// `ChatMessage.cache_breakpoint`.
+pub const CacheMarkers = enum { none, anthropic, openai };
 
 pub const ResolvedProviderOptions = struct {
     reasoning: ?types.ReasoningEffort = null,
@@ -8,6 +13,17 @@ pub const ResolvedProviderOptions = struct {
     ultrafast: bool = false,
     parallel_tool_calls: ?bool = null,
     prompt_caching: bool = false,
+    /// Marker syntax for flagged messages; written only with
+    /// `prompt_caching`. `none` writes no markers.
+    cache_markers: CacheMarkers = .none,
+    /// Asks OpenAI GPT-5.6 and later to write no prompt-cache entries
+    /// (explicit cache mode with no breakpoints), for a request whose prefix
+    /// no later request shares. Such a model otherwise writes the whole
+    /// prompt at the cache-write price on every call.
+    skip_cache_writes: bool = false,
+    /// The model takes one system message, at the start of the conversation,
+    /// so the Gateway request joins the leading system messages into one.
+    single_system_message: bool = false,
     /// Borrowed gateway provider slugs in preference order. Empty leaves
     /// provider selection to the gateway. The backing memory must outlive
     /// request-body serialization.
@@ -33,11 +49,7 @@ pub const ReasoningEffortOptions = struct {
     }
 };
 
-pub const ImageInputSupport = enum {
-    unknown,
-    non_native,
-    native,
-};
+pub const ImageInputSupport = image_route.Support;
 
 pub const GatewayMetadata = struct {
     supports_reasoning: bool = false,
@@ -74,6 +86,18 @@ pub const Capabilities = struct {
     max_output_tokens: ?u32 = null,
 };
 
+/// Compares two capabilities in a test. `reasoning_efforts.values` is
+/// undefined past `len`, and `expectEqualDeep` on whole capabilities would
+/// read it, so both copies get `.auto` there first.
+pub fn expectCapabilitiesEqualForTest(expected: Capabilities, actual: Capabilities) !void {
+    var defined = [2]Capabilities{ expected, actual };
+    for (&defined) |*capabilities| {
+        const efforts = &capabilities.reasoning_efforts;
+        @memset(efforts.values[efforts.len..], .auto);
+    }
+    try std.testing.expectEqualDeep(defined[0], defined[1]);
+}
+
 pub const ResolveError = error{Cancelled};
 
 pub const Resolver = struct {
@@ -100,14 +124,14 @@ pub fn mergeCapabilities(capabilities_value: Capabilities, gateway_metadata: ?Ga
         capabilities.supports_vision = metadata.supports_vision;
         capabilities.supports_file_input = metadata.supports_file_input;
         // Claim true/false decides; null defers to the provider default, then
-        // the vision+file heuristic.
+        // the catalog tags.
         if (metadata.image_input_claim) |claim| {
             capabilities.image_input_support = if (claim) .native else .non_native;
         } else if (capabilities.image_input_support == .unknown) {
-            capabilities.image_input_support = if (metadata.supports_vision and metadata.supports_file_input)
-                .native
-            else
-                .non_native;
+            capabilities.image_input_support = image_route.supportFromCatalog(.{ .listed = .{
+                .vision = metadata.supports_vision,
+                .file_input = metadata.supports_file_input,
+            } });
         }
         capabilities.supports_web_search = metadata.supports_web_search;
         capabilities.supports_explicit_caching = metadata.supports_explicit_caching;
@@ -140,6 +164,70 @@ pub fn resolveForApp(comptime App: type, app: *App, model: []const u8) Capabilit
 // omitting the limit lets some providers stop replies at a few thousand tokens.
 const full_window_output_tokens: u32 = 32_768;
 const full_window_output_divisor: u32 = 8;
+
+/// The output limit for the one retry of a reply the provider cut short before
+/// any text, when the first request set no limit and the provider's default ran
+/// out. A known context window bounds it as it bounds a full-window limit; null
+/// when that leaves no room.
+pub fn emptyLengthRetryOutputTokens(capabilities: Capabilities) ?u32 {
+    const window = capabilities.context_window orelse return full_window_output_tokens;
+    const bounded = @min(full_window_output_tokens, window / full_window_output_divisor);
+    return if (bounded == 0) null else bounded;
+}
+
+test "empty length retry limit stays inside a known context window" {
+    try std.testing.expectEqual(@as(?u32, 32_768), emptyLengthRetryOutputTokens(.{}));
+    try std.testing.expectEqual(@as(?u32, 32_768), emptyLengthRetryOutputTokens(.{ .context_window = 1_000_000 }));
+    try std.testing.expectEqual(@as(?u32, 8_192), emptyLengthRetryOutputTokens(.{ .context_window = 65_536 }));
+    try std.testing.expectEqual(@as(?u32, null), emptyLengthRetryOutputTokens(.{ .context_window = 7 }));
+}
+
+/// The effort for the one resend of a reply that spent its whole output limit
+/// with nothing usable: `low` when the model offers it below the effort the
+/// request used, so the resend reasons less; null resends at the same effort.
+/// An effort the model does not list was never sent, so that request used the
+/// model's default.
+pub fn lengthResendEffort(capabilities: Capabilities, current: types.ReasoningEffort) ?types.ReasoningEffort {
+    const low = types.ReasoningEffort.literal("low");
+    const low_index = reasoningEffortIndex(capabilities, low);
+    if (low_index == 0) return null;
+    const current_index = reasoningEffortIndex(capabilities, current);
+    return if (current_index == 0 or low_index < current_index) low else null;
+}
+
+test "length resend lowers effort to low only when that reasons less" {
+    const efforts = [_]types.ReasoningEffort{
+        types.ReasoningEffort.literal("none"),
+        types.ReasoningEffort.literal("minimal"),
+        types.ReasoningEffort.literal("low"),
+        types.ReasoningEffort.literal("high"),
+    };
+    const caps = Capabilities{ .reasoning_efforts = .fromSlice(&efforts) };
+    const low = types.ReasoningEffort.literal("low");
+    const cases = [_]struct { current: types.ReasoningEffort, expected: ?types.ReasoningEffort }{
+        .{ .current = .auto, .expected = low },
+        .{ .current = types.ReasoningEffort.literal("high"), .expected = low },
+        .{ .current = types.ReasoningEffort.literal("unlisted"), .expected = low },
+        .{ .current = low, .expected = null },
+        .{ .current = types.ReasoningEffort.literal("minimal"), .expected = null },
+        .{ .current = types.ReasoningEffort.literal("none"), .expected = null },
+    };
+    for (cases) |case| {
+        const got = lengthResendEffort(caps, case.current);
+        if (case.expected) |expected| {
+            try std.testing.expect(got != null and got.?.eql(expected));
+        } else {
+            try std.testing.expectEqual(@as(?types.ReasoningEffort, null), got);
+        }
+    }
+
+    const without_low = [_]types.ReasoningEffort{
+        types.ReasoningEffort.literal("medium"),
+        types.ReasoningEffort.literal("high"),
+    };
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lengthResendEffort(.{ .reasoning_efforts = .fromSlice(&without_low) }, .auto));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lengthResendEffort(.{}, .auto));
+}
 
 /// Output tokens to request and reserve for one model call, or null to leave the limit unset.
 pub fn requestOutputTokens(capabilities: Capabilities) ?u32 {
@@ -310,17 +398,19 @@ test "image input support distinguishes unknown native and non native capability
         capabilitiesForModel("provider/unknown").image_input_support,
     );
 
-    const native = mergeCapabilities(.{}, .{
-        .supports_vision = true,
-        .supports_file_input = true,
-    });
-    try std.testing.expectEqual(ImageInputSupport.native, native.image_input_support);
+    for ([_]bool{ false, true }) |file_input| {
+        const native = mergeCapabilities(.{}, .{
+            .supports_vision = true,
+            .supports_file_input = file_input,
+        });
+        try std.testing.expectEqual(ImageInputSupport.native, native.image_input_support);
 
-    const non_native = mergeCapabilities(.{}, .{
-        .supports_vision = true,
-        .supports_file_input = false,
-    });
-    try std.testing.expectEqual(ImageInputSupport.non_native, non_native.image_input_support);
+        const non_native = mergeCapabilities(.{}, .{
+            .supports_vision = false,
+            .supports_file_input = file_input,
+        });
+        try std.testing.expectEqual(ImageInputSupport.non_native, non_native.image_input_support);
+    }
 }
 
 test "declared image input claim resolves native independent of vision heuristics" {

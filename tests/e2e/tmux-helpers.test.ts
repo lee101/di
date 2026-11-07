@@ -4,7 +4,6 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
-  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -25,11 +24,9 @@ const tmuxTest = test.skipIf(!tmuxAvailable());
 const ISOLATED_KEYS = [
   "AI_GATEWAY_API_KEY",
   "VERCEL_OIDC_TOKEN",
-  "OPENPATHS_API_KEY",
-  "OPENROUTER_API_KEY",
-  "FX_E2E_GATEWAY_CHAT_URL",
-  "FX_E2E_GATEWAY_MODELS_URL",
-  "FX_E2E_GATEWAY_CREDITS_URL",
+  "FX_TEST_GATEWAY_CHAT_URL",
+  "FX_TEST_GATEWAY_MODELS_URL",
+  "FX_TEST_GATEWAY_CREDITS_URL",
 ] as const;
 
 test("pane exit matching requires the expected observed status", () => {
@@ -51,6 +48,45 @@ test("launched process PID parsing requires one direct child", () => {
   expect(() => parseSingleChildPid("not-a-pid\n", 27182)).toThrow(
     "invalid child PID",
   );
+});
+
+tmuxTest("the launched process PID skips a shell that runs the pane command as a child", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-pane-shell-"));
+  // tmux starts the pane through its default shell. This one runs the
+  // command as a child instead of replacing itself, as bash does on Linux.
+  const shell = join(dir, "child-shell");
+  writeFileSync(shell, '#!/bin/sh\n/bin/sh -c "$2"\nexit $?\n', { mode: 0o755 });
+  const savedShell = process.env.SHELL;
+  process.env.SHELL = shell;
+  let session: TmuxSession | undefined;
+  try {
+    session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 200, isolated: true });
+  } finally {
+    if (savedShell === undefined) delete process.env.SHELL;
+    else process.env.SHELL = savedShell;
+  }
+  try {
+    // The watcher starts the command just after the pane starts.
+    let pid = 0;
+    const deadline = Date.now() + 5_000;
+    while (pid === 0) {
+      try {
+        pid = session.processPid();
+      } catch (err) {
+        if (Date.now() > deadline) throw err;
+        await Bun.sleep(25);
+      }
+    }
+    const name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8" }).trim();
+    expect(name.split("/").at(-1)).toBe("sleep");
+    // The pane's direct child is the watcher shell, not the command.
+    const panePid = session.panePid();
+    const paneChild = parseSingleChildPid(execFileSync("pgrep", ["-P", String(panePid)], { encoding: "utf8" }), panePid);
+    expect(paneChild).not.toBe(pid);
+  } finally {
+    await session.kill();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("held gateway response disposes before it is requested", async () => {
@@ -175,11 +211,9 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
     const observed = JSON.parse(readFileSync(resultPath, "utf8"));
     expect(observed.AI_GATEWAY_API_KEY).toBe(explicitCredential);
     expect(observed.VERCEL_OIDC_TOKEN).toBeNull();
-    expect(observed.OPENPATHS_API_KEY).toBeNull();
-    expect(observed.OPENROUTER_API_KEY).toBeNull();
-    expect(observed.FX_E2E_GATEWAY_CHAT_URL).toBeNull();
-    expect(observed.FX_E2E_GATEWAY_MODELS_URL).toBeNull();
-    expect(observed.FX_E2E_GATEWAY_CREDITS_URL).toBeNull();
+    expect(observed.FX_TEST_GATEWAY_CHAT_URL).toBeNull();
+    expect(observed.FX_TEST_GATEWAY_MODELS_URL).toBeNull();
+    expect(observed.FX_TEST_GATEWAY_CREDITS_URL).toBeNull();
 
     const startCommand = execFileSync(
       "tmux",
@@ -284,58 +318,6 @@ tmuxTest("pane environment does not poison a shared tmux server", async () => {
     if (originalRecord === undefined) delete process.env.FX_RECORD;
     else process.env.FX_RECORD = originalRecord;
     rmSync(root, { recursive: true, force: true });
-  }
-});
-
-tmuxTest("owned sessions support nonzero window and pane indexes", async () => {
-  const socketName = `fx-nonzero-index-${process.pid}-${Date.now()}`;
-  let session: TmuxSession | undefined;
-  try {
-    execFileSync("tmux", ["-L", socketName, "-f", "/dev/null", "new-session", "-d", "-s", "index-bootstrap", "sleep 60"], { stdio: "pipe" });
-    execFileSync("tmux", ["-L", socketName, "set-option", "-g", "base-index", "1"], { stdio: "pipe" });
-    execFileSync("tmux", ["-L", socketName, "set-option", "-g", "pane-base-index", "1"], { stdio: "pipe" });
-    session = await TmuxSession.create({
-      cmd: "printf NONZERO_INDEX_OK; sleep 2; exit 7",
-      socketName,
-      remainOnExit: true,
-      minimumHistoryLines: 100_000,
-      startupWaitMs: 0,
-    });
-    await session.waitForText("NONZERO_INDEX_OK", 5_000);
-    expect(session.panePid()).toBeGreaterThan(0);
-    expect(session.historyLimit()).toBe(100_000);
-    await session.waitForPane(() => session!.paneStatus().dead, 5_000);
-    expect(session.paneStatus().status).toBe(7);
-  } finally {
-    await session?.kill();
-    try { execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" }); } catch {}
-  }
-});
-
-tmuxTest("a shared server with a removed launch directory honors the requested session cwd", async () => {
-  const anchor = mkdtempSync(join(tmpdir(), "fx-tmux-old-cwd-"));
-  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-tmux-new-cwd-")));
-  const socketName = `fx-removed-cwd-${process.pid}-${Date.now()}`;
-  let session: TmuxSession | undefined;
-  try {
-    execFileSync("tmux", ["-L", socketName, "-f", "/dev/null", "new-session", "-d", "-c", anchor, "-s", "cwd-bootstrap", "sleep 60"], {
-      cwd: anchor,
-      stdio: "pipe",
-    });
-    rmSync(anchor, { recursive: true, force: true });
-    session = await TmuxSession.create({
-      cmd: "printf 'SESSION_CWD='; pwd -P; sleep 60",
-      cwd: workspace,
-      socketName,
-      startupWaitMs: 0,
-    });
-    expect(await session.waitForText("SESSION_CWD=", 5_000)).toContain(`SESSION_CWD=${workspace}`);
-    expect(session.isAlive()).toBe(true);
-  } finally {
-    await session?.kill();
-    try { execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" }); } catch {}
-    rmSync(anchor, { recursive: true, force: true });
-    rmSync(workspace, { recursive: true, force: true });
   }
 });
 

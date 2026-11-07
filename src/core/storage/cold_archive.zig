@@ -30,7 +30,7 @@ pub fn encode(alloc: Allocator, input: []const u8, options: compress.Options) !?
     errdefer out.deinit();
     const w = &out.writer;
     try w.writeAll(magic);
-    try w.writeByte(@intFromEnum(packed_data.codec));
+    try w.writeByte(@backingInt(packed_data.codec));
     try w.splatByteAll(0, 3);
     var len_buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &len_buf, input.len, .little);
@@ -277,7 +277,7 @@ fn ownerAlive(sdir: std.Io.Dir, alloc: Allocator) bool {
     while (end < bytes.len and std.ascii.isDigit(bytes[end])) end += 1;
     const pid = std.fmt.parseInt(i32, bytes[at + needle.len .. end], 10) catch return false;
     if (pid <= 0) return false;
-    std.posix.kill(pid, @enumFromInt(0)) catch |err| return err == error.PermissionDenied;
+    std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| return err == error.PermissionDenied;
     return true;
 }
 

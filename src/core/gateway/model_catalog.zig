@@ -21,6 +21,9 @@ pub const FetchInput = struct {
     endpoint: []const u8,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     view: View = .full,
+    /// A provider with `reports_connection` sets this once its request has a
+    /// connection: the DNS lookup, connect, and any TLS handshake are done.
+    connected: ?*std.atomic.Value(bool) = null,
 };
 
 pub const FailureCategory = enum {
@@ -69,6 +72,21 @@ pub const Failure = struct {
     }
 };
 
+/// Who serves `provider`'s model catalog, as a message about a connection fx
+/// could not make names it.
+pub fn serviceName(provider: model_provider.ProviderId) []const u8 {
+    return if (provider == .gateway) "AI Gateway" else "the model provider";
+}
+
+/// Milliseconds on the clock that times catalog refreshes. Natively it keeps
+/// counting while the machine sleeps, so a catalog goes stale overnight, and
+/// ignores wall-clock changes. The libfx wasm host backs it with wall time, so
+/// callers treat a reading earlier than a stored one as due.
+pub fn clockMs() i64 {
+    const timestamp = std.Io.Clock.boot.now(io_mod.getIo());
+    return @intCast(@divFloor(timestamp.nanoseconds, std.time.ns_per_ms));
+}
+
 pub fn failureForHttpStatus(status: std.http.Status) Failure {
     if (status == .unauthorized or status == .forbidden) {
         return .{ .category = .authentication, .http_status = status };
@@ -77,15 +95,12 @@ pub fn failureForHttpStatus(status: std.http.Status) Failure {
         return .{ .category = .rate_limited, .http_status = status, .retryable = true };
     }
 
-    const code = @intFromEnum(status);
+    const code = @backingInt(status);
     if (code >= 500 and code < 600) {
         return .{
             .category = .gateway_unavailable,
             .http_status = status,
-            .retryable = switch (status) {
-                .internal_server_error, .bad_gateway, .service_unavailable, .gateway_timeout => true,
-                else => false,
-            },
+            .retryable = types.isRetryableServerStatus(code),
         };
     }
     return .{ .category = .http_status, .http_status = status };
@@ -144,6 +159,8 @@ pub const Provider = struct {
     lookup_capabilities_fn: ?*const fn (?*anyopaque, []const u8) model_capabilities.Capabilities = null,
     provider_id: model_provider.ProviderId = .gateway,
     refresh_interval_ms: ?i64 = null,
+    /// The fetch sets `FetchInput.connected` once its request has a connection.
+    reports_connection: bool = false,
 
     /// Returns owned catalog entries; the caller frees them with `freeModelCatalog`.
     pub fn fetch(self: Provider, alloc: Allocator, input: FetchInput) Allocator.Error!ProviderResult {
@@ -178,7 +195,7 @@ test "catalog capability lookup distinguishes unsupported and unknown without fe
     try std.testing.expect(provider.lookupCapabilities("known") == null);
     provider.lookup_capabilities_fn = Fixture.lookup;
     try std.testing.expectEqual(@as(?u32, 512), provider.lookupCapabilities("known").?.max_output_tokens);
-    try std.testing.expectEqualDeep(model_capabilities.Capabilities{}, provider.lookupCapabilities("unknown").?);
+    try model_capabilities.expectCapabilitiesEqualForTest(.{}, provider.lookupCapabilities("unknown").?);
     try std.testing.expectEqual(@as(usize, 0), fixture.fetches);
 }
 
@@ -298,7 +315,7 @@ fn traceCatalogLoadOutcome(
             "model_catalog_load",
             .{},
             common_format ++ " http_status={d} retryable={s}",
-            common_args ++ .{ @intFromEnum(status), retryable },
+            common_args ++ .{ @backingInt(status), retryable },
         );
     } else {
         debug_trace.eventf(
@@ -318,6 +335,8 @@ pub const max_catalog_models: usize = 1024;
 
 pub const ModelCatalogEntry = struct {
     id: []u8,
+    /// The catalog's display name, trimmed; null when the catalog has none.
+    name: ?[]u8 = null,
     model_type: []u8,
     released: i64 = 0,
     has_tool_use: bool = false,
@@ -345,6 +364,7 @@ pub fn freeModelCatalog(alloc: std.mem.Allocator, entries: *std.ArrayList(ModelC
 
 pub fn freeModelCatalogEntry(alloc: std.mem.Allocator, entry: ModelCatalogEntry) void {
     alloc.free(entry.id);
+    if (entry.name) |name| alloc.free(name);
     alloc.free(entry.model_type);
     var reasoning_efforts = entry.reasoning_efforts;
     reasoning_efforts.deinit(alloc);
@@ -373,6 +393,8 @@ fn appendClonedModelCatalogEntry(alloc: std.mem.Allocator, entries: *std.ArrayLi
 fn cloneModelCatalogEntry(alloc: std.mem.Allocator, entry: ModelCatalogEntry) !ModelCatalogEntry {
     const id = try alloc.dupe(u8, entry.id);
     errdefer alloc.free(id);
+    const name = if (entry.name) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (name) |value| alloc.free(value);
     const model_type = try alloc.dupe(u8, entry.model_type);
     errdefer alloc.free(model_type);
     var reasoning_efforts: std.ArrayList(types.ReasoningEffort) = .empty;
@@ -381,6 +403,7 @@ fn cloneModelCatalogEntry(alloc: std.mem.Allocator, entry: ModelCatalogEntry) !M
 
     var cloned = ModelCatalogEntry{
         .id = id,
+        .name = name,
         .model_type = model_type,
         .released = entry.released,
         .has_tool_use = entry.has_tool_use,
@@ -437,12 +460,12 @@ fn modelTierRank(id: []const u8) u8 {
     if (text_utils.containsIgnoreCase(id, "flash")) return 2;
     if (text_utils.containsIgnoreCase(id, "opus") or
         text_utils.containsIgnoreCase(id, "sonnet") or
-        text_utils.containsIgnoreCase(id, "gpt-5") or
+        text_utils.hasMajorVersionAtLeast(id, "gpt-", 5) or
         text_utils.containsIgnoreCase(id, "o1") or
         text_utils.containsIgnoreCase(id, "o3") or
         text_utils.containsIgnoreCase(id, "o4") or
         text_utils.containsIgnoreCase(id, "pro") or
-        text_utils.containsIgnoreCase(id, "grok-4"))
+        text_utils.hasMajorVersionAtLeast(id, "grok-", 4))
     {
         return 0;
     }
@@ -714,7 +737,7 @@ test "catalog authentication fallback is anonymous and bounded" {
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
-    const trace_path = try std.fs.path.join(alloc, &.{ root, "catalog-trace.log" });
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "catalog-trace.log" });
     defer alloc.free(trace_path);
     debug_trace.resetForTest();
     defer debug_trace.resetForTest();
@@ -917,6 +940,34 @@ test "catalog order prefers tool use, tier, provider, then recency" {
     try std.testing.expectEqualStrings("xai/grok-flash", entries[3].id);
     try std.testing.expectEqualStrings("anthropic/claude-haiku-4.5", entries[4].id);
     try std.testing.expectEqualStrings("mistral/large-x", entries[5].id);
+}
+
+test "catalog order lists newer gpt and grok majors before older ones" {
+    // The Gateway lists models oldest first.
+    var entries = [_]ModelCatalogEntry{
+        .{ .id = @constCast("openai/gpt-4.1"), .model_type = @constCast("language"), .released = 5, .has_tool_use = true },
+        .{ .id = @constCast("openai/gpt-5.6-sol"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
+        .{ .id = @constCast("openai/gpt-5.6-sol-fast"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-4.7"), .model_type = @constCast("language"), .released = 20, .has_tool_use = true },
+        .{ .id = @constCast("openai/gpt-6-sol"), .model_type = @constCast("language"), .released = 30, .has_tool_use = true },
+        .{ .id = @constCast("openai/gpt-6.1-sol"), .model_type = @constCast("language"), .released = 40, .has_tool_use = true },
+        .{ .id = @constCast("openai/gpt-6.1-sol-fast"), .model_type = @constCast("language"), .released = 40, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-5"), .model_type = @constCast("language"), .released = 50, .has_tool_use = true },
+    };
+
+    sort_utils.sort(ModelCatalogEntry, &entries, {}, compareModelCatalogEntries);
+
+    const expected = [_][]const u8{
+        "openai/gpt-6.1-sol",
+        "openai/gpt-6.1-sol-fast",
+        "openai/gpt-6-sol",
+        "openai/gpt-5.6-sol",
+        "openai/gpt-5.6-sol-fast",
+        "xai/grok-5",
+        "xai/grok-4.7",
+        "openai/gpt-4.1",
+    };
+    for (expected, entries) |id, entry| try std.testing.expectEqualStrings(id, entry.id);
 }
 
 test "featured deepseek slot prefers the pro variant at equal recency" {

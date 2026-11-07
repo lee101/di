@@ -2,6 +2,7 @@
 //! `vt_emulator.Grid` without a TTY or signals.
 
 const std = @import("std");
+const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const question_prompt = @import("../core/agent/question_prompt.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -10,7 +11,7 @@ const diff_mod = @import("../core/output/diff.zig");
 const io_mod = @import("../core/shared/io.zig");
 const shared_theme = @import("../core/shared/theme.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
-const usage_report = @import("../core/session/usage_report.zig");
+const usage = @import("../usage/usage.zig");
 const workspace_access = @import("../core/workspace/workspace_access.zig");
 const types = @import("../core/shared/types.zig");
 const assistant_presentation = @import("../core/agent/assistant_presentation.zig");
@@ -33,6 +34,7 @@ const transcript_painter = @import("transcript/painter.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
 const full_transcript_screen = @import("full_transcript_screen.zig");
 const vt_emulator = @import("../core/terminal/engine.zig");
+const text_utils = @import("../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 const Layout = types.Layout;
@@ -160,7 +162,7 @@ pub const Harness = struct {
             self.shell.layout.content_bottom;
         if (requested_start_row > max_start_row) {
             var cursor_buf: [32]u8 = undefined;
-            const cursor = try std.fmt.bufPrint(&cursor_buf, "\x1b[{d};1H", .{self.shell.layout.rows});
+            const cursor = try std.mem.print(&cursor_buf, "\x1b[{d};1H", .{self.shell.layout.rows});
             try self.file.writeStreamingAll(io_mod.getIo(), cursor);
             var row: u16 = 0;
             while (row < requested_start_row - max_start_row) : (row += 1) {
@@ -392,9 +394,9 @@ pub const Harness = struct {
     fn prepareFullTranscriptSource(self: *Harness) !TranscriptPreparationSource {
         var projection = try full_transcript_screen.buildProjection(
             self.alloc,
-            self.shell.entries.items,
-            self.shell.tool_details.items,
-            self.shell.command_output_blocks.items,
+            self.shell.notebook.entries.items,
+            self.shell.notebook.tool_details.items,
+            self.shell.notebook.command_output_blocks.items,
             self.shell.command_output_render.styles,
             self.shell.layout.cols,
             self.shell.fullTranscriptAnchorEntryId(),
@@ -992,41 +994,34 @@ fn expectGridContains(h: *Harness, needle: []const u8) !void {
 
 test "responsive compact menus stay inline across the VT width matrix" {
     const alloc = std.testing.allocator;
-    var models: [25]usage_report.ModelUsage = undefined;
+    var models: [25]usage.report.ModelRow = undefined;
     for (&models) |*model| {
         model.* = .{
-            .model = @constCast("provider/model"),
-            .totals = .{
-                .total_tokens = 1,
-                .input_tokens = 1,
-                .output_tokens = 0,
-                .cache_read_tokens = 0,
-                .cache_write_tokens = 0,
-                .reasoning_tokens = null,
-                .request_count = 1,
-                .total_cost = 0.0001,
-            },
+            .model = "provider/model",
+            .totals = .{ .request_count = 1, .input_tokens = 1, .total_cost = 0.0001 },
         };
     }
-    const usage_snapshot = usage_report.Snapshot{
-        .scope = .days_30,
-        .snapshot_time_ms = 100,
-        .window_start_ms = 0,
-        .coverage_started_at_ms = 0,
-        .coverage = .full,
-        .completeness = .complete,
-        .totals = .{
-            .total_tokens = 25,
-            .input_tokens = 25,
-            .output_tokens = 0,
-            .cache_read_tokens = 0,
-            .cache_write_tokens = 0,
-            .reasoning_tokens = null,
-            .request_count = 25,
-            .total_cost = 0.0025,
-        },
-        .models = &models,
+    var usage_views: [usage.Period.all.len]usage.View = undefined;
+    for (&usage_views, usage.Period.all) |*v, period| {
+        v.* = .{
+            .arena = std.heap.ArenaAllocator.init(alloc),
+            .period = period,
+            .models = &models,
+            .totals = .{ .request_count = 25, .input_tokens = 25, .total_cost = 0.0025 },
+            .today_current = true,
+            .finished_current = true,
+            .fetched_at_ms = 0,
+            .budget = null,
+        };
+    }
+    var usage_snapshot: usage.Snapshot = .{
+        .arena = std.heap.ArenaAllocator.init(alloc),
+        .views = usage_views,
+        .status = .ready,
+        .label = "team (fx login)",
+        .now_ms = 0,
     };
+    defer usage_snapshot.deinit();
     var entries = [_]workspace_access.Entry{.{
         .path = @constCast("/workspace/long-additional-directory"),
         .saved = true,
@@ -1069,7 +1064,7 @@ test "responsive compact menus stay inline across the VT width matrix" {
         ctx.statusline_menu = .{};
         ctx.usage_menu = .{
             .active = true,
-            .scope = .days_30,
+            .period = .month,
             .selected_model = models.len - 1,
             .model_window_start = models.len - 1,
             .snapshot = &usage_snapshot,
@@ -1077,9 +1072,9 @@ test "responsive compact menus stay inline across the VT width matrix" {
         h.frame_redraw = true;
         try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
         try h.flush();
-        try expectGridContains(&h, "[30 days]");
+        try expectGridContains(&h, "model (month)");
         try std.testing.expectEqual(
-            @as(usize, 20),
+            @as(usize, 10),
             try countGridOccurrences(&h, "provider/model"),
         );
 
@@ -1099,73 +1094,6 @@ test "responsive compact menus stay inline across the VT width matrix" {
             @as(usize, 0),
             try countGridOccurrences(&h, "provider/model"),
         );
-    }
-}
-
-test "MCP menu stays inline across the VT width matrix and restores the composer" {
-    const alloc = std.testing.allocator;
-    const tools = [_][]const u8{
-        "mcp_fixture_echo",
-        "mcp_fixture_read_resource",
-    };
-
-    for ([_]u16{ 50, 80, 120 }) |width| {
-        var h = try Harness.init(alloc, width, 28, 4);
-        defer h.deinit();
-        var input = InputRuntime{};
-        defer input.deinit(alloc);
-        var approval = approval_prompt.ApprovalPrompt{};
-        defer approval.deinit(alloc);
-        try h.shell.initViewport(&h.metrics, 1);
-        try h.shell.writeTranscript(
-            alloc,
-            &h.metrics,
-            "MCP menu transcript remains visible\n",
-            true,
-        );
-
-        var ctx = defaultFooterContext(&input);
-        ctx.mcp_menu = .{
-            .state = .{
-                .active = true,
-                .section = .tools,
-                .selected_index = 1,
-                .load_state = .ready,
-            },
-            .tools = &tools,
-        };
-        try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
-        try h.flush();
-        try expectGridContains(&h, "MCP menu transcript remains visible");
-        try expectGridContains(&h, "MCP 0");
-        try expectGridContains(&h, "[Tools]");
-        try expectGridContains(&h, "mcp_fixture_read_resource");
-        try expectGridContains(&h, "tab");
-        try expectGridContains(&h, "esc");
-
-        ctx.mcp_menu = .{
-            .state = .{
-                .active = true,
-                .section = .resources,
-                .screen = .preview,
-                .load_state = .ready,
-            },
-            .preview = "MCP resource · untrusted content\n\nRESOURCE_TEXT: preview remains wrapped and scrollable",
-        };
-        h.frame_redraw = true;
-        try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
-        try h.flush();
-        try expectGridContains(&h, "untrusted content");
-        try expectGridContains(&h, "RESOURCE_TEXT:");
-        try expectGridContains(&h, "i insert");
-
-        ctx.mcp_menu = .{};
-        h.frame_redraw = true;
-        try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
-        try h.flush();
-        try expectGridContains(&h, "MCP menu transcript remains visible");
-        try expectGridNotContains(&h, "[Resources]");
-        try expectGridNotContains(&h, "i insert");
     }
 }
 
@@ -1435,7 +1363,7 @@ test "active hard-newline footer survives every valid tiny height" {
 }
 
 test "active soft-wrapped footer survives every valid tiny height" {
-    const input = "FX_SOFT_START " ++ ("filler " ** 16) ++ "FX_SOFT_END";
+    const input = "FX_SOFT_START " ++ text_utils.repeat("filler ", 16) ++ "FX_SOFT_END";
     for ([_]u16{ 5, 6, 7, 8 }) |target_height| {
         try expectActiveInputSurvivesResize(input, target_height, 1);
     }
@@ -1723,8 +1651,8 @@ test "streamed markdown lists reflow through shrink and grow" {
     const ordered_initial = try findRowContaining(&h, "second-");
     const nested_initial = try findRowContaining(&h, "third-");
     try std.testing.expect(first_initial < ordered_initial and ordered_initial < nested_initial);
-    try expectRowPrefix(&h, ordered_initial, "  1. second-");
-    try expectRowPrefix(&h, ordered_initial + 1, "     ");
+    try expectRowPrefix(&h, ordered_initial, "    1. second-");
+    try expectRowPrefix(&h, ordered_initial + 1, "       ");
     try expectRowPrefix(&h, nested_initial, "    • third-");
     try expectRowPrefix(&h, nested_initial + 1, "      ");
 
@@ -1735,7 +1663,7 @@ test "streamed markdown lists reflow through shrink and grow" {
     const nested_narrow = try findRowContaining(&h, "third-");
     try std.testing.expect(first_narrow < ordered_narrow and ordered_narrow < nested_narrow);
     try expectRowPrefix(&h, first_narrow + 1, "    ");
-    try expectRowPrefix(&h, ordered_narrow + 1, "     ");
+    try expectRowPrefix(&h, ordered_narrow + 1, "       ");
     try expectRowPrefix(&h, nested_narrow + 1, "      ");
 
     try h.driveResize(26, 40, 4, true);
@@ -1745,8 +1673,69 @@ test "streamed markdown lists reflow through shrink and grow" {
     const nested_wide = try findRowContaining(&h, "third-");
     try std.testing.expect(first_wide < ordered_wide and ordered_wide < nested_wide);
     try expectRowPrefix(&h, first_wide + 1, "    ");
-    try expectRowPrefix(&h, ordered_wide + 1, "     ");
+    try expectRowPrefix(&h, ordered_wide + 1, "       ");
     try expectRowPrefix(&h, nested_wide + 1, "      ");
+}
+
+test "streamed ordered list markers stay aligned through shrink and grow" {
+    var h = try Harness.init(std.testing.allocator, 24, 40, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(h.alloc);
+    var formatted: std.ArrayList(u8) = .empty;
+    defer formatted.deinit(h.alloc);
+    try processor.push(
+        h.alloc,
+        "8. eight\n" ++
+            "9. nine-abcdefghijklmnopqrstuvwxyz\n" ++
+            "   - child-abcdefghijklmnopqrstuvwxyz\n" ++
+            "10. ten-abcdefghijklmnopqrstuvwxyz\n" ++
+            "100. hundred\n",
+        &formatted,
+    );
+    try processor.flush(h.alloc, &formatted);
+
+    _ = try h.shell.streamAssistantChunk(h.alloc, &h.metrics, formatted.items);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    try expectAlignedOrderedList(&h);
+
+    try h.driveResize(17, 40, 4, true);
+    try expectAlignedOrderedList(&h);
+
+    try h.driveResize(30, 40, 4, true);
+    try expectAlignedOrderedList(&h);
+}
+
+/// Checks the list from "streamed ordered list markers stay aligned through
+/// shrink and grow": every marker ends in the same column, and each wrapped
+/// row starts where its item's text starts.
+fn expectAlignedOrderedList(h: *Harness) !void {
+    const eight = try findRowContaining(h, "eight");
+    const nine = try findRowContaining(h, "nine-");
+    const child = try findRowContaining(h, "child-");
+    const ten = try findRowContaining(h, "ten-");
+    const hundred = try findRowContaining(h, "hundred");
+    try std.testing.expect(eight < nine and nine < child and child < ten and ten < hundred);
+    try expectRowPrefix(h, eight, "    8. eight");
+    try expectRowPrefix(h, nine, "    9. nine-");
+    try expectRowPrefix(h, child, "       \xe2\x80\xa2 child-");
+    try expectRowPrefix(h, ten, "   10. ten-");
+    try expectRowPrefix(h, hundred, "  100. hundred");
+
+    for ([_][3]u16{ .{ nine, child, 7 }, .{ child, ten, 9 }, .{ ten, hundred, 7 } }) |item| {
+        try std.testing.expect(item[1] - item[0] > 1);
+        var row = item[0] + 1;
+        while (row < item[1]) : (row += 1) {
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(h.alloc);
+            try h.vt.rowText(row, &text);
+            const indent = text.items.len - std.mem.trimStart(u8, text.items, " ").len;
+            try std.testing.expectEqual(@as(usize, item[2]), indent);
+        }
+    }
 }
 
 test "streamed longer code fence keeps inner fences inside the block" {
@@ -1836,14 +1825,14 @@ test "streamed plus and paren list markers wrap under their text" {
     try expectGridNotContains(&h, "+ plus");
 
     const paren_row = try findRowContaining(&h, "paren-");
-    try expectRowPrefix(&h, paren_row, "  1) paren-");
-    try expectRowPrefix(&h, paren_row + 1, "     ");
+    try expectRowPrefix(&h, paren_row, "    1) paren-");
+    try expectRowPrefix(&h, paren_row + 1, "       ");
 
     try h.driveResize(14, 40, 4, true);
     const plus_narrow = try findRowContaining(&h, "plus-");
     const paren_narrow = try findRowContaining(&h, "paren-");
     try expectRowPrefix(&h, plus_narrow + 1, "    ");
-    try expectRowPrefix(&h, paren_narrow + 1, "     ");
+    try expectRowPrefix(&h, paren_narrow + 1, "       ");
 }
 
 test "streamed blockquote keeps heading and bullet styling inside the quote" {
@@ -2017,50 +2006,50 @@ test "streamed markdown task lists reflow through shrink and grow" {
     try h.renderTranscriptFrame();
     try h.flush();
 
-    const completed_initial = try findRowContaining(&h, "complete");
+    const completed_initial = try findRowContaining(&h, "1. \xe2\x9c\x93");
     const nested_initial = try findRowContaining(&h, "nested-");
     try std.testing.expect(first_initial < completed_initial and completed_initial < nested_initial);
-    try expectRowPrefix(&h, completed_initial + 1, "       ");
+    try expectRowPrefix(&h, completed_initial + 1, "         ");
     try expectRowPrefix(&h, nested_initial + 1, "      ");
     try expectGridNotContains(&h, "[ ]");
     try expectGridNotContains(&h, "[x]");
     try expectGridNotContains(&h, "[X]");
 
-    const completed_marker = h.vt.cellAt(completed_initial, 6) orelse return error.TestMissingTaskMarker;
+    const completed_marker = h.vt.cellAt(completed_initial, 8) orelse return error.TestMissingTaskMarker;
     try std.testing.expectEqual(@as(u21, '\u{2713}'), completed_marker.codepoint);
     try std.testing.expect(completed_marker.style.fg.eql(.{ .indexed = 252 }));
-    const completed_body = h.vt.cellAt(completed_initial, 8) orelse return error.TestMissingTaskBody;
+    const completed_body = h.vt.cellAt(completed_initial, 10) orelse return error.TestMissingTaskBody;
     try std.testing.expectEqual(@as(u21, 'c'), completed_body.codepoint);
     try std.testing.expect(completed_body.style.fg.eql(.default));
 
     try h.driveResize(15, 40, 4, true);
 
     const first_narrow = try findRowContaining(&h, "first-");
-    const completed_narrow = try findRowContaining(&h, "complete");
+    const completed_narrow = try findRowContaining(&h, "1. \xe2\x9c\x93");
     const nested_narrow = try findRowContaining(&h, "nested-");
     try std.testing.expect(first_narrow < completed_narrow and completed_narrow < nested_narrow);
     try expectRowPrefix(&h, first_narrow + 1, "    ");
-    try expectRowPrefix(&h, completed_narrow + 1, "       ");
+    try expectRowPrefix(&h, completed_narrow + 1, "         ");
     try expectRowPrefix(&h, nested_narrow + 1, "      ");
 
-    const completed_narrow_marker = h.vt.cellAt(completed_narrow, 6) orelse return error.TestMissingTaskMarker;
+    const completed_narrow_marker = h.vt.cellAt(completed_narrow, 8) orelse return error.TestMissingTaskMarker;
     try std.testing.expect(completed_narrow_marker.style.fg.eql(.{ .indexed = 252 }));
-    const completed_narrow_body = h.vt.cellAt(completed_narrow, 8) orelse return error.TestMissingTaskBody;
+    const completed_narrow_body = h.vt.cellAt(completed_narrow, 10) orelse return error.TestMissingTaskBody;
     try std.testing.expect(completed_narrow_body.style.fg.eql(.default));
 
     try h.driveResize(26, 40, 4, true);
 
     const first_wide = try findRowContaining(&h, "first-");
-    const completed_wide = try findRowContaining(&h, "complete");
+    const completed_wide = try findRowContaining(&h, "1. \xe2\x9c\x93");
     const nested_wide = try findRowContaining(&h, "nested-");
     try std.testing.expect(first_wide < completed_wide and completed_wide < nested_wide);
     try expectRowPrefix(&h, first_wide + 1, "    ");
-    try expectRowPrefix(&h, completed_wide + 1, "       ");
+    try expectRowPrefix(&h, completed_wide + 1, "         ");
     try expectRowPrefix(&h, nested_wide + 1, "      ");
 
-    const completed_wide_marker = h.vt.cellAt(completed_wide, 6) orelse return error.TestMissingTaskMarker;
+    const completed_wide_marker = h.vt.cellAt(completed_wide, 8) orelse return error.TestMissingTaskMarker;
     try std.testing.expect(completed_wide_marker.style.fg.eql(.{ .indexed = 252 }));
-    const completed_wide_body = h.vt.cellAt(completed_wide, 8) orelse return error.TestMissingTaskBody;
+    const completed_wide_body = h.vt.cellAt(completed_wide, 10) orelse return error.TestMissingTaskBody;
     try std.testing.expect(completed_wide_body.style.fg.eql(.default));
 }
 
@@ -2212,9 +2201,9 @@ test "streamed double backtick span and entities render as plain characters" {
     const row = try findRowContaining(&h, "Use ");
     try expectRowTrimmedEquals(&h, row, "  Use a ` b for <x> & y");
     const code_cell = h.vt.cellAt(row, 7) orelse return error.TestMissingInlineCodeCell;
-    try std.testing.expect(code_cell.style.fg.eql(.{ .indexed = 245 }));
+    try std.testing.expect(code_cell.style.fg.eql(.{ .indexed = 255 }));
     const inner_tick = h.vt.cellAt(row, 9) orelse return error.TestMissingInlineCodeCell;
-    try std.testing.expect(inner_tick.style.fg.eql(.{ .indexed = 245 }));
+    try std.testing.expect(inner_tick.style.fg.eql(.{ .indexed = 255 }));
     const prose_cell = h.vt.cellAt(row, 17) orelse return error.TestMissingProseCell;
     try std.testing.expect(prose_cell.style.fg.eql(.default));
     try expectGridNotContains(&h, "``");
@@ -2296,7 +2285,7 @@ test "streamed nested and mixed emphasis pairs resolve on the grid" {
     const a_cell = h.vt.cellAt(under_row, 7) orelse return error.TestMissingCell;
     try std.testing.expect(a_cell.codepoint == 'a' and a_cell.style.flags.italic);
     const tick_cell = h.vt.cellAt(under_row, 10) orelse return error.TestMissingCell;
-    try std.testing.expect(tick_cell.codepoint == '`' and tick_cell.style.fg.eql(.{ .indexed = 245 }));
+    try std.testing.expect(tick_cell.codepoint == '`' and tick_cell.style.fg.eql(.{ .indexed = 255 }));
     const d_cell = h.vt.cellAt(under_row, 13) orelse return error.TestMissingCell;
     try std.testing.expect(d_cell.codepoint == 'd' and d_cell.style.flags.italic);
     const end_cell = h.vt.cellAt(under_row, 15) orelse return error.TestMissingCell;
@@ -2321,8 +2310,8 @@ test "streamed nested and mixed emphasis pairs resolve on the grid" {
 
 test "streamed inline code color survives shrink and grow" {
     const cases = [_]struct { light: bool, fg: u8 }{
-        .{ .light = false, .fg = 245 },
-        .{ .light = true, .fg = 247 },
+        .{ .light = false, .fg = 255 },
+        .{ .light = true, .fg = 235 },
     };
     defer assistant_presentation.setInlineCodeTheme(false);
 
@@ -3084,7 +3073,7 @@ test "thinking shimmer appears after bottom assistant text ending mid-row" {
     defer body.deinit(h.alloc);
     var i: usize = 0;
     while (i < 10) : (i += 1) {
-        const line = try std.fmt.allocPrint(h.alloc, "filler line {d}\n", .{i});
+        const line = try h.alloc.print("filler line {d}\n", .{i});
         defer h.alloc.free(line);
         try body.appendSlice(h.alloc, line);
     }
@@ -3275,7 +3264,7 @@ test "image badge stays inside user card block without extra gap" {
 }
 
 fn appendImageTurn(h: *Harness, id: usize, path: []const u8, label: []const u8) !void {
-    const text = try std.fmt.allocPrint(h.alloc, "[Image #{d}] {s}", .{ id, label });
+    const text = try h.alloc.print("[Image #{d}] {s}", .{ id, label });
     errdefer h.alloc.free(text);
     const images = try h.alloc.alloc(types.ImageAttachment, 1);
     errdefer h.alloc.free(images);
@@ -3658,7 +3647,7 @@ test "resized question cancellation keeps the idle footer bottom anchored" {
     _ = try h.shell.appendReplaceableTranscriptLineClassified(
         alloc,
         &h.metrics,
-        "\x1b[2m■ Cancelled\x1b[0m\n",
+        "\x1b[2m▪ Cancelled\x1b[0m\n",
         .question_resolution,
     );
     question.discard(alloc, "test_cleanup");
@@ -3676,7 +3665,7 @@ test "resized question cancellation keeps the idle footer bottom anchored" {
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
 
-    const cancelled_row = try findRowContaining(&h, "■ Cancelled");
+    const cancelled_row = try findRowContaining(&h, "▪ Cancelled");
     const footer_row = try findFirstDividerRowAfter(&h, cancelled_row);
     try expectExactlyOneBlankRowBetween(&h, cancelled_row, footer_row);
     try std.testing.expectEqual(
@@ -3718,9 +3707,9 @@ test "live command output chunks remain one block outside the compact transcript
     _ = try findRowContaining(&h, "assistant after command");
     try expectGridNotContains(&h, "│ one");
     try expectGridNotContains(&h, "│ two");
-    try std.testing.expectEqual(@as(usize, 1), h.shell.command_output_blocks.items.len);
-    try std.testing.expectEqualStrings("one", h.shell.command_output_blocks.items[0].lines.items[0].text);
-    try std.testing.expectEqualStrings("two", h.shell.command_output_blocks.items[0].lines.items[1].text);
+    try std.testing.expectEqual(@as(usize, 1), h.shell.notebook.command_output_blocks.items.len);
+    try std.testing.expectEqualStrings("one", h.shell.notebook.command_output_blocks.items[0].lines.items[0].text);
+    try std.testing.expectEqualStrings("two", h.shell.notebook.command_output_blocks.items[0].lines.items[1].text);
 }
 
 test "structured command-output rewrite materializes committed transcript scroll rows" {
@@ -3738,7 +3727,7 @@ test "structured command-output rewrite materializes committed transcript scroll
 
     for (0..18) |index| {
         var line: [48]u8 = undefined;
-        const text = try std.fmt.bufPrint(&line, "SYSTEM OUTPUT {d:0>2}\\n", .{index + 1});
+        const text = try std.mem.print(&line, "SYSTEM OUTPUT {d:0>2}\\n", .{index + 1});
         const bytes = try h.alloc.dupe(u8, text);
         _ = try h.shell.appendRawBytesEntryClassified(
             h.alloc,
@@ -3752,12 +3741,12 @@ test "structured command-output rewrite materializes committed transcript scroll
         return error.TestExpectedAssistantSegments;
     for (0..24) |index| {
         var line: [48]u8 = undefined;
-        const text = try std.fmt.bufPrint(&line, "assistant table row {d}\n", .{index + 1});
+        const text = try std.mem.print(&line, "assistant table row {d}\n", .{index + 1});
         try first_assistant.text.appendSlice(h.alloc, text);
     }
     // Assistant content is complete before each frame; report producer
     // closure so the finality floor does not hold the tail.
-    h.shell.transcript_release = h.shell.transcript_release.with_assistant_tail_writable(false);
+    h.shell.notebook.transcript_release = h.shell.notebook.transcript_release.with_assistant_tail_writable(false);
 
     try h.renderTranscriptFrame();
     try captureRetentionFrame(&h, &probe);
@@ -3770,7 +3759,7 @@ test "structured command-output rewrite materializes committed transcript scroll
     var observed_old: [24]bool = undefined;
     for (&observed_old, 1..) |*observed, index| {
         var buffer: [48]u8 = undefined;
-        const marker = try std.fmt.bufPrint(&buffer, "assistant table row {d}\n", .{index});
+        const marker = try std.mem.print(&buffer, "assistant table row {d}\n", .{index});
         const count = std.mem.count(u8, observed_before, marker);
         try std.testing.expect(count <= 1);
         observed.* = count == 1;
@@ -3785,21 +3774,23 @@ test "structured command-output rewrite materializes committed transcript scroll
     for (0..60) |index| {
         try follow_up.writer.print("follow-up retained row {d}\n", .{index + 1});
     }
-    const retained_before = h.shell.retainedStructuredBytesForCommandOutput();
-    h.shell.max_retained_transcript_bytes = retained_before + follow_up.written().len / 2;
-    {
+    const code_block_id = blk: {
         var block = assistant_presentation.CodeBlockPayload{
             .language = try h.alloc.dupe(u8, "zig"),
             .code = try h.alloc.dupe(u8, "const retained_boundary = true;\n"),
         };
         errdefer block.deinit(h.alloc);
-        _ = try h.shell.appendAssistantCodeBlockOwned(h.alloc, block);
-    }
+        break :blk try h.shell.appendAssistantCodeBlockOwned(h.alloc, block);
+    };
     _ = try h.shell.streamAssistantChunk(h.alloc, &h.metrics, follow_up.written());
-    try std.testing.expect(
-        h.shell.retainedStructuredBytesForCommandOutput() <=
-            h.shell.max_retained_transcript_bytes,
-    );
+    // The transcript window drops everything before the code block.
+    var dropped: std.ArrayList(u32) = .empty;
+    defer dropped.deinit(h.alloc);
+    for (h.shell.notebook.entries.items) |entry| {
+        if (entry.id() == code_block_id) break;
+        try dropped.append(h.alloc, entry.id());
+    }
+    try std.testing.expect(try @import("transcript/store.zig").dropEntriesAtomic(&h.shell, h.alloc, dropped.items));
     var retained_source = try h.shell.prepareTranscriptSource(h.alloc, null);
     defer retained_source.deinit(h.alloc);
     try std.testing.expect(std.mem.find(
@@ -3808,7 +3799,7 @@ test "structured command-output rewrite materializes committed transcript scroll
         "SYSTEM OUTPUT 02",
     ) == null);
 
-    // Retention removed the recorded entry, not its unexported publication.
+    // The drop removed the recorded entry, not its unexported publication.
     try std.testing.expect(h.shell.lookupAssistantSegments(first_assistant_id) == null);
     const rebased = h.shell.transcript_commit_state.stable;
     try std.testing.expect(std.mem.findScalar(u32, rebased.retention_identity.publication_entries, first_assistant_id) != null);
@@ -3820,7 +3811,7 @@ test "structured command-output rewrite materializes committed transcript scroll
     try std.testing.expectEqual(bytes_before_mutation, try h.file.length(std.testing.io));
     try std.testing.expectEqualStrings("", probe.history.items);
 
-    var seen_follow_up = [_]bool{false} ** 60;
+    var seen_follow_up: [60]bool = @splat(false);
     var accepted_rows: usize = 0;
     for (0..8) |_| {
         // Settlement may translate coordinates only for rows already exported.
@@ -3845,7 +3836,7 @@ test "structured command-output rewrite materializes committed transcript scroll
         var old_position: usize = 0;
         for (observed_old, 1..) |observed, index| {
             var buffer: [48]u8 = undefined;
-            const marker = try std.fmt.bufPrint(&buffer, "assistant table row {d}\n", .{index});
+            const marker = try std.mem.print(&buffer, "assistant table row {d}\n", .{index});
             try std.testing.expectEqual(@as(usize, @intFromBool(observed)), std.mem.count(u8, frame_text, marker));
             if (observed) {
                 const position = std.mem.find(u8, frame_text, marker).?;
@@ -3860,7 +3851,7 @@ test "structured command-output rewrite materializes committed transcript scroll
         };
         for (&seen_follow_up, 1..) |*seen, index| {
             var buffer: [48]u8 = undefined;
-            const marker = try std.fmt.bufPrint(&buffer, "follow-up retained row {d}\n", .{index});
+            const marker = try std.mem.print(&buffer, "follow-up retained row {d}\n", .{index});
             const count = std.mem.count(u8, frame_text, marker);
             try std.testing.expect(count <= 1);
             if (seen.* or std.mem.find(u8, published_prefix, marker) != null) try std.testing.expectEqual(@as(usize, 1), count);
@@ -3885,7 +3876,7 @@ test "structured command-output rewrite materializes committed transcript scroll
     previous = boundary;
     for (1..61) |index| {
         var buffer: [48]u8 = undefined;
-        const marker = try std.fmt.bufPrint(&buffer, "follow-up retained row {d}\n", .{index});
+        const marker = try std.mem.print(&buffer, "follow-up retained row {d}\n", .{index});
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, physical, marker));
         const position = std.mem.find(u8, physical, marker).?;
         try std.testing.expect(position > previous);
@@ -3895,8 +3886,8 @@ test "structured command-output rewrite materializes committed transcript scroll
     for (18..25) |index| {
         var first: [48]u8 = undefined;
         var second: [48]u8 = undefined;
-        const prior_marker = try std.fmt.bufPrint(&first, "assistant table row {d}\n", .{index - 1});
-        const marker = try std.fmt.bufPrint(&second, "assistant table row {d}\n", .{index});
+        const prior_marker = try std.mem.print(&first, "assistant table row {d}\n", .{index - 1});
+        const marker = try std.mem.print(&second, "assistant table row {d}\n", .{index});
         const old_start = std.mem.find(u8, observed_before, prior_marker).? + prior_marker.len;
         const old_end = std.mem.find(u8, observed_before, marker).?;
         const start = std.mem.find(u8, physical, prior_marker).? + prior_marker.len;
@@ -3950,7 +3941,7 @@ test "closed tool group finality flows through fixed point resolution and sealin
     try h.shell.initViewport(&h.metrics, 8);
     for (0..4) |index| {
         var line: [32]u8 = undefined;
-        const text = try std.fmt.bufPrint(&line, "startup row {d}\n", .{index});
+        const text = try std.mem.print(&line, "startup row {d}\n", .{index});
         _ = try h.shell.appendRawTranscriptEntry(alloc, text);
     }
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
@@ -3959,7 +3950,7 @@ test "closed tool group finality flows through fixed point resolution and sealin
     const group_a = types.ToolPresentationGroupId{ .turn_id = 92, .anchor_step_id = 1 };
     var group_a_call_ids: [18][20]u8 = undefined;
     for (0..group_a_call_ids.len) |index| {
-        const call_id = try std.fmt.bufPrint(
+        const call_id = try std.mem.print(
             &group_a_call_ids[index],
             "fixed-a-{d:0>2}",
             .{index},
@@ -4009,7 +4000,7 @@ test "completed tool group lets streamed assistant hard lines enter history" {
     try h.shell.initViewport(&h.metrics, 8);
     for (0..4) |index| {
         var line: [32]u8 = undefined;
-        const text = try std.fmt.bufPrint(&line, "startup row {d}\n", .{index});
+        const text = try std.mem.print(&line, "startup row {d}\n", .{index});
         _ = try h.shell.appendRawTranscriptEntry(alloc, text);
     }
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
@@ -4018,14 +4009,14 @@ test "completed tool group lets streamed assistant hard lines enter history" {
     const group = types.ToolPresentationGroupId{ .turn_id = 93, .anchor_step_id = 1 };
     var call_ids: [18][20]u8 = undefined;
     for (0..call_ids.len - 1) |index| {
-        const call_id = try std.fmt.bufPrint(
+        const call_id = try std.mem.print(
             &call_ids[index],
             "answer-a-{d:0>2}",
             .{index},
         );
         try applyCompletedReadForGroupFinalityResizeTest(&h, 93, call_id, group);
     }
-    const active_call_id = try std.fmt.bufPrint(
+    const active_call_id = try std.mem.print(
         &call_ids[call_ids.len - 1],
         "answer-a-{d:0>2}",
         .{call_ids.len - 1},
@@ -4086,7 +4077,7 @@ test "hidden auto approval lifecycle reposition adds no compact scroll rows" {
     var h = try Harness.init(std.testing.allocator, 80, 12, 4);
     defer h.deinit();
 
-    h.shell.max_transcript_bytes = 64;
+    h.shell.notebook.max_transcript_bytes = 64;
     try h.shell.initViewport(&h.metrics, 1);
     try h.shell.writeTranscriptClassified(
         h.alloc,
@@ -4114,7 +4105,7 @@ test "hidden auto approval lifecycle reposition adds no compact scroll rows" {
     );
     var committed_source = try h.shell.prepareTranscriptSource(h.alloc, null);
     defer committed_source.deinit(h.alloc);
-    try std.testing.expect(committed_source.bytes.len > h.shell.transcript.items.len);
+    try std.testing.expect(committed_source.bytes.len > h.shell.notebook.transcript.items.len);
 
     const id = types.ToolLifecycleId{
         .turn_id = 91,
@@ -4239,7 +4230,7 @@ test "long live command output keeps running tool visible with stable footer" {
 
     var line_index: usize = 1;
     while (line_index <= 18) : (line_index += 1) {
-        const line = try std.fmt.allocPrint(h.alloc, "line-{d}\n", .{line_index});
+        const line = try h.alloc.print("line-{d}\n", .{line_index});
         defer h.alloc.free(line);
         try h.shell.writeCommandOutputChunk(h.alloc, &h.metrics, commandOutputAnsiStyles(), .stdout, line, true);
     }
@@ -4259,7 +4250,7 @@ test "long live command output keeps running tool visible with stable footer" {
     const footer_after_first_batch = try findFirstDividerRowAfter(&h, 1);
 
     while (line_index <= 30) : (line_index += 1) {
-        const line = try std.fmt.allocPrint(h.alloc, "line-{d}\n", .{line_index});
+        const line = try h.alloc.print("line-{d}\n", .{line_index});
         defer h.alloc.free(line);
         try h.shell.writeCommandOutputChunk(h.alloc, &h.metrics, commandOutputAnsiStyles(), .stdout, line, true);
     }
@@ -4289,7 +4280,7 @@ test "resize keeps transcript-owned active command above output and thinking" {
     const status_id = try appendCompletedToolStatus(&h, "Resize activity active");
     var line_index: usize = 1;
     while (line_index <= 18) : (line_index += 1) {
-        const line = try std.fmt.allocPrint(h.alloc, "resize-line-{d}\n", .{line_index});
+        const line = try h.alloc.print("resize-line-{d}\n", .{line_index});
         defer h.alloc.free(line);
         try h.shell.writeCommandOutputChunk(
             h.alloc,
@@ -4382,7 +4373,7 @@ test "bottom assistant line ending mid-row keeps one blank row before footer" {
     defer body.deinit(h.alloc);
     var i: usize = 0;
     while (i < 12) : (i += 1) {
-        const line = try std.fmt.allocPrint(h.alloc, "filler line {d}\n", .{i});
+        const line = try h.alloc.print("filler line {d}\n", .{i});
         defer h.alloc.free(line);
         try body.appendSlice(h.alloc, line);
     }
@@ -4411,7 +4402,7 @@ test "approval banner keeps one blank row after bottom assistant line" {
     defer body.deinit(h.alloc);
     var i: usize = 0;
     while (i < 14) : (i += 1) {
-        const line = try std.fmt.allocPrint(h.alloc, "filler line {d}\n", .{i});
+        const line = try h.alloc.print("filler line {d}\n", .{i});
         defer h.alloc.free(line);
         try body.appendSlice(h.alloc, line);
     }
@@ -4442,7 +4433,7 @@ test "approval banner frames prompt after completed tool status" {
     defer body.deinit(h.alloc);
     var i: usize = 0;
     while (i < 10) : (i += 1) {
-        const line = try std.fmt.allocPrint(h.alloc, "filler line {d}\n", .{i});
+        const line = try h.alloc.print("filler line {d}\n", .{i});
         defer h.alloc.free(line);
         try body.appendSlice(h.alloc, line);
     }
@@ -4485,7 +4476,7 @@ test "welcome logo stays pinned while middle transcript rows overflow" {
     defer body.deinit(h.alloc);
     var i: usize = 0;
     while (i < 45) : (i += 1) {
-        const line = try std.fmt.allocPrint(h.alloc, "content line {d}\n", .{i});
+        const line = try h.alloc.print("content line {d}\n", .{i});
         defer h.alloc.free(line);
         try body.appendSlice(h.alloc, line);
     }
@@ -4513,7 +4504,7 @@ test "welcome logo stays pinned during footer-reserved overflow" {
     defer body.deinit(h.alloc);
     var i: usize = 0;
     while (i < 45) : (i += 1) {
-        const line = try std.fmt.allocPrint(h.alloc, "content line {d}\n", .{i});
+        const line = try h.alloc.print("content line {d}\n", .{i});
         defer h.alloc.free(line);
         try body.appendSlice(h.alloc, line);
     }
@@ -4551,7 +4542,7 @@ test "welcome pinning does not hide submitted user prompt" {
     defer body.deinit(h.alloc);
     var i: usize = 0;
     while (i < 28) : (i += 1) {
-        const line = try std.fmt.allocPrint(h.alloc, "assistant tail line {d}\n", .{i});
+        const line = try h.alloc.print("assistant tail line {d}\n", .{i});
         defer h.alloc.free(line);
         try body.appendSlice(h.alloc, line);
     }
@@ -4636,7 +4627,7 @@ test "render engine preserves transcript footer activity behavior" {
     defer filler.deinit(alloc);
     var filler_line: usize = 0;
     while (filler_line < 45) : (filler_line += 1) {
-        const line = try std.fmt.allocPrint(alloc, "overflow filler line {d}\n", .{filler_line});
+        const line = try alloc.print("overflow filler line {d}\n", .{filler_line});
         defer alloc.free(line);
         try filler.appendSlice(alloc, line);
     }
@@ -4750,7 +4741,7 @@ test "runtime decomposition preserves command output state and replaceable paint
     try expectGridNotContains(&h, "│ visible");
     try expectGridNotContains(&h, "│ hidden");
     try expectGridNotContains(&h, "ctrl+o to view");
-    try std.testing.expect(h.shell.replaceable_last_line);
+    try std.testing.expect(h.shell.notebook.replaceable_last_line);
     try std.testing.expectEqual(status_id, h.shell.replaceableEntryId().?);
 
     try std.testing.expect(try h.shell.setTranscriptPresentationDepth(h.alloc, .full));
@@ -4759,8 +4750,9 @@ test "runtime decomposition preserves command output state and replaceable paint
     try h.flush();
 
     try expectGridContains(&h, "Tests passed");
-    try expectGridContains(&h, "│ visible");
-    try expectGridContains(&h, "│ hidden");
+    // Ctrl+O shows output under the tool at the detail indent, no rail.
+    try expectGridContains(&h, "    visible");
+    try expectGridContains(&h, "    hidden");
     try expectGridNotContains(&h, "command lines folded");
 
     try h.driveResize(72, 24, 4, false);
@@ -4770,8 +4762,9 @@ test "runtime decomposition preserves command output state and replaceable paint
     try h.flush();
 
     try expectGridContains(&h, "Tests passed");
-    try expectGridContains(&h, "│ visible");
-    try expectGridContains(&h, "│ hidden");
+    // Ctrl+O shows output under the tool at the detail indent, no rail.
+    try expectGridContains(&h, "    visible");
+    try expectGridContains(&h, "    hidden");
     try expectGridNotContains(&h, "command lines folded");
 
     try std.testing.expect(try h.shell.setTranscriptPresentationDepth(h.alloc, .inline_mode));
@@ -4783,12 +4776,12 @@ test "runtime decomposition preserves command output state and replaceable paint
     try expectGridNotContains(&h, "│ visible");
     try expectGridNotContains(&h, "│ hidden");
     try expectGridNotContains(&h, "ctrl+o to view");
-    try std.testing.expect(h.shell.replaceable_last_line);
+    try std.testing.expect(h.shell.notebook.replaceable_last_line);
     try std.testing.expectEqual(status_id, h.shell.replaceableEntryId().?);
-    try std.testing.expect(h.shell.replaceable_start <= h.shell.transcript.items.len);
-    try std.testing.expectEqual(@as(usize, 1), h.shell.command_output_blocks.items.len);
-    try std.testing.expectEqualStrings("visible", h.shell.command_output_blocks.items[0].lines.items[0].text);
-    try std.testing.expectEqualStrings("hidden", h.shell.command_output_blocks.items[0].lines.items[1].text);
+    try std.testing.expect(h.shell.notebook.replaceable_start <= h.shell.notebook.transcript.items.len);
+    try std.testing.expectEqual(@as(usize, 1), h.shell.notebook.command_output_blocks.items.len);
+    try std.testing.expectEqualStrings("visible", h.shell.notebook.command_output_blocks.items[0].lines.items[0].text);
+    try std.testing.expectEqualStrings("hidden", h.shell.notebook.command_output_blocks.items[0].lines.items[1].text);
 }
 
 fn checkNextPromptAdmissionPreservesCommittedHistory(resize_before_cancel: bool) !void {
@@ -4810,7 +4803,7 @@ fn checkNextPromptAdmissionPreservesCommittedHistory(resize_before_cancel: bool)
         "SCROLLBACK_LINE_19\nSCROLLBACK_LINE_20\nSCROLLBACK_LINE_21\n" ++
         "SCROLLBACK_LINE_22\nSCROLLBACK_LINE_23\n" ++
         "\x1b[1mSCROLLBACK_LINE_24";
-    const draft = "unsent composer draft " ** 8;
+    const draft = text_utils.repeat("unsent composer draft ", 8);
 
     try h.shell.initViewport(&h.metrics, 1);
     _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, response);
@@ -4905,7 +4898,7 @@ test "long context notice survives full transcript growth and later compact resi
     defer approval.deinit(alloc);
 
     try h.shell.initViewport(&h.metrics, 1);
-    const notice_body = ("x" ** 377) ++ "\n";
+    const notice_body = text_utils.repeat("x", 377) ++ "\n";
     h.shell.setCommandOutputRenderPolicy(commandOutputAnsiStyles());
     _ = try h.shell.appendSemanticNotice(alloc, .{
         .topic = "context",
@@ -4913,25 +4906,25 @@ test "long context notice survives full transcript growth and later compact resi
         .body = notice_body,
         .visibility = .full_only,
     });
-    try std.testing.expectEqual(@as(usize, 1), h.shell.entries.items.len);
-    try std.testing.expect(h.shell.entries.items[0] == .semantic_notice);
-    try std.testing.expectEqualStrings("context", h.shell.entries.items[0].semantic_notice.topic);
-    try std.testing.expectEqualStrings(notice_body, h.shell.entries.items[0].semantic_notice.body);
-    try std.testing.expectEqual(types.NoticeVisibility.full_only, h.shell.entries.items[0].semantic_notice.visibility);
+    try std.testing.expectEqual(@as(usize, 1), h.shell.notebook.entries.items.len);
+    try std.testing.expect(h.shell.notebook.entries.items[0] == .semantic_notice);
+    try std.testing.expectEqualStrings("context", h.shell.notebook.entries.items[0].semantic_notice.topic);
+    try std.testing.expectEqualStrings(notice_body, h.shell.notebook.entries.items[0].semantic_notice.body);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, h.shell.notebook.entries.items[0].semantic_notice.visibility);
     const rendered_notice = try render_engine.transcript_blocks.renderSemanticNotice(
         alloc,
         .{
-            .topic = h.shell.entries.items[0].semantic_notice.topic,
-            .tone = h.shell.entries.items[0].semantic_notice.tone,
-            .body = h.shell.entries.items[0].semantic_notice.body,
-            .visibility = h.shell.entries.items[0].semantic_notice.visibility,
+            .topic = h.shell.notebook.entries.items[0].semantic_notice.topic,
+            .tone = h.shell.notebook.entries.items[0].semantic_notice.tone,
+            .body = h.shell.notebook.entries.items[0].semantic_notice.body,
+            .visibility = h.shell.notebook.entries.items[0].semantic_notice.visibility,
         },
         commandOutputAnsiStyles(),
         123,
     );
     defer alloc.free(rendered_notice);
     try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, rendered_notice, "\n") + 1);
-    try std.testing.expectEqualStrings("", h.shell.transcript.items);
+    try std.testing.expectEqualStrings("", h.shell.notebook.transcript.items);
 
     try h.shell.writeTranscriptClassified(
         alloc,
@@ -4957,7 +4950,7 @@ test "long context notice survives full transcript growth and later compact resi
         return error.TestExpectedAssistantSegments;
     for (0..25) |index| {
         var line: [48]u8 = undefined;
-        const text = try std.fmt.bufPrint(&line, "later response row {d}\n", .{index + 1});
+        const text = try std.mem.print(&line, "later response row {d}\n", .{index + 1});
         try assistant.text.appendSlice(alloc, text);
     }
     var ctx = defaultFooterContext(&input);
@@ -5091,13 +5084,13 @@ test "folded command output survives canonical resize repaint" {
     try h.flush();
     try std.testing.expectEqual(@as(u16, 1), h.shell.viewport_top_row);
     try std.testing.expect(!h.shell.terminal_reset_pending);
-    if (std.mem.count(u8, h.shell.transcript.items, "fold-hidden-one") != 1) {
+    if (std.mem.count(u8, h.shell.notebook.transcript.items, "fold-hidden-one") != 1) {
         return error.TestExpectedOneFoldedStdoutMarker;
     }
-    if (std.mem.count(u8, h.shell.transcript.items, "fold-hidden-two") != 1) {
+    if (std.mem.count(u8, h.shell.notebook.transcript.items, "fold-hidden-two") != 1) {
         return error.TestExpectedOneFoldedStderrMarker;
     }
-    if (std.mem.count(u8, h.shell.transcript.items, "compatible-live-output") != 1) {
+    if (std.mem.count(u8, h.shell.notebook.transcript.items, "compatible-live-output") != 1) {
         return error.TestExpectedOneCompatibleOutputMarker;
     }
     try expectGridContains(&h, "fold-hidden-one");
@@ -5121,7 +5114,7 @@ test "folded command output survives canonical resize repaint" {
     );
     try std.testing.expectEqual(
         @as(usize, 1),
-        std.mem.count(u8, h.shell.transcript.items, "post-restore-output"),
+        std.mem.count(u8, h.shell.notebook.transcript.items, "post-restore-output"),
     );
 }
 
@@ -5166,7 +5159,7 @@ test "entry-bound shimmer resolves inside pinned welcome tail selection" {
     defer body.deinit(h.alloc);
     var i: usize = 0;
     while (i < 28) : (i += 1) {
-        const line = try std.fmt.allocPrint(h.alloc, "content line {d}\n", .{i});
+        const line = try h.alloc.print("content line {d}\n", .{i});
         defer h.alloc.free(line);
         try body.appendSlice(h.alloc, line);
     }
@@ -5201,7 +5194,7 @@ test "long transcript overflow does not start or end on orphan gap rows" {
     try h.shell.initViewport(&h.metrics, 1);
     var i: usize = 0;
     while (i < 12) : (i += 1) {
-        const line = try std.fmt.allocPrint(h.alloc, "block-{d}\n", .{i});
+        const line = try h.alloc.print("block-{d}\n", .{i});
         defer h.alloc.free(line);
         _ = try h.shell.appendSemanticNotice(h.alloc, .{
             .topic = "system",
@@ -5276,16 +5269,16 @@ test "settled resize reflows recorded entries instead of a poisoned cache" {
         "recorded after poison wraps across the resized viewport\n",
         .subagent_status,
     );
-    h.shell.transcript.clearRetainingCapacity();
-    try h.shell.transcript.appendSlice(alloc, "poisoned resize cache\n");
-    h.shell.transcript_cache_origin_untrimmed = false;
+    h.shell.notebook.transcript.clearRetainingCapacity();
+    try h.shell.notebook.transcript.appendSlice(alloc, "poisoned resize cache\n");
+    h.shell.notebook.transcript_cache_origin_untrimmed = false;
 
     try h.driveResize(24, 16, 4, true);
 
     try expectGridContains(&h, "recorded after poison");
     try expectGridNotContains(&h, "poisoned resize cache");
     try std.testing.expect(
-        std.mem.find(u8, h.shell.transcript.items, "recorded after poison") != null,
+        std.mem.find(u8, h.shell.notebook.transcript.items, "recorded after poison") != null,
     );
 }
 
@@ -5412,7 +5405,7 @@ test "clean footer frame does not spam trace on idle ticks" {
 
     const root = try io_mod.dirRealpathAlloc(h.alloc, h.tmp.dir, ".");
     defer h.alloc.free(root);
-    const trace_path = try std.fs.path.join(h.alloc, &.{ root, "trace.log" });
+    const trace_path = try std.Io.Dir.path.join(h.alloc, &.{ root, "trace.log" });
     defer h.alloc.free(trace_path);
 
     debug_trace.resetForTest();
@@ -5770,7 +5763,7 @@ test "slash picker dismissal releases reserved picker rows" {
     );
     try std.testing.expectEqual(@as(u16, 9), h.shell.committed_frame_layout.footer_area.top);
     const picker_anchor = h.shell.stableTranscriptProjectionForFlow(
-        h.shell.transcript.items,
+        h.shell.notebook.transcript.items,
     ) orelse return error.TestExpectedStableTranscript;
     try std.testing.expectEqual(
         picker_anchor.visual_offset,
@@ -5789,7 +5782,7 @@ test "slash picker dismissal releases reserved picker rows" {
     try std.testing.expectEqual(@as(u16, 0), h.last_frame.planned_scroll_rows);
     try std.testing.expectEqual(@as(u16, 0), h.last_frame.committed_scroll_rows);
     const dismissed_anchor = h.shell.stableTranscriptProjectionForFlow(
-        h.shell.transcript.items,
+        h.shell.notebook.transcript.items,
     ) orelse return error.TestExpectedStableTranscript;
     try std.testing.expect(
         dismissed_anchor.history_visual_offset >= picker_anchor.history_visual_offset,
@@ -5850,7 +5843,7 @@ test "slash picker dismissal resolves transcript extent before layout convergenc
     defer transcript.deinit(alloc);
     for (0..82) |line_number| {
         var line_buf: [128]u8 = undefined;
-        const line = try std.fmt.bufPrint(
+        const line = try std.mem.print(
             &line_buf,
             "ATOMIC_RENDER_LINE_{d:0>3} carries deterministic resumed transcript geometry.",
             .{line_number},
@@ -5865,7 +5858,7 @@ test "slash picker dismissal resolves transcript extent before layout convergenc
         .images = &.{},
     });
     _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, transcript.items);
-    h.shell.transcript_release = h.shell.transcript_release.with_assistant_tail_writable(false);
+    h.shell.notebook.transcript_release = h.shell.notebook.transcript_release.with_assistant_tail_writable(false);
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
     try std.testing.expectEqual(@as(u16, 71), h.shell.last_visible_transcript_last_row);
@@ -6055,7 +6048,7 @@ test "compact picker dismissal preserves committed history floor" {
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
     const picker_anchor = h.shell.stableTranscriptProjectionForFlow(
-        h.shell.transcript.items,
+        h.shell.notebook.transcript.items,
     ) orelse return error.TestExpectedStableTranscript;
     try std.testing.expectEqual(
         picker_anchor.visual_offset,
@@ -6096,7 +6089,7 @@ test "compact picker dismissal preserves committed history floor" {
         h.last_frame.document_append_clear_rows,
     );
     const dismissed_anchor = h.shell.stableTranscriptProjectionForFlow(
-        h.shell.transcript.items,
+        h.shell.notebook.transcript.items,
     ) orelse return error.TestExpectedStableTranscript;
     try std.testing.expect(
         dismissed_anchor.history_visual_offset >= picker_anchor.history_visual_offset,
@@ -6117,7 +6110,7 @@ test "short notice after picker selection keeps footer compact" {
     defer transcript.deinit(alloc);
     for (1..71) |line_number| {
         var line_buf: [24]u8 = undefined;
-        const line = try std.fmt.bufPrint(&line_buf, "history line {d}\n", .{line_number});
+        const line = try std.mem.print(&line_buf, "history line {d}\n", .{line_number});
         try transcript.appendSlice(alloc, line);
     }
 
@@ -6250,7 +6243,7 @@ test "picker growth advances history while shrink and dismissal do not" {
     defer transcript.deinit(alloc);
     for (1..71) |line_number| {
         var line_buf: [16]u8 = undefined;
-        const line = try std.fmt.bufPrint(&line_buf, "{d}.\n", .{line_number});
+        const line = try std.mem.print(&line_buf, "{d}.\n", .{line_number});
         try transcript.appendSlice(alloc, line);
     }
 
@@ -6272,7 +6265,7 @@ test "picker growth advances history while shrink and dismissal do not" {
         h.last_frame.committed_scroll_rows,
     );
     const slash_anchor = h.shell.stableTranscriptProjectionForFlow(
-        h.shell.transcript.items,
+        h.shell.notebook.transcript.items,
     ) orelse return error.TestExpectedStableTranscript;
     try std.testing.expectEqual(
         slash_anchor.visual_offset,
@@ -6302,7 +6295,7 @@ test "picker growth advances history while shrink and dismissal do not" {
     try std.testing.expectEqual(@as(u16, 0), h.last_frame.planned_scroll_rows);
     try std.testing.expectEqual(@as(u16, 0), h.last_frame.committed_scroll_rows);
     const dismissed_anchor = h.shell.stableTranscriptProjectionForFlow(
-        h.shell.transcript.items,
+        h.shell.notebook.transcript.items,
     ) orelse return error.TestExpectedStableTranscript;
     try std.testing.expect(
         dismissed_anchor.history_visual_offset >= slash_anchor.history_visual_offset,
@@ -6331,7 +6324,7 @@ test "slash main page renders header categories selection range and contextual c
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    try expectGridContains(&h, "Commands 36 · type to filter");
+    try expectGridContains(&h, "Commands 40 · type to filter");
     try expectGridContains(&h, "1–6");
     try expectGridContains(&h, "/help");
     try expectGridContains(&h, "General");
@@ -6352,7 +6345,7 @@ test "slash main page renders header categories selection range and contextual c
 
     try expectGridContains(&h, "ask");
     try expectGridContains(&h, "test-model");
-    try expectGridNotContains(&h, "Commands 36");
+    try expectGridNotContains(&h, "Commands 40");
     try expectGridNotContains(&h, "↑↓ navigate");
 }
 
@@ -6617,7 +6610,7 @@ test "compact command completion keeps restored history footer stable" {
     defer approval.deinit(alloc);
 
     try h.shell.initViewport(&h.metrics, 1);
-    _ = try h.shell.appendRawTranscriptEntry(alloc, "history\n" ** 30);
+    _ = try h.shell.appendRawTranscriptEntry(alloc, text_utils.repeat("history\n", 30));
     const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "command" };
     _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
         .id = id,
@@ -6685,7 +6678,7 @@ test "inline approval footer reflow replays displaced transcript history" {
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    const transcript_before = try alloc.dupe(u8, h.shell.transcript.items);
+    const transcript_before = try alloc.dupe(u8, h.shell.notebook.transcript.items);
     defer alloc.free(transcript_before);
     const idle_footer_top = h.shell.committed_frame_layout.footer_area.top;
     const idle_footer_extra = h.shell.extra_input_rows;
@@ -6705,7 +6698,7 @@ test "inline approval footer reflow replays displaced transcript history" {
             h.shell.footer_reserved_base_rows != idle_footer_base_rows,
     );
     try expectGridContains(&h, "Would you like to run the following command?");
-    try std.testing.expectEqualStrings(transcript_before, h.shell.transcript.items);
+    try std.testing.expectEqualStrings(transcript_before, h.shell.notebook.transcript.items);
     const footer_history_rows = h.last_frame.planned_scroll_rows;
     try std.testing.expect(footer_history_rows > 0);
     try std.testing.expectEqual(footer_history_rows, h.last_frame.committed_scroll_rows);
@@ -6721,7 +6714,7 @@ test "inline approval footer reflow replays displaced transcript history" {
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    try std.testing.expectEqualStrings(transcript_before, h.shell.transcript.items);
+    try std.testing.expectEqualStrings(transcript_before, h.shell.notebook.transcript.items);
     try std.testing.expectEqual(@as(u16, 0), h.last_frame.planned_scroll_rows);
     try std.testing.expectEqual(@as(u16, 0), h.last_frame.committed_scroll_rows);
     try std.testing.expectEqual(@as(u16, 0), h.last_frame.unplanned_scroll_rows);
@@ -6899,17 +6892,17 @@ test "inline approval footer reflow preserves concurrent transcript progress" {
     try std.testing.expect(h.last_frame.document_append_bytes > 0);
     try std.testing.expectEqual(
         @as(usize, 1),
-        std.mem.count(u8, h.shell.transcript.items, append_one),
+        std.mem.count(u8, h.shell.notebook.transcript.items, append_one),
     );
     try std.testing.expectEqual(
         @as(usize, 1),
-        std.mem.count(u8, h.shell.transcript.items, append_two),
+        std.mem.count(u8, h.shell.notebook.transcript.items, append_two),
     );
     try std.testing.expectEqual(@as(usize, 1), try countGridOccurrences(&h, append_one));
     try std.testing.expectEqual(@as(usize, 1), try countGridOccurrences(&h, append_two));
 
     // Closing the producer has no completed-row debt left to settle.
-    h.shell.transcript_release = h.shell.transcript_release.with_assistant_tail_writable(false);
+    h.shell.notebook.transcript_release = h.shell.notebook.transcript_release.with_assistant_tail_writable(false);
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -6967,7 +6960,7 @@ test "slash picker release keeps concurrent transcript progress single-painted" 
     try h.flush();
     try std.testing.expect(h.shell.committed_frame_layout.footer_area.top < idle_footer_top);
     const picker_anchor = h.shell.stableTranscriptProjectionForFlow(
-        h.shell.transcript.items,
+        h.shell.notebook.transcript.items,
     ) orelse return error.TestExpectedStableTranscript;
 
     const append_one = "SLASH_RELEASE_APPEND_01";
@@ -6987,7 +6980,7 @@ test "slash picker release keeps concurrent transcript progress single-painted" 
     try std.testing.expectEqual(@as(u16, 0), h.last_frame.unplanned_scroll_rows);
     try std.testing.expectEqual(@as(usize, 0), h.last_frame.document_append_bytes);
     const dismissed_anchor = h.shell.stableTranscriptProjectionForFlow(
-        h.shell.transcript.items,
+        h.shell.notebook.transcript.items,
     ) orelse return error.TestExpectedStableTranscript;
     try std.testing.expect(
         dismissed_anchor.history_visual_offset >= picker_anchor.history_visual_offset,
@@ -7041,11 +7034,11 @@ test "slash picker release does not scroll transcript growth that still fits" {
     try std.testing.expectEqual(@as(usize, 0), h.last_frame.document_append_bytes);
     try std.testing.expectEqual(
         @as(usize, 1),
-        std.mem.count(u8, h.shell.transcript.items, append_one),
+        std.mem.count(u8, h.shell.notebook.transcript.items, append_one),
     );
     try std.testing.expectEqual(
         @as(usize, 1),
-        std.mem.count(u8, h.shell.transcript.items, append_two),
+        std.mem.count(u8, h.shell.notebook.transcript.items, append_two),
     );
 }
 
@@ -7065,7 +7058,7 @@ test "replaceable line survives a replay_viewport pass" {
     );
     try std.testing.expectEqualStrings(
         "start\n\nprogress two\n",
-        h.shell.transcript.items,
+        h.shell.notebook.transcript.items,
     );
 }
 
@@ -7152,7 +7145,7 @@ test "large transcript preserves direct append across shrink grow and footer set
     h.shell.resize_history_row_delta = null;
 
     const before_settle = h.shell.stableTranscriptProjectionForFlow(
-        h.shell.transcript.items,
+        h.shell.notebook.transcript.items,
     ) orelse return error.TestExpectedStableTranscript;
     const before_layout_id = h.shell.transcriptCommitDiagnostic().layout_id;
     h.shell.render_requests.request(.footer);
@@ -7171,7 +7164,7 @@ test "large transcript preserves direct append across shrink grow and footer set
     try std.testing.expectEqual(@as(usize, 0), h.last_frame.changed_cells);
 
     const after_settle = h.shell.stableTranscriptProjectionForFlow(
-        h.shell.transcript.items,
+        h.shell.notebook.transcript.items,
     ) orelse return error.TestExpectedStableTranscript;
     try std.testing.expectEqualDeep(before_settle.selection, after_settle.selection);
     try std.testing.expectEqual(before_settle.visual_offset, after_settle.visual_offset);
@@ -7270,22 +7263,22 @@ test "rapid settled resizes retain the four-skill transcript" {
     }
     try std.testing.expectEqual(
         @as(usize, 2),
-        std.mem.count(u8, h.shell.transcript.items, "Visible skills (4):"),
+        std.mem.count(u8, h.shell.notebook.transcript.items, "Visible skills (4):"),
     );
     try std.testing.expectEqual(
         @as(usize, 2),
-        std.mem.count(u8, h.shell.transcript.items, "Managed installs (4):"),
+        std.mem.count(u8, h.shell.notebook.transcript.items, "Managed installs (4):"),
     );
     for (0..4) |index| {
         var marker_buf: [32]u8 = undefined;
-        const skill_marker = try std.fmt.bufPrint(
+        const skill_marker = try std.mem.print(
             &marker_buf,
             "skill-{d:0>3}:",
             .{index},
         );
         try std.testing.expectEqual(
             @as(usize, 2),
-            std.mem.count(u8, h.shell.transcript.items, skill_marker),
+            std.mem.count(u8, h.shell.notebook.transcript.items, skill_marker),
         );
     }
     try std.testing.expectEqual(
@@ -7382,7 +7375,7 @@ test "visual epoch reset reanchors at row one and preserves viewport reservation
     try std.testing.expect(std.mem.find(u8, emitted, "\x1b[3J") != null);
     try expectGridContains(&h, "welcome after clear");
     try expectGridNotContains(&h, "old visual epoch");
-    try std.testing.expectEqual(@as(usize, 2), h.shell.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 2), h.shell.notebook.entries.items.len);
 
     var projection = try h.shell.buildFullTranscriptProjection(alloc, null);
     defer projection.deinit(alloc);
@@ -7428,7 +7421,7 @@ test "multi-row replaceable line clears every old visual row on replace" {
     _ = try h.shell.replaceTrailingTranscriptLine(alloc, &h.metrics, "done\n");
     try h.flush();
 
-    try std.testing.expectEqualStrings("header\ndone\n", h.shell.transcript.items);
+    try std.testing.expectEqualStrings("header\ndone\n", h.shell.notebook.transcript.items);
 
     var r: u16 = 1;
     while (r <= h.vt.rows) : (r += 1) {
@@ -7530,10 +7523,10 @@ test "large tabbed user turn keeps frame scroll plan aligned" {
 
     const raw_prompt =
         "\tTAB_START_0001\tquoted=\"value 1\"\tansi_like=\\x1b[32mgreen\\x1b[0m\n" ++
-        "LONGTOKEN_" ++ ("X" ** 220) ++ "_0003\n" ++
+        "LONGTOKEN_" ++ text_utils.repeat("X", 220) ++ "_0003\n" ++
         "    indented code block tok0 tok1 tok2 tok3 tok4 tok5 tok6 tok7 tok8 tok9 tok10 tok11\n" ++
         "Pathish ~/tmp/example/nested/nested/nested/nested/nested/nested/nested/nested/file_12.txt\n" ++
-        "MARKER_0013 " ++ ("word " ** 24) ++ "word\n" ++
+        "MARKER_0013 " ++ text_utils.repeat("word ", 24) ++ "word\n" ++
         "\tTAB_START_0015\tquoted=\"value 15\"\tansi_like=\\x1b[32mgreen\\x1b[0m\n" ++
         "\tTAB_START_0029\tquoted=\"value 29\"\tansi_like=\\x1b[32mgreen\\x1b[0m\n" ++
         "\tTAB_START_0043\tquoted=\"value 43\"\tansi_like=\\x1b[32mgreen\\x1b[0m\n" ++
@@ -7589,17 +7582,17 @@ test "paint regenerates user card bytes at current cols" {
     _ = try h.shell.appendUserTurnOwned(alloc, .{ .text = text, .images = &.{} });
 
     try h.renderTranscriptFrame();
-    try std.testing.expectEqual(@as(u16, 80), h.shell.last_rendered_cols);
-    const wide_bytes = try alloc.dupe(u8, h.shell.transcript.items);
+    try std.testing.expectEqual(@as(u16, 80), h.shell.notebook.last_rendered_cols);
+    const wide_bytes = try alloc.dupe(u8, h.shell.notebook.transcript.items);
     defer alloc.free(wide_bytes);
     try std.testing.expect(wide_bytes.len > 0);
 
     h.shell.layout = layoutFor(30, 24, 4);
     try h.renderTranscriptFrame();
-    try std.testing.expectEqual(@as(u16, 30), h.shell.last_rendered_cols);
+    try std.testing.expectEqual(@as(u16, 30), h.shell.notebook.last_rendered_cols);
 
-    try std.testing.expect(!std.mem.eql(u8, wide_bytes, h.shell.transcript.items));
-    try std.testing.expect(h.shell.transcript.items.len > wide_bytes.len);
+    try std.testing.expect(!std.mem.eql(u8, wide_bytes, h.shell.notebook.transcript.items));
+    try std.testing.expect(h.shell.notebook.transcript.items.len > wide_bytes.len);
 }
 
 test "paint regenerates assistant text with wraps at current cols" {
@@ -7611,20 +7604,20 @@ test "paint regenerates assistant text with wraps at current cols" {
 
     const assistant_id = try h.shell.appendAssistantTurnEntry(alloc);
     const segs = h.shell.lookupAssistantSegments(assistant_id) orelse unreachable;
-    const body = "abcdefghijklmnopqrstuvwxyz0123456789" ** 4;
+    const body = text_utils.repeat("abcdefghijklmnopqrstuvwxyz0123456789", 4);
     try segs.text.appendSlice(alloc, body[0..120]);
 
     try h.renderTranscriptFrame();
-    const wide_newlines = std.mem.count(u8, h.shell.transcript.items, "\n");
-    try std.testing.expect(std.mem.startsWith(u8, h.shell.transcript.items, "  "));
+    const wide_newlines = std.mem.count(u8, h.shell.notebook.transcript.items, "\n");
+    try std.testing.expect(std.mem.startsWith(u8, h.shell.notebook.transcript.items, "  "));
 
     h.shell.layout = layoutFor(30, 24, 4);
     try h.renderTranscriptFrame();
-    const narrow_newlines = std.mem.count(u8, h.shell.transcript.items, "\n");
+    const narrow_newlines = std.mem.count(u8, h.shell.notebook.transcript.items, "\n");
 
     try std.testing.expect(narrow_newlines > wide_newlines);
-    try std.testing.expect(std.mem.startsWith(u8, h.shell.transcript.items, "  "));
-    var lines = std.mem.splitScalar(u8, h.shell.transcript.items, '\n');
+    try std.testing.expect(std.mem.startsWith(u8, h.shell.notebook.transcript.items, "  "));
+    var lines = std.mem.splitScalar(u8, h.shell.notebook.transcript.items, '\n');
     while (lines.next()) |line| {
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 30);
     }
@@ -7643,10 +7636,10 @@ test "paint refreshes replaceable_start to trailing raw_bytes entry" {
 
     try h.renderTranscriptFrame();
 
-    try std.testing.expect(h.shell.replaceable_last_line);
+    try std.testing.expect(h.shell.notebook.replaceable_last_line);
     try std.testing.expectEqualStrings(
         "\x1b[38;5;245mspinner\x1b[0m",
-        h.shell.transcript.items[h.shell.replaceable_start..],
+        h.shell.notebook.transcript.items[h.shell.notebook.replaceable_start..],
     );
 }
 
@@ -7720,7 +7713,7 @@ test "theme reset retints fx entries and replays the retained transcript once" {
     );
     const assistant_id = try h.shell.appendAssistantTurnEntry(alloc);
     const assistant = h.shell.lookupAssistantSegments(assistant_id) orelse unreachable;
-    try assistant.text.appendSlice(alloc, "\x1b[38;5;245mFX THEME INLINE CODE\x1b[39m\n");
+    try assistant.text.appendSlice(alloc, "\x1b[38;5;255mFX THEME INLINE CODE\x1b[39m\n");
 
     try h.renderTranscriptFrame();
     try h.flush();
@@ -7737,25 +7730,25 @@ test "theme reset retints fx entries and replays the retained transcript once" {
     const emitted = try readEmittedSince(&h, before);
     defer alloc.free(emitted);
 
-    try std.testing.expect(std.mem.indexOf(u8, emitted, "\x1b[3J") != null);
+    try std.testing.expect(std.mem.find(u8, emitted, "\x1b[3J") != null);
     try std.testing.expect(!h.shell.terminal_reset_pending);
     try std.testing.expectEqual(@as(u16, 1), h.shell.viewport_top_row);
     try std.testing.expectEqual(min_visible_rows, h.shell.min_visible_viewport_rows);
     try std.testing.expectEqualStrings(
         "\x1b[38;5;238mFX THEME TOOL\x1b[0m\n",
-        h.shell.entries.items[1].raw_bytes.bytes,
+        h.shell.notebook.entries.items[1].raw_bytes.bytes,
     );
     try std.testing.expectEqualStrings(
         "\x1b[38;5;252mEXTERNAL COMMAND COLOR\x1b[0m\n",
-        h.shell.entries.items[2].raw_bytes.bytes,
+        h.shell.notebook.entries.items[2].raw_bytes.bytes,
     );
     try std.testing.expectEqualStrings(
-        "\x1b[38;5;247mFX THEME INLINE CODE\x1b[39m\n",
+        "\x1b[38;5;235mFX THEME INLINE CODE\x1b[39m\n",
         h.shell.lookupAssistantSegments(assistant_id).?.text.items,
     );
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, h.shell.transcript.items, "FX THEME HEADER"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, h.shell.transcript.items, "FX THEME TOOL"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, h.shell.transcript.items, "FX THEME INLINE CODE"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, h.shell.notebook.transcript.items, "FX THEME HEADER"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, h.shell.notebook.transcript.items, "FX THEME TOOL"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, h.shell.notebook.transcript.items, "FX THEME INLINE CODE"));
     try expectGridContains(&h, "FX THEME HEADER");
     try expectGridContains(&h, "tool activity");
     try expectGridContains(&h, "FX THEME INLINE CODE");
@@ -7804,7 +7797,7 @@ pub fn testReconstructiveFullTranscriptReplay() !void {
     const middle_marker = "REPLAY-MARKER-030";
     const final_marker = "REPLAY-MARKER-059";
     const reset_idx = std.mem.find(u8, emitted, "\x1b[3J") orelse return error.TestMissingTerminalReset;
-    const replay_origin_idx = std.mem.indexOfPos(
+    const replay_origin_idx = std.mem.findPos(
         u8,
         emitted,
         reset_idx,
@@ -7853,10 +7846,10 @@ test "turn ordering produces user → assistant → user entries with monotonic 
     const text_b = try alloc.dupe(u8, "prompt B");
     const id_b = try h.shell.appendUserTurnOwned(alloc, .{ .text = text_b, .images = &.{} });
 
-    try std.testing.expectEqual(@as(usize, 3), h.shell.entries.items.len);
-    try std.testing.expect(h.shell.entries.items[0] == .user_turn);
-    try std.testing.expect(h.shell.entries.items[1] == .assistant_turn);
-    try std.testing.expect(h.shell.entries.items[2] == .user_turn);
+    try std.testing.expectEqual(@as(usize, 3), h.shell.notebook.entries.items.len);
+    try std.testing.expect(h.shell.notebook.entries.items[0] == .user_turn);
+    try std.testing.expect(h.shell.notebook.entries.items[1] == .assistant_turn);
+    try std.testing.expect(h.shell.notebook.entries.items[2] == .user_turn);
 
     try std.testing.expect(id_a < id_assistant);
     try std.testing.expect(id_assistant < id_b);
@@ -7894,7 +7887,7 @@ test "partial-tail emission fills top rows when an entry overflows the band" {
 
     const assistant_id = try h.shell.appendAssistantTurnEntry(alloc);
     const segs = h.shell.lookupAssistantSegments(assistant_id) orelse unreachable;
-    const body = "abcdefghijklmnopqrstuvwxyz0123456789" ** 6;
+    const body = text_utils.repeat("abcdefghijklmnopqrstuvwxyz0123456789", 6);
     try segs.text.appendSlice(alloc, body[0..200]);
 
     try h.renderTranscriptFrame();
@@ -7918,7 +7911,7 @@ test "partial-tail emission drops SGR state from the oldest-visible line" {
 
     try h.shell.initViewport(&h.metrics, 1);
 
-    const line = "\x1b[1m" ++ ("X" ** 200) ++ "\x1b[0m\n";
+    const line = "\x1b[1m" ++ text_utils.repeat("X", 200) ++ "\x1b[0m\n";
     try h.shell.writeTranscript(alloc, &h.metrics, line, true);
     try h.flush();
 
@@ -7973,9 +7966,9 @@ test "narrow-drag resize pins overflowing content to content_bottom" {
     defer h.deinit();
     try h.shell.initViewport(&h.metrics, 1);
 
-    try h.shell.writeTranscript(alloc, &h.metrics, ("A" ** 3000) ++ "\n", true);
-    try h.shell.writeTranscript(alloc, &h.metrics, ("B" ** 3000) ++ "\n", true);
-    try h.shell.writeTranscript(alloc, &h.metrics, ("C" ** 3000) ++ "\n", true);
+    try h.shell.writeTranscript(alloc, &h.metrics, text_utils.repeat("A", 3000) ++ "\n", true);
+    try h.shell.writeTranscript(alloc, &h.metrics, text_utils.repeat("B", 3000) ++ "\n", true);
+    try h.shell.writeTranscript(alloc, &h.metrics, text_utils.repeat("C", 3000) ++ "\n", true);
     try h.flush();
 
     try h.driveResize(30, 40, 4, true);
@@ -8073,8 +8066,8 @@ const CapacityWritePath = enum {
 
 fn prepareCapacityHarness() !Harness {
     var h = try Harness.init(std.testing.allocator, 40, 12, 4);
-    h.shell.transcript.clearAndFree(h.alloc);
-    h.shell.max_transcript_bytes = 8 * 1024;
+    h.shell.notebook.transcript.clearAndFree(h.alloc);
+    h.shell.notebook.max_transcript_bytes = 8 * 1024;
     try h.shell.initBacking(h.alloc);
     return h;
 }
@@ -8083,12 +8076,12 @@ fn assertCapacityInvariantUnderWrites(path: CapacityWritePath) !void {
     var h = try prepareCapacityHarness();
     defer h.deinit();
 
-    const cap = h.shell.max_transcript_bytes;
+    const cap = h.shell.notebook.max_transcript_bytes;
     try h.shell.initViewport(&h.metrics, 5);
-    try std.testing.expect(h.shell.transcript.capacity >= cap);
-    const initial_capacity = h.shell.transcript.capacity;
+    try std.testing.expect(h.shell.notebook.transcript.capacity >= cap);
+    const initial_capacity = h.shell.notebook.transcript.capacity;
 
-    const chunk = "x" ** 512 ++ "\n";
+    const chunk = text_utils.repeat("x", 512) ++ "\n";
     var i: usize = 0;
     while (i < cap * 10 / chunk.len) : (i += 1) {
         switch (path) {
@@ -8108,8 +8101,8 @@ fn assertCapacityInvariantUnderWrites(path: CapacityWritePath) !void {
                 try h.flush();
             },
         }
-        try std.testing.expectEqual(initial_capacity, h.shell.transcript.capacity);
-        try std.testing.expect(h.shell.transcript.items.len <= cap);
+        try std.testing.expectEqual(initial_capacity, h.shell.notebook.transcript.capacity);
+        try std.testing.expect(h.shell.notebook.transcript.items.len <= cap);
     }
 }
 
@@ -8137,22 +8130,22 @@ test "transcript handles oversized single write without underflow" {
     var h = try prepareCapacityHarness();
     defer h.deinit();
 
-    const cap = h.shell.max_transcript_bytes;
+    const cap = h.shell.notebook.max_transcript_bytes;
     const oversized = try std.testing.allocator.alloc(u8, cap + 1024);
     defer std.testing.allocator.free(oversized);
     @memset(oversized, 'y');
 
     _ = try h.shell.appendReplaceableTranscriptLineSilent(h.alloc, oversized);
-    try std.testing.expectEqual(cap, h.shell.transcript.items.len);
-    try std.testing.expectEqual(@as(usize, 0), h.shell.replaceable_start);
-    try std.testing.expect(h.shell.replaceable_start <= h.shell.transcript.items.len);
+    try std.testing.expectEqual(cap, h.shell.notebook.transcript.items.len);
+    try std.testing.expectEqual(@as(usize, 0), h.shell.notebook.replaceable_start);
+    try std.testing.expect(h.shell.notebook.replaceable_start <= h.shell.notebook.transcript.items.len);
 }
 
 test "transcript oversized-write leaves cursor and viewport valid" {
     var h = try prepareCapacityHarness();
     defer h.deinit();
 
-    const cap = h.shell.max_transcript_bytes;
+    const cap = h.shell.notebook.max_transcript_bytes;
     try h.shell.initViewport(&h.metrics, 5);
     try h.shell.writeTranscript(h.alloc, &h.metrics, "prefix line\n", true);
 
@@ -8167,8 +8160,8 @@ test "transcript oversized-write leaves cursor and viewport valid" {
     try h.renderTranscriptFrameIfDirty();
     try h.flush();
 
-    try std.testing.expect(h.shell.transcript.items.len <= cap);
-    try std.testing.expectEqual(expected_retained_len, h.shell.transcript.items.len);
+    try std.testing.expect(h.shell.notebook.transcript.items.len <= cap);
+    try std.testing.expectEqual(expected_retained_len, h.shell.notebook.transcript.items.len);
     try std.testing.expect(h.shell.cursor_row >= 1);
     try std.testing.expect(h.shell.cursor_row <= h.shell.layout.content_bottom);
     try std.testing.expect(h.shell.cursor_col >= 1);
@@ -8230,7 +8223,7 @@ test "orphan command output does not leak into current compact rows" {
     try h.renderTranscriptFrameIfDirty();
     try h.flush();
     try expectGridOccurrenceCount(&h, "dedupe-command-row", 0);
-    try std.testing.expectEqualStrings("dedupe-command-row", h.shell.command_output_blocks.items[0].lines.items[0].text);
+    try std.testing.expectEqualStrings("dedupe-command-row", h.shell.notebook.command_output_blocks.items[0].lines.items[0].text);
 
     try h.shell.flushCommandOutputSummary(h.alloc, &h.metrics, commandOutputStyles(), true);
     try h.renderTranscriptFrameIfDirty();
@@ -8331,7 +8324,7 @@ test "fresh session handoff waits for an admitted resize" {
         h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics),
     );
     try std.testing.expectEqual(before, try h.file.length(io_mod.getIo()));
-    try std.testing.expect(std.mem.find(u8, h.shell.transcript.items, "old session visible") != null);
+    try std.testing.expect(std.mem.find(u8, h.shell.notebook.transcript.items, "old session visible") != null);
 }
 
 test "partial fresh session scrollback handoff does not duplicate committed rows" {
@@ -8373,7 +8366,7 @@ test "partial fresh session scrollback handoff does not duplicate committed rows
     );
     try capturePhysicalFrame(&h, &probe);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, probe.history.items, "old first"));
-    try std.testing.expect(std.mem.find(u8, h.shell.transcript.items, "old third") != null);
+    try std.testing.expect(std.mem.find(u8, h.shell.notebook.transcript.items, "old third") != null);
 
     try std.testing.expect(h.shell.sessionScrollbackHandoffPending());
     h.shell.test_frame_sink = null;
@@ -8406,7 +8399,7 @@ test "resizing after a partial session handoff cancels without clearing transcri
     );
     h.shell.cancelSessionScrollbackHandoff();
     try std.testing.expect(!h.shell.sessionScrollbackHandoffPending());
-    try std.testing.expect(std.mem.find(u8, h.shell.transcript.items, "old session retained") != null);
+    try std.testing.expect(std.mem.find(u8, h.shell.notebook.transcript.items, "old session retained") != null);
     try std.testing.expect(h.shell.render_requests.hasReason(.footer));
 }
 
@@ -8430,8 +8423,8 @@ test "failed fresh session scrollback handoff keeps the old transcript" {
         error.TerminalSyncRecoveryFailed,
         h.shell.commitVisibleTranscriptBeforeFreshSession(alloc, &h.metrics),
     );
-    try std.testing.expect(std.mem.find(u8, h.shell.transcript.items, "old transcript still owned") != null);
-    try std.testing.expectEqual(@as(usize, 1), h.shell.entries.items.len);
+    try std.testing.expect(std.mem.find(u8, h.shell.notebook.transcript.items, "old transcript still owned") != null);
+    try std.testing.expectEqual(@as(usize, 1), h.shell.notebook.entries.items.len);
 }
 
 /// Test-only physical eviction observer, including automatic wraps.
@@ -8527,7 +8520,7 @@ test "append pending wrap repeated recorded continuations retain every old margi
     try h.shell.writeTranscriptBytes(h.alloc, &h.metrics, "A\nB\nC\n12345678", true);
     try h.renderTranscriptFrame();
     try capturePhysicalFrame(&h, &probe);
-    const expected = "A\nB\nC\n12345678\n" ++ ("X\nY\nZ\n12345678\n" ** 3);
+    const expected = "A\nB\nC\n12345678\n" ++ text_utils.repeat("X\nY\nZ\n12345678\n", 3);
     for (0..4) |i| {
         try h.shell.writeTranscriptBytes(h.alloc, &h.metrics, "X\nY\nZ\n12345678", true);
         try h.renderTranscriptFrame();
@@ -8550,14 +8543,14 @@ test "append pending wrap bounded resume publishes each soft wrapped row once" {
     defer expected.deinit(alloc);
     for (0..300) |i| {
         var row: [8]u8 = undefined;
-        const text = try std.fmt.bufPrint(&row, "{d:0>8}", .{i});
+        const text = try std.mem.print(&row, "{d:0>8}", .{i});
         try flow.appendSlice(alloc, text);
         if (i < 296) {
             try expected.appendSlice(alloc, text);
             try expected.append(alloc, '\n');
         }
     }
-    h.shell.pending_resume_source = try h.shell.prepareFullTranscriptViewportSource(alloc, try alloc.dupe(u8, flow.items));
+    h.shell.notebook.pending_resume_source = try h.shell.prepareFullTranscriptViewportSource(alloc, try alloc.dupe(u8, flow.items));
     var frames: usize = 0;
     while (frames < 10) : (frames += 1) {
         try h.renderTranscriptFrame();
@@ -8598,7 +8591,7 @@ test "recorded tool rows enter physical history when the viewport advances" {
     var committed_rows: usize = 0;
     for (0..16) |i| {
         var buf: [48]u8 = undefined;
-        _ = try h.shell.appendRawTranscriptEntry(alloc, try std.fmt.bufPrint(&buf, "Continuation row {d}\n", .{i}));
+        _ = try h.shell.appendRawTranscriptEntry(alloc, try std.mem.print(&buf, "Continuation row {d}\n", .{i}));
         try h.renderTranscriptFrame();
         try h.flush();
         committed_rows += h.last_frame.committed_scroll_rows;
@@ -8635,7 +8628,7 @@ fn expectRetentionRows(self: *PhysicalHistoryProbe, h: *Harness, count: usize) !
     var previous: usize = 0;
     for (0..count) |id| {
         var buffer: [32]u8 = undefined;
-        const marker = try std.fmt.bufPrint(&buffer, "ROW_{d:0>4}", .{id});
+        const marker = try std.mem.print(&buffer, "ROW_{d:0>4}", .{id});
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, full, marker));
         const position = std.mem.find(u8, full, marker).?;
         try std.testing.expect(position >= previous);
@@ -8650,10 +8643,10 @@ fn paintRetentionFrame(h: *Harness, probe: *PhysicalHistoryProbe, input: *InputR
 }
 
 fn retentionRow(alloc: Allocator, id: usize) ![]u8 {
-    return std.fmt.allocPrint(alloc, "ROW_{d:0>4} immutable sentinel\n", .{id});
+    return alloc.print("ROW_{d:0>4} immutable sentinel\n", .{id});
 }
 
-fn expectAssistantRetentionPreservesHistory(retention: bool) !void {
+fn expectDroppedPrefixPreservesHistory(retention: bool) !void {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 168, 75, 4);
     defer h.deinit();
@@ -8689,11 +8682,12 @@ fn expectAssistantRetentionPreservesHistory(retention: bool) !void {
     defer alloc.free(published);
     const append = try retentionRow(alloc, 240);
     defer alloc.free(append);
-    const projected = @import("transcript/store.zig").retainedStructuredBytes(&h.shell) + append.len;
-    h.shell.max_retained_transcript_bytes = if (retention) projected - 1 else projected + 1;
     try std.testing.expectEqual(@as(u32, 288), h.shell.transcriptCommitDiagnostic().history_visual_offset);
     _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, append);
     if (retention) {
+        // The transcript window drops the oldest entry, already in terminal
+        // history; its physical rows stay and the anchor rebases.
+        try std.testing.expect(try @import("transcript/store.zig").dropEntriesAtomic(&h.shell, alloc, &.{old_id.?}));
         const rebased = h.shell.transcriptCommitDiagnostic();
         try std.testing.expectEqual(@as(u32, 167), rebased.history_visual_offset);
         try std.testing.expectEqual(@as(u32, 167), rebased.visual_offset);
@@ -8702,7 +8696,6 @@ fn expectAssistantRetentionPreservesHistory(retention: bool) !void {
     try paintRetentionFrame(&h, &probe, &input, &approval);
     try expectRetentionRows(&probe, &h, 241);
     try expectGridContains(&h, "ROW_0240");
-    h.shell.max_retained_transcript_bytes = std.math.maxInt(usize);
     for (241..331) |id| {
         const text = try retentionRow(alloc, id);
         defer alloc.free(text);
@@ -8715,23 +8708,23 @@ fn expectAssistantRetentionPreservesHistory(retention: bool) !void {
     try std.testing.expectEqual(@as(u16, 73), h.vt.cursor_row);
 }
 
-test "assistant retention preserves physical rows control" {
-    try expectAssistantRetentionPreservesHistory(false);
+test "a dropped prefix preserves physical rows control" {
+    try expectDroppedPrefixPreservesHistory(false);
 }
 
-test "assistant retention preserves physical rows after prefix removal" {
-    try expectAssistantRetentionPreservesHistory(true);
+test "a dropped prefix preserves physical rows" {
+    try expectDroppedPrefixPreservesHistory(true);
 }
 
-test "assistant retention unpainted paragraph prefix control" {
-    try expectUnpaintedRetentionIdentity(false);
+test "a dropped prefix keeps an unpainted paragraph identity control" {
+    try expectDroppedPrefixUnpaintedIdentity(false);
 }
 
-test "assistant retention unpainted paragraph reflow keeps physical append identity" {
-    try expectUnpaintedRetentionIdentity(true);
+test "a dropped prefix keeps an unpainted paragraph reflow physical append identity" {
+    try expectDroppedPrefixUnpaintedIdentity(true);
 }
 
-fn expectUnpaintedRetentionIdentity(reflow: bool) !void {
+fn expectDroppedPrefixUnpaintedIdentity(reflow: bool) !void {
     const alloc = std.testing.allocator;
     const cols: u16 = if (reflow) 18 else 22;
     var h = try Harness.init(alloc, cols, 12, 4);
@@ -8739,7 +8732,7 @@ fn expectUnpaintedRetentionIdentity(reflow: bool) !void {
     var probe = try PhysicalHistoryProbe.init(cols, 12);
     defer probe.deinit();
     try h.shell.initViewport(&h.metrics, 1);
-    _ = try h.shell.appendRawTranscriptEntry(alloc, "old\n" ** 20);
+    const old_id = try h.shell.appendRawTranscriptEntry(alloc, text_utils.repeat("old\n", 20));
     _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, if (reflow) "alpha beta gamma delta" else "alpha beta gamma");
     try h.renderTranscriptFrame();
     try capturePhysicalFrame(&h, &probe);
@@ -8747,15 +8740,14 @@ fn expectUnpaintedRetentionIdentity(reflow: bool) !void {
     const committed = try alloc.dupe(u8, h.shell.transcript_commit_state.stable.flow);
     defer alloc.free(committed);
     _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, if (reflow) " epsilon" else " delta epsilon");
-    const append = "\nzeta\n";
-    h.shell.max_retained_transcript_bytes = @import("transcript/store.zig").retainedStructuredBytes(&h.shell) + append.len - 1;
-    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, append);
-    // Retention must not label an unpainted reflow as the physical endpoint.
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "\nzeta\n");
+    // The transcript window drops the oldest entry; the rebase must not label
+    // an unpainted reflow as the physical endpoint.
+    try std.testing.expect(try @import("transcript/store.zig").dropEntriesAtomic(&h.shell, alloc, &.{old_id}));
     const anchor = h.shell.transcript_commit_state.stable;
     try std.testing.expect(std.mem.endsWith(u8, committed, anchor.flow));
     try h.renderTranscriptFrame();
     try capturePhysicalFrame(&h, &probe);
-    h.shell.max_retained_transcript_bytes = std.math.maxInt(usize);
     _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "eta\ntheta\niota\nkappa\nlambda\nmu\n");
     for (0..3) |_| {
         try h.renderTranscriptFrame();
@@ -8780,14 +8772,14 @@ fn expectUnpaintedRetentionIdentity(reflow: bool) !void {
     }
 }
 
-test "assistant retention deleted soft wrapped entry preserves the next physical rows" {
+test "a dropped soft wrapped entry preserves the next physical rows" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 12, 12, 4);
     defer h.deinit();
     var probe = try PhysicalHistoryProbe.init(12, 12);
     defer probe.deinit();
     try h.shell.initViewport(&h.metrics, 1);
-    const retired_id = try h.shell.appendRawTranscriptEntry(alloc, "abcdefghijkl" ** 10);
+    const retired_id = try h.shell.appendRawTranscriptEntry(alloc, text_utils.repeat("abcdefghijkl", 10));
     _ = try h.shell.appendRawTranscriptEntry(alloc, "KEEP00000001KEEP00000002KEEP00000003");
     try h.renderTranscriptFrame();
     try capturePhysicalFrame(&h, &probe);
@@ -8799,14 +8791,14 @@ test "assistant retention deleted soft wrapped entry preserves the next physical
     defer alloc.free(before_full);
     const published_old_rows = std.mem.count(u8, before_full, "abcdefghijkl");
     try std.testing.expect(published_old_rows > 0);
-    h.shell.max_retained_transcript_bytes = @import("transcript/store.zig").retainedStructuredBytes(&h.shell) + "tail\n".len - 1;
     _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "tail\n");
+    // The transcript window drops the soft-wrapped entry; its published rows stay.
+    try std.testing.expect(try @import("transcript/store.zig").dropEntriesAtomic(&h.shell, alloc, &.{retired_id}));
     try std.testing.expectEqual(old_history, h.shell.transcriptCommitDiagnostic().history_visual_offset);
     try std.testing.expect(std.mem.findScalar(u32, h.shell.committedRetentionIdentity().?.publication_entries, retired_id) != null);
     try h.renderTranscriptFrame();
     try capturePhysicalFrame(&h, &probe);
-    h.shell.max_retained_transcript_bytes = std.math.maxInt(usize);
-    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "next\n" ** 12);
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, text_utils.repeat("next\n", 12));
     for (0..3) |_| {
         try h.renderTranscriptFrame();
         try capturePhysicalFrame(&h, &probe);
@@ -8822,7 +8814,7 @@ test "assistant retention deleted soft wrapped entry preserves the next physical
     try std.testing.expect(std.mem.findScalar(u32, h.shell.committedRetentionIdentity().?.publication_entries, retired_id) == null);
 }
 
-test "assistant retention partial compact group preserves surviving physical children" {
+test "a dropped compact group child preserves surviving physical children" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 60, 12, 4);
     defer h.deinit();
@@ -8831,7 +8823,7 @@ test "assistant retention partial compact group preserves surviving physical chi
     try h.shell.initViewport(&h.metrics, 1);
     h.shell.collapse_tool_calls = false;
     for (0..16) |index| {
-        const text = try std.fmt.allocPrint(alloc, "● CHILD_{d:0>4}\n", .{index});
+        const text = try alloc.print("● CHILD_{d:0>4}\n", .{index});
         defer alloc.free(text);
         _ = try h.shell.appendRawTranscriptEntryClassified(alloc, text, .tool_status);
         try h.renderTranscriptFrame();
@@ -8844,21 +8836,21 @@ test "assistant retention partial compact group preserves surviving physical chi
     const initial_full = try std.mem.concat(alloc, u8, &.{ probe.history.items, initial_grid });
     defer alloc.free(initial_full);
     for (0..16) |index| {
-        const marker = try std.fmt.allocPrint(alloc, "CHILD_{d:0>4}", .{index});
+        const marker = try alloc.print("CHILD_{d:0>4}", .{index});
         defer alloc.free(marker);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, initial_full, marker));
     }
     const history = h.shell.transcriptCommitDiagnostic().history_visual_offset;
     try std.testing.expect(history > 2 and history < 16);
-    const first_id = h.shell.entries.items[0].id();
-    h.shell.max_retained_transcript_bytes = @import("transcript/store.zig").retainedStructuredBytes(&h.shell) + "after\n".len - 1;
+    const first_id = h.shell.notebook.entries.items[0].id();
     _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "after\n");
-    try std.testing.expect(h.shell.entries.items[0].id() != first_id);
+    // The transcript window drops the group's first child.
+    try std.testing.expect(try @import("transcript/store.zig").dropEntriesAtomic(&h.shell, alloc, &.{first_id}));
+    try std.testing.expect(h.shell.notebook.entries.items[0].id() != first_id);
     try std.testing.expectEqual(history - 1, h.shell.transcriptCommitDiagnostic().history_visual_offset);
     try h.renderTranscriptFrame();
     try capturePhysicalFrame(&h, &probe);
-    h.shell.max_retained_transcript_bytes = std.math.maxInt(usize);
-    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "later\n" ** 16);
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, text_utils.repeat("later\n", 16));
     for (0..3) |_| {
         try h.renderTranscriptFrame();
         try capturePhysicalFrame(&h, &probe);
@@ -8869,7 +8861,7 @@ test "assistant retention partial compact group preserves surviving physical chi
     defer alloc.free(full);
     var last: usize = 0;
     for (0..16) |index| {
-        const marker = try std.fmt.allocPrint(alloc, "CHILD_{d:0>4}", .{index});
+        const marker = try alloc.print("CHILD_{d:0>4}", .{index});
         defer alloc.free(marker);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, full, marker));
         const position = std.mem.find(u8, full, marker).?;
@@ -8878,7 +8870,7 @@ test "assistant retention partial compact group preserves surviving physical chi
     }
 }
 
-fn expectAssistantRetentionPreservesToolProjection(collapsed: bool) !void {
+fn expectDroppedPrefixPreservesToolProjection(collapsed: bool) !void {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 60, 12, 4);
     defer h.deinit();
@@ -8886,7 +8878,7 @@ fn expectAssistantRetentionPreservesToolProjection(collapsed: bool) !void {
     defer probe.deinit();
     try h.shell.initViewport(&h.metrics, 1);
     h.shell.collapse_tool_calls = collapsed;
-    const prefix_id = try h.shell.appendRawTranscriptEntry(alloc, "PRUNE\n" ** 20);
+    const prefix_id = try h.shell.appendRawTranscriptEntry(alloc, text_utils.repeat("PRUNE\n", 20));
     try h.renderTranscriptFrame();
     try capturePhysicalFrame(&h, &probe);
     for ([_][]const u8{ "● CHILD_ONE\n", "● CHILD_TWO\n", "● CHILD_THREE\n" }) |text| {
@@ -8903,15 +8895,15 @@ fn expectAssistantRetentionPreservesToolProjection(collapsed: bool) !void {
     try std.testing.expect(h.shell.transcriptCommitDiagnostic().history_visual_offset > 21);
     const append = try retentionRow(alloc, 24);
     defer alloc.free(append);
-    h.shell.max_retained_transcript_bytes = @import("transcript/store.zig").retainedStructuredBytes(&h.shell) + append.len - 1;
     _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, append);
-    try std.testing.expect(h.shell.entries.items[0].id() != prefix_id);
+    // The transcript window drops the prefix entry before the tool group.
+    try std.testing.expect(try @import("transcript/store.zig").dropEntriesAtomic(&h.shell, alloc, &.{prefix_id}));
+    try std.testing.expect(h.shell.notebook.entries.items[0].id() != prefix_id);
     for (0..3) |_| {
         try h.renderTranscriptFrame();
         try capturePhysicalFrame(&h, &probe);
     }
     try expectRetentionRows(&probe, &h, 25);
-    h.shell.max_retained_transcript_bytes = std.math.maxInt(usize);
     for (25..40) |id| {
         const text = try retentionRow(alloc, id);
         defer alloc.free(text);
@@ -8931,90 +8923,12 @@ fn expectAssistantRetentionPreservesToolProjection(collapsed: bool) !void {
     }
 }
 
-test "assistant retention collapsed tool projection preserves physical rows" {
-    try expectAssistantRetentionPreservesToolProjection(true);
+test "a dropped prefix preserves collapsed tool projection rows" {
+    try expectDroppedPrefixPreservesToolProjection(true);
 }
 
-test "assistant retention expanded tool projection preserves physical rows" {
-    try expectAssistantRetentionPreservesToolProjection(false);
-}
-
-fn checkAssistantRetentionAllocationFailure(operation_alloc: Allocator) !void {
-    const alloc = std.testing.allocator;
-    var h = try Harness.init(alloc, 60, 12, 4);
-    defer h.deinit();
-    try h.shell.initViewport(&h.metrics, 1);
-    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "before\n" ** 24);
-    try h.renderTranscriptFrame();
-    try h.flush();
-    var before = try h.shell.prepareTranscriptSource(alloc, null);
-    defer before.deinit(alloc);
-    const diagnostic = h.shell.transcriptCommitDiagnostic();
-    const next_entry_id = h.shell.next_entry_id;
-    h.shell.max_retained_transcript_bytes = 100;
-    _ = h.shell.streamAssistantChunk(operation_alloc, &h.metrics, "after\n") catch |err| {
-        try std.testing.expectEqual(error.OutOfMemory, err);
-        var unchanged = try h.shell.prepareTranscriptSource(alloc, null);
-        defer unchanged.deinit(alloc);
-        try std.testing.expectEqualStrings(before.bytes, unchanged.bytes);
-        try std.testing.expect(std.meta.eql(diagnostic, h.shell.transcriptCommitDiagnostic()));
-        try std.testing.expectEqual(next_entry_id, h.shell.next_entry_id);
-        return err;
-    };
-    try std.testing.expect(h.shell.lookupAssistantSegments(1).?.text.items.len <= 100);
-}
-
-test "assistant retention allocation failures leave source and boundaries unchanged" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkAssistantRetentionAllocationFailure, .{});
-}
-
-fn wrappedRetentionRow(alloc: Allocator, id: usize) ![]u8 {
-    return std.fmt.allocPrint(alloc, "ROW_{d:0>4} 界 café repeated words repeated words repeated words repeated words repeated words\n", .{id});
-}
-
-test "assistant retention preserves physical rows inside a protected wrapped entry" {
-    const alloc = std.testing.allocator;
-    for ([_]usize{ 0, 1, 80 }) |trim_lines| {
-        var h = try Harness.init(alloc, 60, 24, 4);
-        defer h.deinit();
-        var probe = try PhysicalHistoryProbe.init(h.vt.cols, h.vt.rows);
-        defer probe.deinit();
-        var input: InputRuntime = .{};
-        defer input.deinit(alloc);
-        var approval: approval_prompt.ApprovalPrompt = .{};
-        defer approval.deinit(alloc);
-        try h.shell.initViewport(&h.metrics, 1);
-        h.frame_redraw = true;
-        try paintRetentionFrame(&h, &probe, &input, &approval);
-        var entry_id: u32 = 0;
-        var prefix_bytes: usize = 0;
-        for (0..120) |id| {
-            const text = try wrappedRetentionRow(alloc, id);
-            defer alloc.free(text);
-            if (id < trim_lines) prefix_bytes += text.len;
-            entry_id = try h.shell.streamAssistantChunk(alloc, &h.metrics, text);
-            try paintRetentionFrame(&h, &probe, &input, &approval);
-            if (id == 0) try expectGridContains(&h, "ROW_0000");
-        }
-        try expectRetentionRows(&probe, &h, 120);
-        const old_len = h.shell.lookupAssistantSegments(entry_id).?.text.items.len;
-        const append = try wrappedRetentionRow(alloc, 120);
-        defer alloc.free(append);
-        h.shell.max_retained_transcript_bytes = old_len + append.len - prefix_bytes + 1;
-        try std.testing.expectEqual(entry_id, try h.shell.streamAssistantChunk(alloc, &h.metrics, append));
-        try std.testing.expectEqual(old_len + append.len - prefix_bytes, h.shell.lookupAssistantSegments(entry_id).?.text.items.len);
-        try paintRetentionFrame(&h, &probe, &input, &approval);
-        try expectRetentionRows(&probe, &h, 121);
-        try expectGridContains(&h, "ROW_0120");
-        // Two retention mutations may arrive before the next frame commits.
-        for (121..123) |id| {
-            const later = try wrappedRetentionRow(alloc, id);
-            defer alloc.free(later);
-            _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, later);
-        }
-        try paintRetentionFrame(&h, &probe, &input, &approval);
-        try expectRetentionRows(&probe, &h, 123);
-    }
+test "a dropped prefix preserves expanded tool projection rows" {
+    try expectDroppedPrefixPreservesToolProjection(false);
 }
 
 test "command tool rows reclip to live width across lifecycle states" {
@@ -9030,12 +8944,12 @@ test "command tool rows reclip to live width across lifecycle states" {
 
     // A 152-byte command: past the 120-byte compact activity bound, so its
     // status phrases carry the frozen "..." marker at generation time.
-    const command = "printf '" ++ ("x" ** 60) ++ "' && sleep 1 && printf '" ++ ("y" ** 60) ++ "'";
+    const command = "printf '" ++ text_utils.repeat("x", 60) ++ "' && sleep 1 && printf '" ++ text_utils.repeat("y", 60) ++ "'";
     const frozen_command = command[0..117] ++ "...";
-    const full_tail = "y" ** 60;
+    const full_tail = text_utils.repeat("y", 60);
 
     const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "cmd-live" };
-    const args_json = try std.fmt.allocPrint(alloc, "{{\"command\":{f}}}", .{std.json.fmt(command, .{})});
+    const args_json = try alloc.print("{{\"command\":{f}}}", .{std.json.fmt(command, .{})});
     defer alloc.free(args_json);
     _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
         .id = id,
@@ -9099,4 +9013,303 @@ test "command tool rows reclip to live width across lifecycle states" {
     try expectGridNotContains(&h, full_tail);
     try h.driveResize(200, 30, 4, true);
     try expectGridContains(&h, "Exited 1 " ++ command);
+}
+
+test "full transcript shows terminal session launch commands in full across widths" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 100, 30, 4);
+    defer h.deinit();
+
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+
+    // `interact` has no command argument: the session's launch command is
+    // known only through the stored command display, and the status phrase
+    // was frozen at the compact activity bound.
+    const launch = "cd . && python3 - <<'PYEOF' import pathlib led = pathlib.Path(\"docs/workflows/ledger.md\"); " ++
+        "s = led.read_text() old = \"Fixed in draft (b226cd28e,\" assert old in s LAUNCH_COMMAND_TAIL";
+    const frozen = launch[0..100] ++ "...";
+    const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "observe-session" };
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-922\"}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, id, launch, "Observed");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = id,
+        .outcome = .{ .kind = .completed, .summary = "Observed " ++ frozen },
+    } });
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    // The main view still trails a row that does not fit.
+    try expectGridContains(&h, "Observed cd . && python3");
+    try expectGridNotContains(&h, "LAUNCH_COMMAND_TAIL");
+
+    // Ctrl+O shows the whole launch command at every width.
+    try std.testing.expect(try h.shell.setTranscriptPresentationDepth(alloc, .full));
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    try expectGridContains(&h, "Observed cd . && python3");
+    try expectGridContains(&h, "LAUNCH_COMMAND_TAIL");
+    try expectGridContains(&h, "session_id: shell-922");
+    try expectGridNotContains(&h, "…");
+    try h.driveResize(60, 30, 4, true);
+    try expectGridContains(&h, "LAUNCH_COMMAND_TAIL");
+    try expectGridNotContains(&h, "…");
+    try h.driveResize(140, 30, 4, true);
+    try expectGridContains(&h, "LAUNCH_COMMAND_TAIL");
+
+    // Leaving Ctrl+O restores the trailing main view.
+    try std.testing.expect(try h.shell.setTranscriptPresentationDepth(alloc, .inline_mode));
+    try h.driveResize(100, 30, 4, true);
+    try expectGridContains(&h, "Observed cd . && python3");
+    try expectGridNotContains(&h, "LAUNCH_COMMAND_TAIL");
+}
+
+test "transcript painting keeps the shadow terminal in step with the screen" {
+    try std.testing.fuzz({}, fuzzTranscriptPaint, .{
+        .corpus = &(.{""} ++ @import("fuzz_corpus").transcript_paint.*),
+    });
+}
+
+const fuzz_transcript_pieces = [_][]const u8{
+    "word",   " ",       "\n",         "\n\n",  "\u{754c}", "e\u{301}", "\u{2600}\u{fe0f}",                           "**bold**",
+    "`code`", "- item ", "# heading ", "```\n", "\t",       "|a|b|\n",  "an-unbroken-token-longer-than-a-narrow-row",
+};
+
+fn appendFuzzTranscriptText(alloc: Allocator, smith: *std.testing.Smith, out: *std.ArrayList(u8)) !void {
+    for (0..smith.valueRangeAtMost(u8, 0, 24)) |_| {
+        try out.appendSlice(alloc, fuzz_transcript_pieces[smith.index(fuzz_transcript_pieces.len)]);
+    }
+}
+
+fn fuzzTranscriptPaint(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var cols = smith.valueRangeAtMost(u16, 10, 80);
+    var rows = smith.valueRangeAtMost(u16, 6, 24);
+    // The test layout always draws a four-row footer.
+    const footer_rows = 4;
+    var h = try Harness.init(alloc, cols, rows, footer_rows);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    try h.flush();
+
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (0..smith.valueRangeAtMost(u8, 0, 24)) |_| {
+        text.clearRetainingCapacity();
+        switch (smith.valueRangeAtMost(u8, 0, 4)) {
+            0, 1 => {
+                try appendFuzzTranscriptText(alloc, smith, &text);
+                _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, text.items);
+            },
+            2 => {
+                try appendFuzzTranscriptText(alloc, smith, &text);
+                try h.shell.writeTranscript(alloc, &h.metrics, text.items, true);
+            },
+            else => {
+                cols = smith.valueRangeAtMost(u16, 10, 80);
+                rows = smith.valueRangeAtMost(u16, 6, 24);
+                // fx applies a resize it is still debouncing as unsettled,
+                // then applies it again settled before more output lands.
+                const debounced = smith.value(bool);
+                if (debounced) try h.driveResize(cols, rows, footer_rows, false);
+                try h.driveResize(cols, rows, footer_rows, true);
+            },
+        }
+        try h.renderTranscriptFrameIfDirty();
+        try h.flush();
+        try expectFuzzShadowMatchesScreen(&h);
+    }
+}
+
+/// The transcript runtime's model of the terminal must show what the bytes
+/// it wrote actually drew: the same rows and the same cursor.
+fn expectFuzzShadowMatchesScreen(h: *Harness) !void {
+    const shadow = h.shell.shadow_vt orelse return error.TestMissingShadowTerminal;
+    var screen_row: std.ArrayList(u8) = .empty;
+    defer screen_row.deinit(h.alloc);
+    var shadow_row: std.ArrayList(u8) = .empty;
+    defer shadow_row.deinit(h.alloc);
+    var mismatch = false;
+    if (shadow.cols != h.vt.cols or shadow.rows != h.vt.rows) mismatch = true;
+    var row: u16 = 1;
+    while (row <= @min(h.vt.rows, shadow.rows)) : (row += 1) {
+        screen_row.clearRetainingCapacity();
+        shadow_row.clearRetainingCapacity();
+        try h.vt.rowTextTrimmed(row, &screen_row);
+        try shadow.rowTextTrimmed(row, &shadow_row);
+        if (!std.mem.eql(u8, screen_row.items, shadow_row.items)) {
+            mismatch = true;
+            std.debug.print("transcript_paint row {d}: screen=[{s}] shadow=[{s}]\n", .{ row, screen_row.items, shadow_row.items });
+        }
+    }
+    if (shadow.cursor_row != h.vt.cursor_row or shadow.cursor_col != h.vt.cursor_col) mismatch = true;
+    if (mismatch) {
+        std.debug.print("transcript_paint: screen {d}x{d} at {d},{d}; shadow {d}x{d} at {d},{d}\n", .{ h.vt.cols, h.vt.rows, h.vt.cursor_row, h.vt.cursor_col, shadow.cols, shadow.rows, shadow.cursor_row, shadow.cursor_col });
+        return error.TestShadowTerminalDiverged;
+    }
+}
+
+test "a stable frame keeps the presentation states where its append started and ended" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 10, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    var kept: usize = 0;
+    for (0..30) |index| {
+        const text = try alloc.print("**bold {d}** and `code` with a tail that wraps past forty columns {d}\n", .{ index, index });
+        defer alloc.free(text);
+        _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, text);
+        try h.renderTranscriptFrame();
+        kept += try expectKeptBoundariesMatchFullFeed(&h);
+    }
+    try std.testing.expect(kept >= 20);
+}
+
+/// Checks every presentation state the stable anchor kept against a fresh
+/// emulator fed its flow up to that offset; returns how many it checked.
+fn expectKeptBoundariesMatchFullFeed(h: *Harness) !usize {
+    const anchor = switch (h.shell.transcript_commit_state) {
+        .stable => |value| value,
+        .invalid, .recovering => return 0,
+    };
+    var checked: usize = 0;
+    for ([_]@TypeOf(anchor.flow_boundaries.start){ anchor.flow_boundaries.replay, anchor.flow_boundaries.start, anchor.flow_boundaries.end }) |slot| {
+        const boundary = slot orelse continue;
+        try std.testing.expect(boundary.offset <= anchor.flow.len);
+        try std.testing.expectEqual(h.shell.layout.cols, boundary.cols);
+        var full = try transcript_painter.prepareTranscriptDocumentAppend(h.alloc, anchor.flow, boundary.cols, 0, boundary.offset, false);
+        defer full.deinit(h.alloc);
+        try std.testing.expectEqualStrings(full.endpoint_resume_bytes, boundary.resume_bytes);
+        try std.testing.expectEqual(full.endpoint_cursor_col, boundary.cursor_col);
+        try std.testing.expectEqual(full.endpoint_pending_wrap, boundary.pending_wrap);
+        checked += 1;
+    }
+    return checked;
+}
+
+test "the kept presentation state follows a window drop and a rewrite of earlier rows" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 10, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    var first_ids: [6]u32 = undefined;
+    var kept: usize = 0;
+    // Plain rows append; the tool rows after the first six update in place
+    // as one group, and grouping them later rewrites rows before the boundary.
+    for (0..24) |index| {
+        const text = try alloc.print("\x1b[1mrow {d}\x1b[0m output line that wraps past the forty column edge\n", .{index});
+        defer alloc.free(text);
+        const class: transcript_runtime.RawEntryClass = if (index >= 6 and index < 9) .tool_status else .unknown_raw;
+        const id = try h.shell.appendRawTranscriptEntryClassified(alloc, text, class);
+        if (index < first_ids.len) first_ids[index] = id;
+        try h.renderTranscriptFrame();
+        kept += try expectKeptBoundariesMatchFullFeed(&h);
+    }
+    // The window drops the oldest entries: the anchor's flow is rebuilt.
+    try std.testing.expect(try @import("transcript/store.zig").dropEntriesAtomic(&h.shell, alloc, &first_ids));
+    for (0..6) |_| {
+        try h.renderTranscriptFrame();
+        kept += try expectKeptBoundariesMatchFullFeed(&h);
+    }
+    // Rows before the boundary change: grouping the tool rows rewrites them.
+    h.shell.collapse_tool_calls = !h.shell.collapse_tool_calls;
+    h.shell.markTranscriptDirty();
+    for (0..12) |index| {
+        try h.renderTranscriptFrame();
+        kept += try expectKeptBoundariesMatchFullFeed(&h);
+        const text = try alloc.print("after {d}\n", .{index});
+        defer alloc.free(text);
+        _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, text);
+    }
+    try std.testing.expect(kept >= 20);
+}
+
+fn paintSlotTestFrame(h: *Harness, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt) !void {
+    h.frame_redraw = true;
+    try renderTestFooter(h, input, approval, &h.frame_redraw);
+    try h.flush();
+}
+
+test "a hidden transcript slot takes an agent's writes without touching the attached one" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 60, 16, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    try h.shell.writeTranscript(alloc, &h.metrics, "main first\n", true);
+    try paintSlotTestFrame(&h, &input, &approval);
+    try expectGridContains(&h, "main first");
+
+    // A hidden agent's event is handled with its slot swapped in, and the
+    // slot is swapped back before anything paints.
+    var hidden: transcript_runtime.TranscriptSlot = .{};
+    defer TranscriptRuntime.deinitSlot(&hidden, alloc);
+    h.shell.swapSlot(&hidden);
+    try h.shell.writeTranscript(alloc, &h.metrics, "child first\n", true);
+    h.shell.swapSlot(&hidden);
+
+    try h.shell.writeTranscript(alloc, &h.metrics, "main second\n", true);
+    try paintSlotTestFrame(&h, &input, &approval);
+    try expectGridContains(&h, "main first");
+    try expectGridContains(&h, "main second");
+    try expectGridNotContains(&h, "child first");
+    try std.testing.expect(std.mem.find(u8, h.shell.notebook.transcript.items, "child first") == null);
+    try std.testing.expect(std.mem.find(u8, hidden.notebook.transcript.items, "child first") != null);
+    try std.testing.expect(std.mem.find(u8, hidden.notebook.transcript.items, "main") == null);
+}
+
+test "attaching a transcript slot and resetting the terminal shows only that transcript" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 60, 16, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    try h.shell.writeTranscript(alloc, &h.metrics, "main first\nmain second\n", true);
+    try paintSlotTestFrame(&h, &input, &approval);
+
+    var hidden: transcript_runtime.TranscriptSlot = .{};
+    defer TranscriptRuntime.deinitSlot(&hidden, alloc);
+    h.shell.swapSlot(&hidden);
+    try h.shell.writeTranscript(alloc, &h.metrics, "child first\n", true);
+    h.shell.swapSlot(&hidden);
+
+    // Switch to the child: attach its slot and reprint.
+    h.shell.swapSlot(&hidden);
+    try h.shell.requestTerminalReset(&h.metrics);
+    try paintSlotTestFrame(&h, &input, &approval);
+    try expectGridContains(&h, "child first");
+    try expectGridNotContains(&h, "main first");
+
+    // The child streams more while it is on screen.
+    try h.shell.writeTranscript(alloc, &h.metrics, "child second\n", true);
+    try paintSlotTestFrame(&h, &input, &approval);
+    try expectGridContains(&h, "child second");
+
+    // Switch back to main: its transcript returns exactly as it was.
+    h.shell.swapSlot(&hidden);
+    try h.shell.requestTerminalReset(&h.metrics);
+    try paintSlotTestFrame(&h, &input, &approval);
+    try expectGridContains(&h, "main first");
+    try expectGridContains(&h, "main second");
+    try expectGridNotContains(&h, "child");
+    try std.testing.expect(std.mem.find(u8, hidden.notebook.transcript.items, "child second") != null);
 }

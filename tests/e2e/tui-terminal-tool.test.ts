@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { rootSessionIds } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -144,12 +145,10 @@ function schemaFromRequest(body: string): Record<string, unknown> {
   return shell.inputSchema as Record<string, unknown>;
 }
 
-/// Set when this run exercises sessions v2, whose sessions are folders under
-/// `sessions/v2` and whose terminal state lives under `~/.fx/terminal`.
-const SESSIONS_V2 = process.env.FX_SESSIONS_V2 === "1";
-
+/// Every hosted terminal's record; their state lives under `~/.fx/terminal`
+/// (D45).
 function terminalRecords(home: string): Array<Record<string, unknown>> {
-  const sessionsRoot = join(home, ".fx", SESSIONS_V2 ? "terminal" : "sessions");
+  const sessionsRoot = join(home, ".fx", "terminal");
   if (!existsSync(sessionsRoot)) return [];
   return readdirSync(sessionsRoot).flatMap((sessionId) => {
     const terminalRoot = join(sessionsRoot, sessionId, "terminal", "state");
@@ -172,7 +171,7 @@ function askEnv(
     AI_GATEWAY_API_KEY: "fake-shell-tool-key",
     VERCEL_OIDC_TOKEN: undefined,
     FX_DISABLE_KEYCHAIN: "1",
-    FX_SKIP_ONBOARDING: "1",
+    FX_TEST_SKIP_ONBOARDING: "1",
     FX_AUTO_UPGRADE: "0",
     FX_PERMISSION_MODE: "yolo",
     FX_MODEL: FAKE_GATEWAY_MODEL,
@@ -294,11 +293,10 @@ test.skipIf(!tmuxAvailable())(
     expect(sessionId.length).toBeGreaterThan(0);
     expect(gateway.requests).toHaveLength(3);
     const schema = schemaFromRequest(gateway.requests[0]!.body);
-    const request = (schema.properties as Record<string, any>).request;
-    const actions = request.oneOf.map(
-      (branch: any) => branch.properties.action.enum[0],
-    );
-    expect(actions).toEqual(["run", "run", "interact", "stop"]);
+    const properties = schema.properties as Record<string, any>;
+    expect(properties.request).toBeUndefined();
+    expect(schema.required).toEqual(["action"]);
+    expect(properties.action.enum).toEqual(["run", "interact", "stop"]);
     expect(gateway.requests[0]!.body).not.toContain('"name":"terminal"');
     const runResult = toolResultEnvelope(
       gateway.requests[1]!.body,
@@ -427,7 +425,7 @@ test.skipIf(!tmuxAvailable())(
       "shell_stubborn_stop",
     );
     expect(stopResult).toContain('\\"state\\":\\"stopped\\"');
-    expect(stopResult).toContain('\\"termination_indeterminate\\":false');
+    expect(stopResult).not.toContain("termination_indeterminate");
     expect(toolResultEnvelope(
       gateway.requests[3]!.body,
       "shell_after_stop",
@@ -698,6 +696,121 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "Ctrl-O shows session launch commands in full while the main view trails them",
+  async () => {
+    const fixture = createFixture("fx-shell-full-transcript-width-");
+    const words = Array.from({ length: 30 }, (_, index) => `word${index}`).join(" ");
+    const launchCommand = `echo ${words} FULL_LAUNCH_TAIL >/dev/null; sleep 60`;
+    let sessionId = "";
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("shell_full_width_run", "shell", {
+        request: {
+          action: "run",
+          command: launchCommand,
+          profile: "clean",
+          tty: true,
+          yield_time_ms: 0,
+        },
+      }),
+      (body) => {
+        sessionId = findSessionId(JSON.parse(body)) ?? "";
+        if (!sessionId) return new Response("missing session id", { status: 500 });
+        return fakeGatewayToolCall("shell_full_width_observe", "shell", {
+          request: { action: "interact", session_id: sessionId, chars: "" },
+        });
+      },
+      (body) => {
+        const id = sessionId || findSessionId(JSON.parse(body)) || "";
+        return fakeGatewayToolCall("shell_full_width_stop", "shell", {
+          request: { action: "stop", session_id: id },
+        });
+      },
+      fakeGatewayFinalText("FULL_WIDTH_FLOW_DONE"),
+    ]);
+    gateways.push(gateway);
+    const session = await TmuxSession.create({
+      isolated: true,
+      cwd: fixture.workspace,
+      env: {
+        HOME: fixture.home,
+        SHELL: terminalFixtureShell(),
+        AI_GATEWAY_API_KEY: "fake-shell-tool-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_PERMISSION_MODE: "yolo",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      },
+      width: 100,
+      height: 72,
+      stderrPath: fixture.stderrPath,
+    });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Run and observe the session.");
+    await session.waitForText("FULL_WIDTH_FLOW_DONE", TIMEOUT);
+    await Bun.sleep(300);
+
+    // The main view keeps each row on one line and trails what does not fit.
+    const mainRows = (await session.capturePaneGrid()).map((line) => line.trimEnd());
+    const mainObserved = mainRows.find((line) => line.startsWith("├ Observed "));
+    expect(mainObserved).toBeDefined();
+    expect(mainObserved).toEndWith("…");
+    expect(mainRows.join("\n")).not.toContain("FULL_LAUNCH_TAIL");
+
+    // `interact` carries no command argument, so the Observed heading is the
+    // only place Ctrl-O can show the launch command. It must wrap instead of
+    // trailing. The heading opens with the tool's mark and ends at a blank
+    // row, an argument row ("    key: value") or the tool's time
+    // ("    12:00:00").
+    const fullObservedHeading = (grid: string[]) => {
+      const rows = grid.map((line) => line.trimEnd());
+      const start = rows.findIndex((line) => line.startsWith("● Observed "));
+      if (start < 0) return null;
+      const parts = [rows[start]!.slice("● ".length).trim()];
+      for (const line of rows.slice(start + 1)) {
+        if (line.trim() === "" || /^ {4}[a-z_]+: /.test(line) || /^ {4}\d{2}:\d{2}:\d{2}\b/.test(line)) break;
+        parts.push(line.trim());
+      }
+      return parts.join(" ");
+    };
+    const expectedHeading = `Observed ${launchCommand}`;
+    const settledFullGrid = async () => {
+      const deadline = Date.now() + TIMEOUT;
+      let grid = await session.capturePaneGrid();
+      while (fullObservedHeading(grid) !== expectedHeading && Date.now() < deadline) {
+        await Bun.sleep(50);
+        grid = await session.capturePaneGrid();
+      }
+      return grid;
+    };
+    await session.sendKeys("C-o");
+    await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+    let grid = await settledFullGrid();
+    expect(fullObservedHeading(grid), grid.join("\n")).toBe(expectedHeading);
+    expect(grid.join("\n")).toContain("action: interact");
+    expect(grid.join("\n")).not.toContain("…");
+
+    await session.resizeWindow(60, 72);
+    grid = await settledFullGrid();
+    expect(fullObservedHeading(grid), grid.join("\n")).toBe(expectedHeading);
+    expect(grid.join("\n")).not.toContain("…");
+
+    // Closing Ctrl-O returns to the trailing main view and leaks none of the
+    // full-detail rows into scrollback.
+    await session.sendKeys("C-o");
+    await session.waitForPane((pane) => !pane.includes("esc close · pgup/pgdn scroll"), TIMEOUT);
+    const scrollback = await session.captureFullScrollback();
+    expect(scrollback).toContain("├ Observed echo word0");
+    expect(scrollback).not.toContain("FULL_LAUNCH_TAIL");
+    expect(scrollback).not.toContain("action: interact");
+    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
   "resumed session rows reclip to the live width from recorded launch commands",
   async () => {
     const fixture = createFixture("fx-shell-resume-width-");
@@ -759,10 +872,7 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText("/quit");
     await session.waitForText("RESUME_SHELL>", TIMEOUT);
 
-    const sessionsRoot = join(fixture.home, ".fx", "sessions", ...(SESSIONS_V2 ? ["v2"] : []));
-    const fxSessionIds = readdirSync(sessionsRoot, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && entry.name !== "latest" && entry.name !== "v2" && !entry.name.startsWith("."))
-      .map((entry) => entry.name);
+    const fxSessionIds = rootSessionIds(fixture.home);
     expect(fxSessionIds).toHaveLength(1);
 
     await session.sendText(`${FX_BIN} --resume ${fxSessionIds[0]} 2>>${fixture.stderrPath}`);
@@ -945,7 +1055,7 @@ test.skipIf(!tmuxAvailable())(
     );
     expect(waitResult).toContain('\\"state\\":\\"completed\\"');
     expect(waitResult).toContain('\\"error\\":\\"TimeoutExpired\\"');
-    expect(waitResult).toContain('\\"termination_indeterminate\\":false');
+    expect(waitResult).not.toContain("termination_indeterminate");
     const record = terminalRecords(fixture.home).find((candidate) =>
       candidate.session_id === sessionId
     );
@@ -955,6 +1065,34 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT,
 );
+
+test("shell TTY timeout stops a nested interactive shell before its next command", async () => {
+  const fixture = createFixture("fx-shell-tty-timeout-tree-");
+  const pidFile = join(fixture.root, "nested-shell.pid");
+  const marker = join(fixture.root, "after-timeout");
+  const gateway = startFakeGateway([
+    // An interactive bash moves itself and its job out of the terminal's
+    // process group, so killing only that group leaves it to run `touch`.
+    ttyRun(
+      "shell_tty_tree_timeout_run",
+      `bash --norc --noprofile -i -c 'printf %s $$ > ${pidFile}; sleep 3; touch ${marker}'`,
+      { yield_time_ms: 30_000, timeout_ms: 1_000 },
+    ),
+    fakeGatewayFinalText("TREE_TIMEOUT_DONE"),
+  ]);
+  gateways.push(gateway);
+
+  const result = await runFx(["ask", "--json", "Run the nested shell."], {
+    cwd: fixture.workspace,
+    env: askEnv(fixture, gateway),
+    timeoutMs: TIMEOUT,
+  });
+  expect(result.code).toBe(0);
+  const runResult = toolResultEnvelope(gateway.requests[1]!.body, "shell_tty_tree_timeout_run");
+  expect(runResult).toContain('\\"error\\":\\"TimeoutExpired\\"');
+  await waitUntilGone([Number(readFileSync(pidFile, "utf8"))], 1_000);
+  expect(existsSync(marker)).toBe(false);
+}, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())(
   "quit ends a managed TTY and resume reports it as ended",
@@ -998,7 +1136,7 @@ test.skipIf(!tmuxAvailable())(
     const resumed = await launch(
       fixture,
       gateway,
-      `${FX_BIN} --resume-last`,
+      `${FX_BIN} --resume last`,
     );
     await resumed.sendText("Use the earlier managed TTY.");
     await resumed.waitForText("SHELL_TTY_RESUME_OK", TIMEOUT);

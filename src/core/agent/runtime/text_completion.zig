@@ -4,19 +4,23 @@
 //! fx-compactor as its model caller.
 
 const std = @import("std");
+const observation = @import("observation.zig");
+const model_call_record = @import("model_call_record.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const runtime_gateway_step = @import("gateway_step.zig");
 const compactor = @import("../../compactor/compactor.zig");
-const session_usage = @import("../../session/session_usage.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const types = @import("../../shared/types.zig");
+const io_mod = @import("../../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const Request = struct {
+    observer: ?*observation.Observer = null,
+    purpose: observation.ModelPurpose = .auxiliary,
     stream_provider: agent_stream_provider.Provider,
     cooperative_pulse: ?agent_stream_provider.CooperativePulse = null,
     credential: agent_stream_provider.CredentialLease,
@@ -28,8 +32,6 @@ pub const Request = struct {
     max_output_tokens: ?u32 = null,
     /// Longest text kept; a longer reply counts as truncated.
     max_bytes: usize,
-    usage: ?*session_usage.Usage = null,
-    usage_allocator: Allocator = std.heap.c_allocator,
     trace_ctx: debug_trace.TraceContext,
     system: []const u8,
     user: []const u8,
@@ -39,6 +41,8 @@ pub const Request = struct {
     conversation: ?agent_stream_provider.RequestData = null,
     /// Receives what the provider reported the request used.
     usage_out: ?*types.Usage = null,
+    /// Takes the request's record once it settles, for Ctrl+O.
+    model_calls: ?model_call_record.Sink = null,
 };
 
 pub const Reason = enum {
@@ -64,6 +68,12 @@ pub const Outcome = union(enum) {
 
 pub const Error = error{ Cancelled, OutOfMemory };
 
+/// What a request was for, as its call record names it. Only the
+/// compactor reports its requests (`CompactorCaller`).
+fn callPurpose(purpose: observation.ModelPurpose) types.ModelCallPurpose {
+    return if (purpose == .compaction) .compaction else .turn;
+}
+
 /// Sends `request` and waits for the whole reply.
 pub fn complete(alloc: Allocator, request: Request) Error!Outcome {
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
@@ -82,10 +92,13 @@ pub fn complete(alloc: Allocator, request: Request) Error!Outcome {
     defer capture.deinit();
     var delivery = runtime_gateway_step.DeliveryCertainty.init();
     var attempt_evidence: agent_stream_provider.AttemptEvidence = .{};
+    const started_ms = io_mod.milliTimestamp();
     var streamed = runtime_gateway_step.streamModelCompletion(
         request.stream_provider,
         alloc,
         .{
+            .observer = request.observer,
+            .purpose = request.purpose,
             .credential = request.credential,
             .session_id = request.session_id,
             .model = request.model,
@@ -108,14 +121,32 @@ pub fn complete(alloc: Allocator, request: Request) Error!Outcome {
             .trace_ctx = request.trace_ctx,
             .cooperative_pulse = request.cooperative_pulse,
         },
-        request.usage,
-        request.usage_allocator,
-    ) catch |err| switch (err) {
-        error.Cancelled => return error.Cancelled,
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return failed(alloc, .transport, "err={s}", .{@errorName(err)}),
+    ) catch |err| {
+        if (request.model_calls) |sink| sink.record(model_call_record.ofError(
+            sink.provider,
+            request.model,
+            callPurpose(request.purpose),
+            started_ms,
+            io_mod.milliTimestamp(),
+            err == error.Cancelled,
+            err,
+        ));
+        return switch (err) {
+            error.Cancelled => error.Cancelled,
+            error.OutOfMemory => error.OutOfMemory,
+            else => failed(alloc, .transport, "err={s}", .{@errorName(err)}),
+        };
     };
     defer streamed.deinit(alloc);
+    if (request.model_calls) |sink| sink.record(model_call_record.ofResult(
+        sink.provider,
+        request.model,
+        callPurpose(request.purpose),
+        started_ms,
+        io_mod.milliTimestamp(),
+        &streamed,
+        request.cancel_flag.load(.seq_cst),
+    ));
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
     const completion = switch (streamed) {
         .failed => |failure| {
@@ -143,7 +174,7 @@ pub fn complete(alloc: Allocator, request: Request) Error!Outcome {
 }
 
 fn failed(alloc: Allocator, reason: Reason, comptime fmt: []const u8, args: anytype) Error!Outcome {
-    return .{ .failed = .{ .reason = reason, .detail = try std.fmt.allocPrint(alloc, fmt, args) } };
+    return .{ .failed = .{ .reason = reason, .detail = try alloc.print(fmt, args) } };
 }
 
 const StreamCapture = struct {
@@ -184,6 +215,7 @@ fn onEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
 /// and its own output limit. A request after the conversation keeps the
 /// conversation's options except Ultrafast, which is reserved for agent turns.
 pub const CompactorCaller = struct {
+    observer: ?*observation.Observer = null,
     stream_provider: agent_stream_provider.Provider,
     cooperative_transport_pulse: ?agent_stream_provider.CooperativePulse = null,
     provider: model_provider.ProviderId,
@@ -200,11 +232,11 @@ pub const CompactorCaller = struct {
     /// What each model accepts.
     capabilities_context: *anyopaque,
     capabilities_fn: *const fn (context: *anyopaque, model: []const u8) model_capabilities.Capabilities,
-    usage: ?*session_usage.Usage = null,
-    usage_allocator: Allocator = std.heap.c_allocator,
     /// The request the agent was about to send. A request after the
     /// conversation repeats it unchanged before its own message. Borrowed.
     conversation: ?agent_stream_provider.RequestData = null,
+    /// Takes each request's record once it settles, for Ctrl+O.
+    model_calls: ?model_call_record.Sink = null,
 
     /// Borrows `self`, which must outlive the compaction.
     pub fn caller(self: *CompactorCaller) compactor.ModelCaller {
@@ -246,6 +278,8 @@ pub const CompactorCaller = struct {
         options.ultrafast = false;
         var usage: types.Usage = .{};
         const outcome = try complete(alloc, .{
+            .observer = self.observer,
+            .purpose = .compaction,
             .stream_provider = self.stream_provider,
             .cooperative_pulse = self.cooperative_transport_pulse,
             .credential = if (self.credential_source == .host_managed) .host_managed else .{ .direct = .{
@@ -261,13 +295,12 @@ pub const CompactorCaller = struct {
             .provider_options = options,
             .max_output_tokens = if (own) self.max_output_tokens else model_capabilities.requestOutputTokens(self.capabilities_fn(self.capabilities_context, call.model)),
             .max_bytes = call.max_bytes,
-            .usage = self.usage,
-            .usage_allocator = self.usage_allocator,
             .trace_ctx = call.trace_ctx,
             .system = call.system,
             .user = call.user,
             .conversation = conversation,
             .usage_out = &usage,
+            .model_calls = self.model_calls,
         });
         compactor.traceLog(false, "compaction model call model={s} after_conversation={} input_tokens={any} cache_read_tokens={any} cache_write_tokens={any} output_tokens={any}", .{
             call.model,               call.after_conversation, usage.input_tokens, usage.cache_read_tokens,

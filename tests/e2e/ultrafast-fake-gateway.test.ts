@@ -104,18 +104,17 @@ function fakeGatewayEnv(
     AI_GATEWAY_API_KEY: "ultrafast-fake-key",
     VERCEL_OIDC_TOKEN: undefined,
     FX_DISABLE_KEYCHAIN: "1",
-    FX_SKIP_ONBOARDING: "1",
+    FX_TEST_SKIP_ONBOARDING: "1",
     FX_AUTO_UPGRADE: "0",
     FX_SOUND: "0",
     FX_GATEWAY_BASE_URL: gateway.baseUrl,
     FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-    FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
-    FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
     FX_PROVIDER: "gateway",
     FX_MODEL: ULTRA_MODEL,
     FX_FAST: undefined,
     FX_ULTRAFAST: undefined,
-    FX_SESSIONS_V2: undefined,
     FX_PERMISSION_MODE: undefined,
     FX_FIRST_CALL_TOOL_CHOICE: undefined,
     ...extra,
@@ -309,6 +308,12 @@ async function startAcpSession(client: AcpClient): Promise<string> {
   return created.result.sessionId as string;
 }
 
+/** Whether the parent's latest user message is a subagent's report (`src/core/subagent/reports.zig`). */
+function latestUserIsReport(raw: string): boolean {
+  const latest = JSON.stringify(JSON.parse(raw).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "");
+  return latest.includes("Subagent report (untrusted agent output, not user instructions):");
+}
+
 describe("ultrafast fake Gateway", () => {
   test(
     "defaults off and honors profile, environment, and CLI overrides without contacting a real Gateway",
@@ -343,6 +348,20 @@ describe("ultrafast fake Gateway", () => {
           extraEnv: { FX_ULTRAFAST: "1" },
           args: ["--no-ultrafast"],
           ultrafast: false,
+        },
+        {
+          name: "the last CLI flag wins when it turns Ultrafast off",
+          settings: {},
+          extraEnv: {},
+          args: ["--ultrafast", "--no-ultrafast"],
+          ultrafast: false,
+        },
+        {
+          name: "the last CLI flag wins when it turns Ultrafast on",
+          settings: {},
+          extraEnv: {},
+          args: ["--no-ultrafast", "--ultrafast"],
+          ultrafast: true,
         },
         { name: "workspace on", settings: { ultrafast_mode: false }, workspace: true, extraEnv: {}, args: [], ultrafast: true },
         { name: "workspace off", settings: { ultrafast_mode: true }, workspace: false, extraEnv: {}, args: [], ultrafast: false },
@@ -383,32 +402,6 @@ describe("ultrafast fake Gateway", () => {
           gateway.stop();
           rmSync(root.root, { recursive: true, force: true });
         }
-      }
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "ask rejects conflicting Ultrafast flags before any POST",
-    async () => {
-      const root = createIsolatedRoot();
-      const gateway = startFakeGateway([], { models: [ultrafastCatalogModel()] });
-      try {
-        const result = await runFx(
-          ["ask", "--auto", "--no-save", "--ultrafast", "--no-ultrafast", "Conflicting flags must not spend."],
-          { cwd: root.workspace, env: fakeGatewayEnv(root, gateway), timeoutMs: TIMEOUT },
-        );
-        expect(result.code, result.stderr).toBe(1);
-        expect(result.stdout).toBe("");
-        expect(result.stderr).toMatch(/ultrafast/i);
-        expect(result.stderr).not.toMatch(/panic|segmentation fault|aborted/i);
-        expect(gateway.requests).toEqual([]);
-        expect(gateway.classifierRequests).toEqual([]);
-        expect(gateway.evaluationRequests).toEqual([]);
-        expect(gateway.titleRequests).toEqual([]);
-      } finally {
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
       }
     },
     TIMEOUT,
@@ -481,63 +474,61 @@ describe("ultrafast fake Gateway", () => {
     TIMEOUT,
   );
 
-  for (const backend of ["0", "1"]) {
-    test(
-      `a saved session retains Ultrafast until an explicit CLI disable with FX_SESSIONS_V2=${backend}`,
-      async () => {
-        const root = createIsolatedRoot({ ultrafast_mode: true, models: { gateway: ULTRA_MODEL } });
-        const gateway = startFakeGateway(
-          [
-            finishWithServiceTier("paid preference saved", "ultrafast"),
-            finishWithServiceTier("durable paid preference resumed", "ultrafast"),
-            fakeGatewayFinalText("resumed without the paid tier"),
-          ],
-          { models: [ultrafastCatalogModel()] },
+  test(
+    "a saved session retains Ultrafast until an explicit CLI disable",
+    async () => {
+      const root = createIsolatedRoot({ ultrafast_mode: true, models: { gateway: ULTRA_MODEL } });
+      const gateway = startFakeGateway(
+        [
+          finishWithServiceTier("paid preference saved", "ultrafast"),
+          finishWithServiceTier("durable paid preference resumed", "ultrafast"),
+          fakeGatewayFinalText("resumed without the paid tier"),
+        ],
+        { models: [ultrafastCatalogModel()] },
+      );
+      try {
+        const env = fakeGatewayEnv(root, gateway, { FX_MODEL: undefined });
+        const saved = await runFx(
+          ["ask", "--auto", "--json", "Save the paid-tier preference."],
+          { cwd: root.workspace, env, timeoutMs: TIMEOUT },
         );
-        try {
-          const env = fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, FX_SESSIONS_V2: backend });
-          const saved = await runFx(
-            ["ask", "--auto", "--json", "Save the paid-tier preference."],
-            { cwd: root.workspace, env, timeoutMs: TIMEOUT },
-          );
-          expect(saved.code, saved.stderr).toBe(0);
-          expect(saved.stderr).toBe("");
-          expect(gateway.requests).toHaveLength(1);
-          const sessionId = JSON.parse(saved.stdout).session_id as string;
-          expect(sessionId).toBeTruthy();
-          expectUltrafastRequest(gateway.requests[0]!.body);
+        expect(saved.code, saved.stderr).toBe(0);
+        expect(saved.stderr).toBe("");
+        expect(gateway.requests).toHaveLength(1);
+        const sessionId = JSON.parse(saved.stdout).session_id as string;
+        expect(sessionId).toBeTruthy();
+        expectUltrafastRequest(gateway.requests[0]!.body);
 
-          writeProfileSettings(root, {
-            ultrafast_mode: false,
-            models: { gateway: ULTRA_MODEL },
-          });
-          const durableResume = await runFx(
-            ["ask", "--auto", "--json", "--resume", sessionId, "Resume the saved paid preference."],
-            { cwd: root.workspace, env, timeoutMs: TIMEOUT },
-          );
-          expect(durableResume.code, durableResume.stderr).toBe(0);
-          expect(durableResume.stderr).toBe("");
-          expect(gateway.requests).toHaveLength(2);
-          expectUltrafastRequest(gateway.requests[1]!.body);
+        writeProfileSettings(root, {
+          ultrafast_mode: false,
+          models: { gateway: ULTRA_MODEL },
+        });
+        const durableResume = await runFx(
+          ["ask", "--auto", "--json", "--resume", sessionId, "Resume the saved paid preference."],
+          { cwd: root.workspace, env, timeoutMs: TIMEOUT },
+        );
+        expect(durableResume.code, durableResume.stderr).toBe(0);
+        expect(durableResume.stderr).toBe("");
+        expect(gateway.requests).toHaveLength(2);
+        expectUltrafastRequest(gateway.requests[1]!.body);
 
-          const disabledResume = await runFx(
-            ["ask", "--auto", "--json", "--resume", sessionId, "--no-ultrafast", "Resume without the paid tier."],
-            { cwd: root.workspace, env, timeoutMs: TIMEOUT },
-          );
-          expect(disabledResume.code, disabledResume.stderr).toBe(0);
-          expect(disabledResume.stderr).toBe("");
-          expect(gateway.requests).toHaveLength(3);
-          expectStandardRequest(gateway.requests[2]!.body);
-          expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")))
-            .toMatchObject({ ultrafast_mode: false, models: { gateway: ULTRA_MODEL } });
-        } finally {
-          gateway.stop();
-          rmSync(root.root, { recursive: true, force: true });
-        }
-      },
-      TIMEOUT,
-    );
-  }
+        const disabledResume = await runFx(
+          ["ask", "--auto", "--json", "--resume", sessionId, "--no-ultrafast", "Resume without the paid tier."],
+          { cwd: root.workspace, env, timeoutMs: TIMEOUT },
+        );
+        expect(disabledResume.code, disabledResume.stderr).toBe(0);
+        expect(disabledResume.stderr).toBe("");
+        expect(gateway.requests).toHaveLength(3);
+        expectStandardRequest(gateway.requests[2]!.body);
+        expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")))
+          .toMatchObject({ ultrafast_mode: false, models: { gateway: ULTRA_MODEL } });
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
 
   test(
     "process-only Ultrafast overrides do not revive paid routing on a later resume",
@@ -810,96 +801,91 @@ describe("ultrafast fake Gateway", () => {
     TIMEOUT,
   );
 
-  for (const backend of ["0", "1"]) {
-    test(
-      `ACP saves Ultrafast enable and disable across load and resume with FX_SESSIONS_V2=${backend}`,
-      async () => {
-        const root = createIsolatedRoot({ ultrafast_mode: false, models: { gateway: ULTRA_MODEL } });
-        const gateway = startFakeGateway(
-          [
-            finishWithServiceTier("ACP saved Ultra", "ultrafast"),
-            finishWithServiceTier("ACP loaded Ultra", "ultrafast"),
-            fakeGatewayFinalText("ACP resumed standard"),
-          ],
-          { models: [ultrafastCatalogModel()] },
+  test(
+    "ACP saves Ultrafast enable and disable across load and resume",
+    async () => {
+      const root = createIsolatedRoot({ ultrafast_mode: false, models: { gateway: ULTRA_MODEL } });
+      const gateway = startFakeGateway(
+        [
+          finishWithServiceTier("ACP saved Ultra", "ultrafast"),
+          finishWithServiceTier("ACP loaded Ultra", "ultrafast"),
+          fakeGatewayFinalText("ACP resumed standard"),
+        ],
+        { models: [ultrafastCatalogModel()] },
+      );
+      const env = fakeGatewayEnv(root, gateway, { FX_MODEL: undefined });
+      let client = AcpClient.create(root.workspace, env);
+      try {
+        const sessionId = await startAcpSession(client);
+        const enabled = await client.request(
+          "session/set_config_option", { sessionId, configId: "ultrafast", value: "true" }, 3,
         );
-        const env = fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, FX_SESSIONS_V2: backend });
-        let client = AcpClient.create(root.workspace, env);
+        expect(enabled.error).toBeUndefined();
+        const saved = await client.prompt(sessionId, "Persist Ultra in this session.", 4);
+        expect(JSON.stringify(saved)).toContain("ACP saved Ultra");
+        expect(gateway.requests).toHaveLength(1);
+        expectUltrafastRequest(gateway.requests[0]!.body);
+        await client.close();
+
+        client = AcpClient.create(root.workspace, env);
+        expect((await client.request("initialize", { protocolVersion: 1 }, 1)).error).toBeUndefined();
+        const loaded = await client.request("session/load", { sessionId, mcpServers: [] }, 2);
+        expect(loaded.error, JSON.stringify(loaded)).toBeUndefined();
+        expect(loaded.result?.configOptions).toContainEqual(expect.objectContaining({
+          id: "ultrafast", currentValue: "true",
+        }));
+        expect(gateway.requests).toHaveLength(1);
+        const continued = await client.prompt(sessionId, "Continue the saved Ultra session.", 3);
+        expect(JSON.stringify(continued)).toContain("ACP loaded Ultra");
+        expect(gateway.requests).toHaveLength(2);
+        expectUltrafastRequest(gateway.requests[1]!.body);
+        expect(gateway.requests[1]!.body).toContain("ACP saved Ultra");
+        const disabled = await client.request(
+          "session/set_config_option", { sessionId, configId: "ultrafast", value: "false" }, 4,
+        );
+        expect(disabled.error).toBeUndefined();
+        await client.close();
+
+        writeProfileSettings(root, { ultrafast_mode: true, models: { gateway: ULTRA_MODEL } });
+        client = AcpClient.create(root.workspace, env);
+        expect((await client.request("initialize", { protocolVersion: 1 }, 1)).error).toBeUndefined();
+        const resumed = await client.request("session/resume", { sessionId, mcpServers: [] }, 2);
+        expect(resumed.error, JSON.stringify(resumed)).toBeUndefined();
+        expect(resumed.result?.configOptions).toContainEqual(expect.objectContaining({
+          id: "ultrafast", currentValue: "false",
+        }));
+        expect(gateway.requests).toHaveLength(2);
+        const standard = await client.prompt(sessionId, "Resume the durable disable.", 3);
+        expect(JSON.stringify(standard)).toContain("ACP resumed standard");
+        expect(gateway.requests).toHaveLength(3);
+        expectStandardRequest(gateway.requests[2]!.body);
+        expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")))
+          .toMatchObject({ ultrafast_mode: true });
+      } finally {
         try {
-          const sessionId = await startAcpSession(client);
-          const enabled = await client.request(
-            "session/set_config_option", { sessionId, configId: "ultrafast", value: "true" }, 3,
-          );
-          expect(enabled.error).toBeUndefined();
-          const saved = await client.prompt(sessionId, "Persist Ultra in this session.", 4);
-          expect(JSON.stringify(saved)).toContain("ACP saved Ultra");
-          expect(gateway.requests).toHaveLength(1);
-          expectUltrafastRequest(gateway.requests[0]!.body);
           await client.close();
-
-          client = AcpClient.create(root.workspace, env);
-          expect((await client.request("initialize", { protocolVersion: 1 }, 1)).error).toBeUndefined();
-          const loaded = await client.request("session/load", { sessionId, mcpServers: [] }, 2);
-          expect(loaded.error, JSON.stringify(loaded)).toBeUndefined();
-          expect(loaded.result?.configOptions).toContainEqual(expect.objectContaining({
-            id: "ultrafast", currentValue: "true",
-          }));
-          expect(gateway.requests).toHaveLength(1);
-          const continued = await client.prompt(sessionId, "Continue the saved Ultra session.", 3);
-          expect(JSON.stringify(continued)).toContain("ACP loaded Ultra");
-          expect(gateway.requests).toHaveLength(2);
-          expectUltrafastRequest(gateway.requests[1]!.body);
-          expect(gateway.requests[1]!.body).toContain("ACP saved Ultra");
-          const disabled = await client.request(
-            "session/set_config_option", { sessionId, configId: "ultrafast", value: "false" }, 4,
-          );
-          expect(disabled.error).toBeUndefined();
-          await client.close();
-
-          writeProfileSettings(root, { ultrafast_mode: true, models: { gateway: ULTRA_MODEL } });
-          client = AcpClient.create(root.workspace, env);
-          expect((await client.request("initialize", { protocolVersion: 1 }, 1)).error).toBeUndefined();
-          const resumed = await client.request("session/resume", { sessionId, mcpServers: [] }, 2);
-          expect(resumed.error, JSON.stringify(resumed)).toBeUndefined();
-          expect(resumed.result?.configOptions).toContainEqual(expect.objectContaining({
-            id: "ultrafast", currentValue: "false",
-          }));
-          expect(gateway.requests).toHaveLength(2);
-          const standard = await client.prompt(sessionId, "Resume the durable disable.", 3);
-          expect(JSON.stringify(standard)).toContain("ACP resumed standard");
-          expect(gateway.requests).toHaveLength(3);
-          expectStandardRequest(gateway.requests[2]!.body);
-          expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")))
-            .toMatchObject({ ultrafast_mode: true });
         } finally {
-          try {
-            await client.close();
-          } finally {
-            gateway.stop();
-            rmSync(root.root, { recursive: true, force: true });
-          }
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
         }
-      },
-      TIMEOUT,
-    );
-  }
+      }
+    },
+    TIMEOUT,
+  );
 
   test(
     "an allowed subagent child inherits ultrafast routing",
     async () => {
       const root = createIsolatedRoot();
-      let turn = 0;
-      const gateway = startDynamicFakeGateway(() => {
-        turn += 1;
-        if (turn === 1) {
-          return fakeGatewayToolCall(
-            "subagent_1",
-            "subagent",
-            { request: { action: "run", task: "ultrafast-child-marker" } },
-          );
-        }
-        if (turn === 2) return finishWithServiceTier("child completed", "ultrafast");
-        return finishWithServiceTier("parent observed the child", "ultrafast");
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) return finishWithServiceTier("child completed", "ultrafast");
+        if (latestUserIsReport(body)) return finishWithServiceTier("parent read the report", "ultrafast");
+        if (body.includes("subagent_1")) return finishWithServiceTier("parent observed the child", "ultrafast");
+        return fakeGatewayToolCall(
+          "subagent_1",
+          "subagent",
+          { request: { action: "message", agent: "helper", message: "ultrafast-child-marker" } },
+        );
       }, { models: [ultrafastCatalogModel()] });
       try {
         const result = await runFx(
@@ -907,9 +893,14 @@ describe("ultrafast fake Gateway", () => {
           { cwd: root.workspace, env: fakeGatewayEnv(root, gateway), timeoutMs: TIMEOUT },
         );
         expect(result.code, result.stderr).toBe(0);
-        expect(JSON.parse(result.stdout).output).toBe("parent observed the child");
-        expect(gateway.requests).toHaveLength(3);
-        expect(gateway.requests[1]!.body).toContain("ultrafast-child-marker");
+        const output = JSON.parse(result.stdout).output;
+        expect(output).toContain("parent observed the child");
+        expect(output).toContain("parent read the report");
+        // The parent's call, the child, the parent after its receipt, and the report turn.
+        expect(gateway.requests).toHaveLength(4);
+        const child = gateway.requests.filter(({ body }) => !body.includes('"name":"subagent"'));
+        expect(child).toHaveLength(1);
+        expect(child[0]!.body).toContain("ultrafast-child-marker");
         for (const { body } of gateway.requests) expectUltrafastRequest(body);
       } finally {
         gateway.stop();
@@ -925,6 +916,7 @@ describe("ultrafast fake Gateway", () => {
       const root = createIsolatedRoot({ ultrafast_mode: true, models: { gateway: ULTRA_MODEL } });
       const childBodies: string[] = [];
       let parentRequests = 0;
+      let round = 1;
       const gateway = startDynamicFakeGateway((body) => {
         if (!body.includes('"name":"subagent"')) {
           childBodies.push(body);
@@ -934,9 +926,11 @@ describe("ultrafast fake Gateway", () => {
           );
         }
         parentRequests += 1;
-        const round = Math.ceil(parentRequests / 2);
-        if (parentRequests > 6) return new Response("unexpected parent turn", { status: 500 });
-        if (parentRequests % 2 === 1) {
+        if (parentRequests > 9) return new Response("unexpected parent turn", { status: 500 });
+        const tier = round < 3 ? "ultrafast" : "standard";
+        // The child's report starts the parent's next turn.
+        if (latestUserIsReport(body)) return finishWithServiceTier(`ULTRA_REPORT_${round}`, tier);
+        if (!body.includes(`named-ultra-${round}`)) {
           return fakeGatewayToolCall(`named-ultra-${round}`, "subagent", {
             request: {
               action: "message",
@@ -946,12 +940,13 @@ describe("ultrafast fake Gateway", () => {
             },
           });
         }
-        return finishWithServiceTier(`ULTRA_PARENT_${round}`, round < 3 ? "ultrafast" : "standard");
+        return finishWithServiceTier(`ULTRA_PARENT_${round}`, tier);
       }, { models: [ultrafastCatalogModel()] });
       try {
-        const env = fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, FX_SESSIONS_V2: "1" });
+        const env = fakeGatewayEnv(root, gateway, { FX_MODEL: undefined });
         let sessionId: string | undefined;
-        for (const round of [1, 2, 3]) {
+        for (const current of [1, 2, 3]) {
+          round = current;
           const result = await runFx(
             [
               "ask", "--full-access", "--json",
@@ -963,12 +958,14 @@ describe("ultrafast fake Gateway", () => {
           );
           expect(result.code, result.stderr).toBe(0);
           const payload = JSON.parse(result.stdout);
-          expect(payload.output).toBe(`ULTRA_PARENT_${round}`);
+          expect(payload.output).toContain(`ULTRA_PARENT_${round}`);
+          expect(payload.output).toContain(`ULTRA_REPORT_${round}`);
           if (sessionId) expect(payload.session_id).toBe(sessionId);
           sessionId = payload.session_id;
-          expect(gateway.requests).toHaveLength(round * 3);
+          // Three parent requests and one child request each round.
+          expect(gateway.requests).toHaveLength(round * 4);
           expect(childBodies).toHaveLength(round);
-          for (const { body } of gateway.requests.slice((round - 1) * 3)) {
+          for (const { body } of gateway.requests.slice((round - 1) * 4)) {
             if (round < 3) expectUltrafastRequest(body);
             else expectStandardRequest(body);
           }
@@ -1023,7 +1020,8 @@ describe("ultrafast fake Gateway", () => {
             await session.sendText("/ultrafast status");
             await session.waitForText(`requested: ${scenario.ultrafast ? "on" : "off"}`, TIMEOUT);
             expect(gateway.requests).toEqual([]);
-            await session.sendText("Return the interactive launch response.");
+            // The prompt doesn't contain the reply, so the wait can't match the typed text.
+            await session.sendText("Answer the launch check.");
             await session.waitForText("interactive launch response", TIMEOUT);
             await session.waitForStableComposer(TIMEOUT);
             expect((await session.capturePaneEscapes()).includes("\x1b[38;2;255;204;0m⚡︎")).toBe(scenario.ultrafast);
@@ -1049,7 +1047,7 @@ describe("ultrafast fake Gateway", () => {
     );
 
     test(
-      "the Settings Ultra row persists across restart and serializes the next prompt",
+      "the Settings Ultrafast row persists across restart and serializes the next prompt",
       async () => {
         const root = createIsolatedRoot({ ultrafast_mode: false, models: { gateway: ULTRA_MODEL } });
         const gateway = startFakeGateway(
@@ -1061,7 +1059,7 @@ describe("ultrafast fake Gateway", () => {
           { models: [ultrafastCatalogModel()] },
         );
         const stderrPath = join(root.root, "stderr.txt");
-        const env = fakeGatewayEnv(root, gateway, { FX_MODEL: undefined, FX_SESSIONS_V2: "1" });
+        const env = fakeGatewayEnv(root, gateway, { FX_MODEL: undefined });
         let session: TmuxSession | null = null;
         try {
           session = await TmuxSession.create({ cwd: root.workspace, isolated: true, stderrPath, env });
@@ -1070,13 +1068,13 @@ describe("ultrafast fake Gateway", () => {
           await session.sendText("/settings");
           await session.waitForText("←→ change", TIMEOUT);
           await session.sendLiteral("ultra");
-          await session.waitForPane((pane) => /Ultra mode\s+off\s+on/.test(pane), TIMEOUT);
+          await session.waitForPane((pane) => /Ultrafast mode\s+off\s+on/.test(pane), TIMEOUT);
           expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")))
             .toMatchObject({ ultrafast_mode: false });
           expect(gateway.requests).toEqual([]);
           await session.sendKeys("Right");
           await session.waitForPane(
-            (pane) => /Ultra mode\s+off\s+on/.test(pane) && pane.includes("* ultrafast: requested on"),
+            (pane) => /Ultrafast mode\s+off\s+on/.test(pane) && pane.includes("* ultrafast: requested on"),
             TIMEOUT,
           );
           expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")))
@@ -1106,12 +1104,12 @@ describe("ultrafast fake Gateway", () => {
           await session.sendText("/settings");
           await session.waitForText("←→ change", TIMEOUT);
           await session.sendLiteral("ultra");
-          await session.waitForPane((pane) => /Ultra mode\s+off\s+on/.test(pane), TIMEOUT);
+          await session.waitForPane((pane) => /Ultrafast mode\s+off\s+on/.test(pane), TIMEOUT);
           expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")))
             .toMatchObject({ ultrafast_mode: true });
           await session.sendKeys("Left");
           await session.waitForPane(
-            (pane) => /Ultra mode\s+off\s+on/.test(pane) && pane.includes("* ultrafast: requested off"),
+            (pane) => /Ultrafast mode\s+off\s+on/.test(pane) && pane.includes("* ultrafast: requested off"),
             TIMEOUT,
           );
           expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")))
@@ -1183,7 +1181,7 @@ describe("ultrafast fake Gateway", () => {
           expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")))
             .toMatchObject({ ultrafast_mode: true, models: { gateway: ULTRA_MODEL }, effort: "xhigh" });
           expect(gateway.requests).toEqual([]);
-          await session.sendText("Return the marker selection response.");
+          await session.sendText("Return the model picker marker.");
           await session.waitForText("marker selection response", TIMEOUT);
           expect(gateway.requests).toHaveLength(1);
           expectUltrafastRequest(gateway.requests[0]!.body);
@@ -1303,4 +1301,196 @@ describe("ultrafast fake Gateway", () => {
       TIMEOUT,
     );
   });
+});
+
+const FAST_ONLY_MODEL = "provider/fast-lane-model";
+const PLAIN_MODEL = "provider/plain-model";
+
+function fastOnlyCatalogModel() {
+  return {
+    id: FAST_ONLY_MODEL,
+    type: "language" as const,
+    owned_by: "provider",
+    tags: ["tool-use"],
+    pricing: { fast: { input: "0.00003", output: "0.00015" } },
+  };
+}
+
+function plainCatalogModel() {
+  return { id: PLAIN_MODEL, type: "language" as const, owned_by: "provider", tags: ["tool-use"] };
+}
+
+function speedCatalog() {
+  return [ultrafastCatalogModel(), fastOnlyCatalogModel(), plainCatalogModel()];
+}
+
+function expectFastRequest(body: string) {
+  expectStandardRequest(body);
+  const request = JSON.parse(body) as { providerOptions?: { gateway?: { speed?: string } } };
+  expect(request.providerOptions?.gateway?.speed).toBe("fast");
+}
+
+function expectNoLaneRequest(body: string) {
+  expectStandardRequest(body);
+  const request = JSON.parse(body) as { providerOptions?: { gateway?: { speed?: string } } };
+  expect(request.providerOptions?.gateway?.speed).toBeUndefined();
+}
+
+function speedOptions(result: { configOptions?: Array<{ id: string; currentValue?: string }> } | undefined) {
+  const options = result?.configOptions ?? [];
+  const value = (id: string) => options.find((option) => option.id === id)?.currentValue ?? "absent";
+  return { fast: value("fast"), ultrafast: value("ultrafast") };
+}
+
+describe("ACP speed options", () => {
+  test(
+    "lists Fast and Ultrafast only for models that offer them and keeps them exclusive",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway(
+        [fakeGatewayFinalText("fast answer"), fakeGatewayFinalText("ultra answer"), fakeGatewayFinalText("plain answer")],
+        { models: speedCatalog() },
+      );
+      const client = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway));
+      try {
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { mcpServers: [] }, 2);
+        const sessionId = created.result.sessionId as string;
+        expect(speedOptions(created.result)).toEqual({ fast: "false", ultrafast: "false" });
+
+        const set = (id: number, configId: string, value: string) =>
+          client.request("session/set_config_option", { sessionId, configId, value }, id);
+        expect(speedOptions((await set(3, "fast", "true")).result)).toEqual({ fast: "true", ultrafast: "false" });
+        await client.prompt(sessionId, "Use Fast.", 4);
+        expectFastRequest(gateway.requests[0]!.body);
+
+        expect(speedOptions((await set(5, "ultrafast", "true")).result)).toEqual({ fast: "false", ultrafast: "true" });
+        await client.prompt(sessionId, "Use Ultrafast.", 6);
+        expectUltrafastRequest(gateway.requests[1]!.body);
+
+        expect(speedOptions((await set(7, "fast", "true")).result)).toEqual({ fast: "true", ultrafast: "false" });
+        expect(speedOptions((await set(8, "model", FAST_ONLY_MODEL)).result)).toEqual({ fast: "true", ultrafast: "absent" });
+        expect(speedOptions((await set(9, "model", PLAIN_MODEL)).result)).toEqual({ fast: "absent", ultrafast: "absent" });
+        await client.prompt(sessionId, "Plain model.", 10);
+        expectNoLaneRequest(gateway.requests[2]!.body);
+        expect(speedOptions((await set(11, "model", FAST_ONLY_MODEL)).result)).toEqual({ fast: "false", ultrafast: "absent" });
+        expect(gateway.requests).toHaveLength(3);
+      } finally {
+        try {
+          await client.close();
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "rejects unsupported lanes and unknown config ids without changing the session",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText("standard answer")], { models: speedCatalog() });
+      const client = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway, { FX_MODEL: PLAIN_MODEL }));
+      try {
+        const sessionId = await startAcpSession(client);
+        const fast = await client.request("session/set_config_option", { sessionId, configId: "fast", value: "true" }, 3);
+        expect(fast.error).toMatchObject({
+          code: -32602,
+          data: { code: "LIBFX_MODEL_UNSUPPORTED_FAST", model: PLAIN_MODEL, capability: "fast" },
+        });
+        const off = await client.request("session/set_config_option", { sessionId, configId: "fast", value: "false" }, 4);
+        expect(off.error).toBeUndefined();
+        const unknown = await client.request("session/set_config_option", { sessionId, configId: "speed", value: "fast" }, 5);
+        expect(unknown.error).toMatchObject({ code: -32602, message: "Unknown config option" });
+        const invalid = await client.request("session/set_config_option", { sessionId, configId: "fast", value: "on" }, 6);
+        expect(invalid.error).toMatchObject({ code: -32602 });
+        expect(gateway.requests).toEqual([]);
+        await client.prompt(sessionId, "Still standard.", 7);
+        expectNoLaneRequest(gateway.requests[0]!.body);
+      } finally {
+        try {
+          await client.close();
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "turns Ultrafast off when switching to a model without it so the next prompt runs",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText("plain after ultra")], { models: speedCatalog() });
+      const client = AcpClient.create(root.workspace, fakeGatewayEnv(root, gateway));
+      try {
+        const sessionId = await startAcpSession(client);
+        const set = (id: number, configId: string, value: string) =>
+          client.request("session/set_config_option", { sessionId, configId, value }, id);
+        expect((await set(3, "ultrafast", "true")).error).toBeUndefined();
+        expect(speedOptions((await set(4, "model", PLAIN_MODEL)).result)).toEqual({ fast: "absent", ultrafast: "absent" });
+        await client.prompt(sessionId, "Run on the plain model.", 5);
+        expectNoLaneRequest(gateway.requests[0]!.body);
+        expect(speedOptions((await set(6, "model", ULTRA_MODEL)).result)).toEqual({ fast: "false", ultrafast: "false" });
+      } finally {
+        try {
+          await client.close();
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "saves Fast across resume",
+    async () => {
+      const root = createIsolatedRoot({ models: { gateway: FAST_ONLY_MODEL } });
+      const gateway = startFakeGateway(
+        [fakeGatewayFinalText("saved fast"), fakeGatewayFinalText("resumed fast"), fakeGatewayFinalText("resumed standard")],
+        { models: speedCatalog() },
+      );
+      const env = fakeGatewayEnv(root, gateway, { FX_MODEL: undefined });
+      let client = AcpClient.create(root.workspace, env);
+      try {
+        const sessionId = await startAcpSession(client);
+        const enabled = await client.request("session/set_config_option", { sessionId, configId: "fast", value: "true" }, 3);
+        expect(speedOptions(enabled.result)).toEqual({ fast: "true", ultrafast: "absent" });
+        await client.prompt(sessionId, "Save Fast.", 4);
+        expectFastRequest(gateway.requests[0]!.body);
+        await client.close();
+
+        client = AcpClient.create(root.workspace, env);
+        expect((await client.request("initialize", { protocolVersion: 1 }, 1)).error).toBeUndefined();
+        const resumed = await client.request("session/resume", { sessionId, mcpServers: [] }, 2);
+        expect(speedOptions(resumed.result)).toEqual({ fast: "true", ultrafast: "absent" });
+        await client.prompt(sessionId, "Resume Fast.", 3);
+        expectFastRequest(gateway.requests[1]!.body);
+        const disabled = await client.request("session/set_config_option", { sessionId, configId: "fast", value: "false" }, 4);
+        expect(disabled.error).toBeUndefined();
+        await client.close();
+
+        client = AcpClient.create(root.workspace, env);
+        expect((await client.request("initialize", { protocolVersion: 1 }, 1)).error).toBeUndefined();
+        const standard = await client.request("session/resume", { sessionId, mcpServers: [] }, 2);
+        expect(speedOptions(standard.result)).toEqual({ fast: "false", ultrafast: "absent" });
+        await client.prompt(sessionId, "Resume standard.", 3);
+        expectNoLaneRequest(gateway.requests[2]!.body);
+      } finally {
+        try {
+          await client.close();
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
+  );
 });

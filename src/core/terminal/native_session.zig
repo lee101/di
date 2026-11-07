@@ -1,4 +1,5 @@
 const std = @import("std");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const contracts = @import("contracts.zig");
 const terminal_engine = @import("engine.zig");
@@ -8,6 +9,7 @@ const host_capabilities = @import("../hosts/host.zig");
 const session_layout = @import("../session/session_layout.zig");
 const process_identity = @import("../execution/process_identity.zig");
 const managed_execution_contract = @import("../execution/managed_execution_contract.zig");
+const json_decode = @import("../shared/json_decode.zig");
 const process_provider_mod = @import(
     "../execution/process_provider.zig",
 );
@@ -49,12 +51,12 @@ const default_dimensions: contracts.Dimensions = .{
     .rows = 24,
     .columns = 80,
 };
-const ioctl_set_controlling_terminal: c_int = switch (builtin.os.tag) {
+const ioctl_set_controlling_terminal: c_int = switch (builtin.target.os.tag) {
     .macos => 0x20007461,
     .linux => @intCast(std.os.linux.T.IOCSCTTY),
     else => 0,
 };
-const ioctl_set_window_size: c_int = switch (builtin.os.tag) {
+const ioctl_set_window_size: c_int = switch (builtin.target.os.tag) {
     .macos => @bitCast(@as(u32, 0x80087467)),
     .linux => @intCast(std.os.linux.T.IOCSWINSZ),
     else => 0,
@@ -257,7 +259,7 @@ pub const WorkTracker = struct {
 };
 
 pub fn isSupported() bool {
-    return isSupportedForOs(builtin.os.tag);
+    return isSupportedForOs(builtin.target.os.tag);
 }
 
 fn isSupportedForOs(os_tag: std.Target.Os.Tag) bool {
@@ -279,9 +281,9 @@ test "native terminal backend selection follows canonical platform support" {
             isSupportedForOs(os_tag),
         );
     }
-    try std.testing.expectEqual(isSupportedForOs(builtin.os.tag), isSupported());
+    try std.testing.expectEqual(isSupportedForOs(builtin.target.os.tag), isSupported());
     const ExpectedRegistry = if (comptime host_capabilities
-        .terminalSupportForOs(builtin.os.tag)
+        .terminalSupportForOs(builtin.target.os.tag)
         .isSupported())
         SupportedRegistry
     else
@@ -319,7 +321,7 @@ pub fn runControlMarker(raw_args: []const [*:0]const u8) !void {
 
     var bytes: [marker_frame_len]u8 = @splat(0);
     @memcpy(bytes[0..control_nonce_len], nonce);
-    bytes[control_nonce_len] = @intFromEnum(kind);
+    bytes[control_nonce_len] = @backingInt(kind);
     const address = try std.Io.net.UnixAddress.init(control_path);
     var stream = try address.connect(io_mod.getIo());
     defer stream.close(io_mod.getIo());
@@ -355,7 +357,7 @@ pub fn runLauncher(alloc: Allocator) !void {
     const config_bytes = try alloc.alloc(u8, config_len);
     defer alloc.free(config_bytes);
     try readExactFd(std.posix.STDIN_FILENO, config_bytes);
-    var parsed = try std.json.parseFromSlice(
+    var parsed = try json_decode.parseFromSlice(
         LauncherConfig,
         alloc,
         config_bytes,
@@ -363,16 +365,16 @@ pub fn runLauncher(alloc: Allocator) !void {
     );
     defer parsed.deinit();
     if (parsed.value.argv.len == 0) return error.InvalidLauncherConfig;
-    if (!std.fs.path.isAbsolute(parsed.value.cwd) or
-        !std.fs.path.isAbsolute(parsed.value.control_path) or
-        !std.fs.path.isAbsolute(parsed.value.bootstrap_path) or
+    if (!std.Io.Dir.path.isAbsolute(parsed.value.cwd) or
+        !std.Io.Dir.path.isAbsolute(parsed.value.control_path) or
+        !std.Io.Dir.path.isAbsolute(parsed.value.bootstrap_path) or
         parsed.value.control_nonce.len != control_nonce_len or
         (parsed.value.command == null) != (parsed.value.command_path == null))
     {
         return error.InvalidLauncherConfig;
     }
     if (parsed.value.command_path) |path| {
-        if (!std.fs.path.isAbsolute(path)) return error.InvalidLauncherConfig;
+        if (!std.Io.Dir.path.isAbsolute(path)) return error.InvalidLauncherConfig;
     }
     try parsed.value.dimensions.validate();
 
@@ -445,7 +447,7 @@ pub fn runLauncher(alloc: Allocator) !void {
         try writeControlFd(
             std.posix.STDERR_FILENO,
             .startup_failed,
-            @intFromEnum(StartupFailure.shell_unavailable),
+            @backingInt(StartupFailure.shell_unavailable),
         );
         return;
     };
@@ -500,7 +502,7 @@ pub fn runLauncher(alloc: Allocator) !void {
         try writeControlFd(
             std.posix.STDERR_FILENO,
             .startup_failed,
-            @intFromEnum(StartupFailure.control_failed),
+            @backingInt(StartupFailure.control_failed),
         );
         return;
     }
@@ -510,7 +512,7 @@ pub fn runLauncher(alloc: Allocator) !void {
         try writeControlFd(
             std.posix.STDERR_FILENO,
             .startup_failed,
-            @intFromEnum(StartupFailure.profile_failed),
+            @backingInt(StartupFailure.profile_failed),
         );
         return;
     }
@@ -523,7 +525,7 @@ pub fn runLauncher(alloc: Allocator) !void {
         .signal => |signal| try writeControlFd(
             std.posix.STDERR_FILENO,
             .command_signal,
-            @intFromEnum(signal),
+            @backingInt(signal),
         ),
         .stopped, .unknown => try writeControlFd(
             std.posix.STDERR_FILENO,
@@ -559,15 +561,15 @@ test "launcher wait status classifies terminal results before stops" {
     );
     try std.testing.expectEqual(
         std.process.Child.Term{ .signal = .TERM },
-        launcherStatusToTerm(@intFromEnum(std.c.SIG.TERM)),
+        launcherStatusToTerm(@backingInt(std.c.SIG.TERM)),
     );
     try std.testing.expectEqual(
         std.process.Child.Term{ .signal = .SEGV },
-        launcherStatusToTerm(@intFromEnum(std.c.SIG.SEGV) | 0x80),
+        launcherStatusToTerm(@backingInt(std.c.SIG.SEGV) | 0x80),
     );
     try std.testing.expectEqual(
         std.process.Child.Term{ .stopped = .TTIN },
-        launcherStatusToTerm((@as(u32, @intFromEnum(std.c.SIG.TTIN)) << 8) | 0x7f),
+        launcherStatusToTerm((@as(u32, @backingInt(std.c.SIG.TTIN)) << 8) | 0x7f),
     );
 }
 
@@ -825,7 +827,7 @@ const SupportedRegistry = struct {
             return;
         }
 
-        if (io_mod.getenv("FX_TERMINAL_TEST_FAIL_CANCELLATION_OPEN") != null) {
+        if (io_mod.getenv("FX_TEST_TERMINAL_FAIL_CANCELLATION_OPEN") != null) {
             return error.InjectedCancellationOpenFailure;
         }
         const durable = try self.profile.open_terminal(session_id);
@@ -1643,7 +1645,7 @@ const Session = struct {
                 .{ self.id, @errorName(err) },
             );
         };
-        if (!self.signalProcess(.kill)) self.markLost();
+        if (!self.killTerminal()) self.markLost();
     }
 
     fn launchNative(self: *Session, request: contracts.StartRequest) !void {
@@ -1658,21 +1660,18 @@ const Session = struct {
         var path_bytes: [16]u8 = undefined;
         io_mod.getIo().random(&path_bytes);
         const path_suffix = std.fmt.bytesToHex(path_bytes, .lower);
-        const control_path = try std.fmt.allocPrint(
-            self.alloc,
+        const control_path = try self.alloc.print(
             "/tmp/fx-terminal-{s}.sock",
             .{path_suffix},
         );
         defer self.alloc.free(control_path);
-        const bootstrap_path = try std.fmt.allocPrint(
-            self.alloc,
+        const bootstrap_path = try self.alloc.print(
             "/tmp/fx-terminal-{s}.bootstrap",
             .{path_suffix},
         );
         defer self.alloc.free(bootstrap_path);
         const command_path = if (request.command != null)
-            try std.fmt.allocPrint(
-                self.alloc,
+            try self.alloc.print(
                 "/tmp/fx-terminal-{s}.command",
                 .{path_suffix},
             )
@@ -1684,6 +1683,7 @@ const Session = struct {
         defer self.alloc.free(executable);
         const bootstrap = try shell_resolver.buildBootstrap(
             self.alloc,
+            shell_resolver.shellKind(invocation.path) orelse return error.UnsupportedShell,
             executable,
             control_path,
             &nonce,
@@ -1817,7 +1817,7 @@ const Session = struct {
         self.mutex.lockUncancelable(zio);
         const running = self.lifecycle == .starting or self.lifecycle == .running;
         self.mutex.unlock(zio);
-        if (running) _ = self.signalProcess(.kill);
+        if (running) _ = self.killTerminal();
         self.closeLiveness();
     }
 
@@ -1920,7 +1920,7 @@ const Session = struct {
     /// the signal missed it.
     fn killForExit(self: *Session) void {
         if (self.isLive()) {
-            _ = self.signalProcess(.kill);
+            _ = self.killTerminal();
             self.markLost();
         }
         if (self.exit_tree) |*tree| {
@@ -2078,6 +2078,22 @@ const Session = struct {
         return self.signalNative(signalValue(signal));
     }
 
+    /// Kills everything the terminal runs, including processes that job
+    /// control or a nested shell moved out of its process group. Falls back
+    /// to the process group when the process tree cannot be read. Returns
+    /// whether the kill reached the terminal.
+    fn killTerminal(self: *Session) bool {
+        const complete = self.signalTerminalProcesses(.kill) catch |err| {
+            debug_trace.logf(
+                "terminal_host",
+                "terminal tree kill failed id={s} err={s}; falling back to shell group",
+                .{ self.id, @errorName(err) },
+            );
+            return self.signalProcess(.kill);
+        };
+        return complete orelse false;
+    }
+
     fn signalTarget(self: *Session) ?SignalTarget {
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
@@ -2091,7 +2107,7 @@ const Session = struct {
 
     fn matchesSignalTarget(self: *Session, target: SignalTarget) bool {
         var pid_buffer: [32]u8 = undefined;
-        const pid_text = std.fmt.bufPrint(
+        const pid_text = std.mem.print(
             &pid_buffer,
             "{d}",
             .{target.pid},
@@ -2120,6 +2136,10 @@ const Session = struct {
             else => return error.ProcessIdentityUnavailable,
         };
         if (!self.matchesSignalTarget(target)) return false;
+        // Killing the process group ends the launcher, which hangs up the
+        // terminal's foreground job, and a shell outside the group that sees
+        // its job end runs its next command. Stopped first, nothing can.
+        if (signal == .kill) descendants.stopAll();
 
         const shell_group_delivery = if (failSignalStageForTest("shell_group"))
             ProcessGroupDelivery.failed
@@ -2171,7 +2191,7 @@ const Session = struct {
         self.mutex.unlock(zio);
         if (!running or pid == null or token == null) return false;
         var pid_buffer: [32]u8 = undefined;
-        const pid_text = std.fmt.bufPrint(&pid_buffer, "{d}", .{pid.?}) catch
+        const pid_text = std.mem.print(&pid_buffer, "{d}", .{pid.?}) catch
             return false;
         if (self.durable.profile.process_provider.matchToken(
             self.alloc,
@@ -2418,7 +2438,7 @@ const Session = struct {
             return;
         };
         var pid_buffer: [32]u8 = undefined;
-        const pid_text = std.fmt.bufPrint(&pid_buffer, "{d}", .{pid}) catch {
+        const pid_text = std.mem.print(&pid_buffer, "{d}", .{pid}) catch {
             self.failClosed(.session_lost);
             return;
         };
@@ -2536,7 +2556,7 @@ const Session = struct {
         }
         const persisted: terminal_store.PersistedTermination = switch (term) {
             .exited => |code| .{ .exited = code },
-            .signal => |signal| .{ .signal = @intFromEnum(signal) },
+            .signal => |signal| .{ .signal = @backingInt(signal) },
             .stopped, .unknown => {
                 self.persistLostLocked(io_mod.milliTimestamp());
                 self.mutex.unlock(zio);
@@ -2641,7 +2661,7 @@ const Session = struct {
 
     fn commitStartupBoundary(self: *Session) void {
         if (self.command != null) {
-            maybeDelayForTest("FX_TERMINAL_TEST_COMMAND_BOUNDARY_DELAY_MS");
+            maybeDelayForTest("FX_TEST_TERMINAL_COMMAND_BOUNDARY_DELAY_MS");
         }
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
@@ -3014,8 +3034,8 @@ fn writeAction(
     defer session.write_mutex.unlock(zio);
     if (cancelled.load(.acquire)) return error.Cancelled;
     if (request.lease == .use) {
-        signalTestBarrier("FX_TERMINAL_TEST_WRITE_BARRIER_PATH");
-        maybeDelayForTest("FX_TERMINAL_TEST_WRITE_DELAY_MS");
+        signalTestBarrier("FX_TEST_TERMINAL_WRITE_BARRIER_PATH");
+        maybeDelayForTest("FX_TEST_TERMINAL_WRITE_DELAY_MS");
     }
 
     const authorization = switch (request.lease) {
@@ -3326,7 +3346,7 @@ fn terminalSignalCompleted(
 fn processGroupMissing(pid: std.posix.pid_t) bool {
     while (true) switch (std.c.errno(std.c.kill(
         -pid,
-        @enumFromInt(0),
+        @fromBackingInt(@intCast(0)),
     ))) {
         .SUCCESS, .PERM => return false,
         .INTR => continue,
@@ -3347,7 +3367,7 @@ test "terminal signaling accepts a process group that exited during descendant d
 }
 
 fn failSignalStageForTest(stage: []const u8) bool {
-    const requested = io_mod.getenv("FX_TERMINAL_TEST_FAIL_SIGNAL_STAGE") orelse
+    const requested = io_mod.getenv("FX_TEST_TERMINAL_FAIL_SIGNAL_STAGE") orelse
         return false;
     return std.mem.eql(u8, requested, stage);
 }
@@ -3416,7 +3436,7 @@ fn closeAction(
         still_live = session.lifecycle == .starting or
             session.lifecycle == .running;
         session.mutex.unlock(zio);
-        if (still_live and !session.signalProcess(.kill)) session.markLost();
+        if (still_live and !session.killTerminal()) session.markLost();
     }
 
     if (still_live) {
@@ -3529,9 +3549,9 @@ fn resizeFd(fd: std.posix.fd_t, dimensions: contracts.Dimensions) !void {
 }
 
 fn setEcho(fd: std.posix.fd_t, enabled: bool) !void {
-    var termios = try std.posix.tcgetattr(fd);
+    var termios = try io_mod.tcgetattr(fd);
     termios.lflag.ECHO = enabled;
-    try std.posix.tcsetattr(fd, .NOW, termios);
+    try io_mod.tcsetattr(fd, .NOW, termios);
 }
 
 fn closeFd(fd: std.posix.fd_t) void {
@@ -3589,7 +3609,7 @@ const ControlFrame = struct {
 
 fn writeControlFd(fd: std.posix.fd_t, kind: ControlKind, value: u32) !void {
     var bytes: [control_frame_len]u8 = undefined;
-    bytes[0] = @intFromEnum(kind);
+    bytes[0] = @backingInt(kind);
     std.mem.writeInt(u32, bytes[1..5], value, .little);
     try writeAllFd(fd, &bytes, false);
 }
@@ -3690,7 +3710,7 @@ fn controlMain(session: *Session) void {
         session.output_thread = null;
     }
 
-    maybeDelayForTest("FX_TERMINAL_TEST_BACKEND_CLEANUP_DELAY_MS");
+    maybeDelayForTest("FX_TEST_TERMINAL_BACKEND_CLEANUP_DELAY_MS");
 
     const zio = io_mod.getIo();
     session.write_mutex.lockUncancelable(zio);
@@ -3814,7 +3834,7 @@ fn signalTestBarrier(name: []const u8) void {
 fn outcomeFromTerm(term: std.process.Child.Term) ?contracts.ReturnOutcome {
     return switch (term) {
         .exited => |code| .{ .exited = code },
-        .signal => |signal| .{ .signal = @intFromEnum(signal) },
+        .signal => |signal| .{ .signal = @backingInt(signal) },
         .stopped, .unknown => null,
     };
 }
@@ -3859,7 +3879,7 @@ fn signalValue(signal: contracts.Signal) std.c.SIG {
 
 fn signalFromInt(value: u32) ?std.posix.SIG {
     if (value == 0 or value > 255) return null;
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 fn projectedFacts(
@@ -3970,14 +3990,14 @@ test "terminal outcomes preserve exact exit and signal status" {
         outcomeFromTerm(.{ .exited = 23 }).?,
     );
     try std.testing.expectEqual(
-        contracts.ReturnOutcome{ .signal = @intFromEnum(std.posix.SIG.TERM) },
+        contracts.ReturnOutcome{ .signal = @backingInt(std.posix.SIG.TERM) },
         outcomeFromTerm(.{ .signal = .TERM }).?,
     );
     try std.testing.expect(outcomeFromTerm(.{ .unknown = 1 }) == null);
     try std.testing.expect(outcomeFromTerm(.{ .stopped = .STOP }) == null);
     try std.testing.expectEqual(
         std.posix.SIG.SEGV,
-        signalFromInt(@intFromEnum(std.posix.SIG.SEGV)).?,
+        signalFromInt(@backingInt(std.posix.SIG.SEGV)).?,
     );
     try std.testing.expect(signalFromInt(0) == null);
     try std.testing.expect(signalFromInt(256) == null);
@@ -4102,7 +4122,7 @@ fn checkSessionInitAllocationFailures(alloc: Allocator) !void {
 
 test "session initialization owns durable resources" {
     try std.testing.checkAllAllocationFailures(
-        std.testing.allocator,
+        testing_allocator.no_resize,
         checkSessionInitAllocationFailures,
         .{},
     );
@@ -4440,7 +4460,10 @@ test "resize recovery never reflows raw output at final dimensions" {
     try session.engine.rowTextTrimmed(1, &row);
     try std.testing.expectEqualStrings("abcd", row.items);
 
-    const legacy_payload = try alloc.dupe(u8, live_payload);
+    // The previous revision ends before the flag for saved last-column
+    // cells, which this session does not have.
+    try std.testing.expectEqual(@as(u8, 0), live_payload[live_payload.len - 1]);
+    const legacy_payload = try alloc.dupe(u8, live_payload[0 .. live_payload.len - 1]);
     defer alloc.free(legacy_payload);
     std.mem.writeInt(u16, legacy_payload[4..6], terminal_engine.checkpoint_schema_revision - 1, .little);
     try session.durable.store_checkpoint(.{
@@ -4594,7 +4617,7 @@ test "recovery classifiers preserve allocation and transient failures" {
 }
 
 test "checkpoint load allocation failure preserves durable recovery facts" {
-    const alloc = std.testing.allocator;
+    const alloc = testing_allocator.no_resize;
     var fixture = try TestDurableFixture.init(alloc);
     defer fixture.deinit();
     const id = try alloc.dupe(u8, "terminal-checkpoint-load-oom");
@@ -4648,7 +4671,7 @@ test "checkpoint load allocation failure preserves durable recovery facts" {
 }
 
 test "journal engine feed allocation failure preserves durable recovery facts" {
-    const alloc = std.testing.allocator;
+    const alloc = testing_allocator.no_resize;
     var fixture = try TestDurableFixture.init(alloc);
     defer fixture.deinit();
     const id = try alloc.dupe(u8, "terminal-replay-feed-oom");

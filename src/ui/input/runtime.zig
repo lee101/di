@@ -1,4 +1,5 @@
 const std = @import("std");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const approval_decision = @import("../../core/permissions/approval_decision.zig");
 const paste_blocks = @import("../../core/input/pasted_blocks.zig");
@@ -23,6 +24,7 @@ const visual_layout = @import("visual_layout.zig");
 const escape_parser = @import("escape_parser.zig");
 const shortcuts = @import("shortcuts.zig");
 const terminal_action_decoder = @import("terminal_action_decoder.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 
 const ImageBlocks = kill_ring.ImageBlocks;
 const InputRuntime = core_input_runtime.Runtime;
@@ -499,7 +501,7 @@ test "word and line deletion families remove forward and reverse selections firs
 }
 
 test "history allocation failure preserves deletion and replacement edits" {
-    const alloc = std.testing.allocator;
+    const alloc = testing_allocator.no_resize;
     var runtime: InputRuntime = .{};
     defer runtime.deinit(alloc);
 
@@ -602,7 +604,7 @@ pub const Runtime = struct {
         if (self.deferred_session_input.items.len - self.deferred_session_input_index >= limit) return false;
         if (self.deferred_session_input_index > 0) {
             const remaining = self.deferred_session_input.items[self.deferred_session_input_index..];
-            std.mem.copyForwards(DeferredSessionInput, self.deferred_session_input.items[0..remaining.len], remaining);
+            @memmove(self.deferred_session_input.items[0..remaining.len], remaining);
             self.deferred_session_input.items.len = remaining.len;
             self.deferred_session_completed_end -|= self.deferred_session_input_index;
             self.deferred_session_input_index = 0;
@@ -1268,7 +1270,7 @@ test "prompt history recalls previous inputs with up and down" {
 test "prompt history recall restores compact paste backing" {
     const alloc = std.testing.allocator;
     const placeholder = "[Pasted text #1, 1 line]";
-    const backing = "x" ** (paste_blocks.large_paste_char_threshold + 1);
+    const backing = text_utils.repeat("x", paste_blocks.large_paste_char_threshold + 1);
     var runtime = InputRuntime{};
     defer runtime.deinit(alloc);
 
@@ -1307,7 +1309,7 @@ test "prompt history recall restores image snapshots with fresh ids and exact sk
     defer alloc.free(source_path);
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
-    const snapshot_dir = try std.fs.path.join(alloc, &.{ root, "snapshots" });
+    const snapshot_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
     defer alloc.free(snapshot_dir);
 
     var runtime = InputRuntime{};
@@ -1490,7 +1492,7 @@ test "prompt history semantic dedupe distinguishes paste and skill provenance" {
 }
 
 test "prompt history capture releases partial semantic entries across allocation failures" {
-    const backing = std.testing.allocator;
+    const backing = testing_allocator.no_resize;
     const text = "[Pasted text #4, 1 line] $review";
     const blocks = [_]paste_blocks.PastedBlock{.{
         .id = 4,
@@ -1580,7 +1582,7 @@ test "prompt history replacement preserves the draft across allocation failures"
             runtime.edit_state.cursor = runtime.edit_state.input.items.len;
         }
     };
-    const backing = std.testing.allocator;
+    const backing = testing_allocator.no_resize;
 
     var probe = std.testing.FailingAllocator.init(backing, .{});
     var replacement_allocations: usize = undefined;
@@ -1669,7 +1671,7 @@ test "prompt history restores the complete saved semantic draft" {
     defer alloc.free(source_path);
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
-    const snapshot_dir = try std.fs.path.join(alloc, &.{ root, "snapshots" });
+    const snapshot_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
     defer alloc.free(snapshot_dir);
 
     var runtime = InputRuntime{};
@@ -1810,7 +1812,7 @@ test "prompt history limit rejection preserves active and saved drafts" {
 test "prompt history limit counts registered paste backing text" {
     const alloc = std.testing.allocator;
     const placeholder = "[Pasted text #1, 1 line]";
-    const backing = "x" ** (paste_blocks.large_paste_char_threshold + 1);
+    const backing = text_utils.repeat("x", paste_blocks.large_paste_char_threshold + 1);
     const blocks = [_]paste_blocks.PastedBlock{.{
         .id = 1,
         .text = @constCast(backing),
@@ -1860,7 +1862,7 @@ test "prompt history corrupt image rejection preserves the active draft" {
     defer alloc.free(source_path);
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
-    const snapshot_dir = try std.fs.path.join(alloc, &.{ root, "snapshots" });
+    const snapshot_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
     defer alloc.free(snapshot_dir);
 
     var runtime = InputRuntime{};
@@ -2052,7 +2054,7 @@ test "backspace image placeholder removal preserves sorted attachment ids" {
     var token_start: usize = 0;
     inline for (.{ 1, 2, 3 }) |id| {
         var token_buf: [32]u8 = undefined;
-        const token = try std.fmt.bufPrint(&token_buf, "[Image #{d}]", .{id});
+        const token = try std.mem.print(&token_buf, "[Image #{d}]", .{id});
         try runtime.entities.image_tokens.append(alloc, .{
             .id = id,
             .span = .{ .raw_start = token_start, .raw_end = token_start + token.len },
@@ -2060,7 +2062,7 @@ test "backspace image placeholder removal preserves sorted attachment ids" {
         token_start += token.len;
         try blocks.append(alloc, .{
             .id = id,
-            .path = try std.fmt.allocPrint(alloc, "/tmp/{d}.png", .{id}),
+            .path = try alloc.print("/tmp/{d}.png", .{id}),
             .media_type = try alloc.dupe(u8, "image/png"),
         });
     }
@@ -2142,6 +2144,23 @@ test "input escape parser resolves unmodified kitty Backspace to a delete byte" 
     try expectEscapeAction("[13;1u", .{ .remapped_byte = '\r' });
     try expectEscapeAction("[9u", .{ .remapped_byte = '\t' });
     try expectEscapeAction("[9;1u", .{ .remapped_byte = '\t' });
+}
+
+test "input escape parser maps Ctrl+Backspace to word deletion" {
+    const reports = [_][]const u8{
+        "[127;5u",
+        "[127;6u",
+        "[127;69u",
+        "[127;133u",
+        "[127;5:1u",
+        "[127;5:2u",
+        "[27;5;127~",
+    };
+    for (reports) |report| {
+        try expectEscapeAction(report, .delete_word_left);
+    }
+    try expectEscapeAction("[127;5:3u", .ignore);
+    try expectEscapeAction("[127;13u", .delete_to_line_start);
 }
 
 test "input escape parser resolves unmapped single-parameter CSI u to ignore" {
@@ -2378,7 +2397,7 @@ test "vertical movement never targets inside a registered paste" {
     try runtime.edit_state.input.appendSlice(alloc, input);
     try runtime.entities.pasted_blocks.append(alloc, .{
         .id = 7,
-        .text = try alloc.dupe(u8, "P" ** 1001),
+        .text = try alloc.dupe(u8, text_utils.repeat("P", 1001)),
         .line_count = 1,
         .span = .{
             .raw_start = "x\n".len,
@@ -3144,6 +3163,14 @@ test "input escape parser admits raw ctrl+p control byte" {
         controlByteFeatureAction(16),
     );
     try std.testing.expectEqual(@as(?InputEscapeAction, null), controlByteFeatureAction(14));
+}
+
+test "input escape parser admits ctrl+x, raw or reported as a key, as the agent list" {
+    try std.testing.expectEqual(@as(?InputEscapeAction, .open_agent_list), controlByteFeatureAction(24));
+    try std.testing.expectEqual(@as(?InputEscapeAction, null), controlByteFeatureAction(25));
+    // The kitty keyboard protocol reports Ctrl+X as a key, which replays as
+    // the raw byte above.
+    try expectEscapeAction("[120;5u", .{ .remapped_byte = 24 });
 }
 
 test "input escape parser handles ctrl+o csi u sequence" {
@@ -3941,11 +3968,11 @@ fn appendPastedBlockForTest(runtime: *InputRuntime, alloc: Allocator, id: usize,
 fn appendImageBlockForTest(runtime: *InputRuntime, blocks: *ImageBlocks, alloc: Allocator, id: usize) !void {
     try blocks.append(alloc, .{
         .id = id,
-        .path = try std.fmt.allocPrint(alloc, "/tmp/{d}.png", .{id}),
+        .path = try alloc.print("/tmp/{d}.png", .{id}),
         .media_type = try alloc.dupe(u8, "image/png"),
     });
     var placeholder_buf: [64]u8 = undefined;
-    const placeholder = try std.fmt.bufPrint(&placeholder_buf, "[Image #{d}]", .{id});
+    const placeholder = try std.mem.print(&placeholder_buf, "[Image #{d}]", .{id});
     if (std.mem.find(u8, runtime.edit_state.input.items, placeholder)) |raw_start| {
         try runtime.entities.image_tokens.ensureUnusedCapacity(alloc, 1);
         runtime.entities.registerImageTokenAssumeCapacity(.{
@@ -3974,7 +4001,7 @@ fn appendCapturedImageBlockForTest(
     attachment_owned = false;
 
     var placeholder_buf: [64]u8 = undefined;
-    const placeholder = try std.fmt.bufPrint(&placeholder_buf, "[Image #{d}]", .{id});
+    const placeholder = try std.mem.print(&placeholder_buf, "[Image #{d}]", .{id});
     if (std.mem.find(u8, runtime.edit_state.input.items, placeholder)) |raw_start| {
         try runtime.entities.image_tokens.ensureUnusedCapacity(alloc, 1);
         runtime.entities.registerImageTokenAssumeCapacity(.{
@@ -4011,7 +4038,7 @@ test "line kill and repeated yank preserve images and exact skill provenance" {
     defer alloc.free(source_path);
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
-    const snapshot_dir = try std.fs.path.join(alloc, &.{ root, "snapshots" });
+    const snapshot_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
     defer alloc.free(snapshot_dir);
 
     var runtime = InputRuntime{};
@@ -4131,13 +4158,13 @@ fn checkStructuredKillYankAllocationFailure(
     std.crypto.hash.sha2.Sha256.hash(image_bytes, &digest_bytes, .{});
     const digest_hex = std.fmt.bytesToHex(digest_bytes, .lower);
     var snapshot_name_buf: [96]u8 = undefined;
-    const snapshot_name = try std.fmt.bufPrint(
+    const snapshot_name = try std.mem.print(
         &snapshot_name_buf,
         "image-8-{s}.bin",
         .{digest_hex[0..16]},
     );
     var snapshot_relative_buf: [128]u8 = undefined;
-    const snapshot_relative = try std.fmt.bufPrint(
+    const snapshot_relative = try std.mem.print(
         &snapshot_relative_buf,
         "snapshots/{s}",
         .{snapshot_name},
@@ -4168,7 +4195,7 @@ fn checkStructuredKillYankAllocationFailure(
     const media_type = try alloc.dupe(u8, "image/png");
     var media_type_owned = true;
     errdefer if (media_type_owned) alloc.free(media_type);
-    const snapshot_path = try std.fs.path.join(
+    const snapshot_path = try std.Io.Dir.path.join(
         alloc,
         &.{ root, "snapshots", snapshot_name },
     );
@@ -4257,14 +4284,14 @@ fn checkStructuredKillYankAllocationFailure(
 }
 
 test "structured kill and yank stay atomic across allocation failures" {
-    var probe = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var probe = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
     try checkStructuredKillYankAllocationFailure(&probe);
     const allocation_count = probe.alloc_index;
     try std.testing.expectEqual(probe.allocated_bytes, probe.freed_bytes);
 
     for (0..allocation_count) |fail_index| {
         var failing = std.testing.FailingAllocator.init(
-            std.testing.allocator,
+            testing_allocator.no_resize,
             .{ .fail_index = fail_index },
         );
         checkStructuredKillYankAllocationFailure(&failing) catch |err| {
@@ -4321,7 +4348,7 @@ test "line deletion boundary no-ops preserve the kill ring" {
     try runtime.insertionState().insertSlice(std.testing.allocator, "alpha\nbeta", .preserve);
     try runtime.kill_ring.text.appendSlice(std.testing.allocator, "existing kill");
 
-    runtime.edit_state.cursor = "alpha\n".len;
+    runtime.edit_state.cursor = 0;
     try std.testing.expect(!try runtime.killRingState(null).delete(
         std.testing.allocator,
         .line_start,
@@ -4354,6 +4381,31 @@ test "deleteToLineEnd at non-final eol joins the next logical line" {
     try std.testing.expectEqualStrings("alpha\nbetagamma", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, "alpha\nbeta".len), runtime.edit_state.cursor);
     try std.testing.expectEqualStrings("\n", runtime.kill_ring.text.items);
+}
+
+test "deleteToLineStart at non-first line start joins and keeps adjacent entities" {
+    const alloc = std.testing.allocator;
+    var runtime = InputRuntime{};
+    defer runtime.deinit(alloc);
+    var images: ImageBlocks = .empty;
+    defer deinitImageBlocksForTest(&images, alloc);
+
+    try runtime.edit_state.input.appendSlice(alloc, "[Pasted text #7, 1 line]\n[Image #8]");
+    try appendPastedBlockForTest(&runtime, alloc, 7, "pasted");
+    try appendImageBlockForTest(&runtime, &images, alloc, 8);
+    runtime.edit_state.cursor = "[Pasted text #7, 1 line]\n".len;
+
+    try std.testing.expect(try runtime.killRingState(&images).delete(alloc, .line_start));
+    try std.testing.expectEqualStrings("[Pasted text #7, 1 line][Image #8]", runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, "[Pasted text #7, 1 line]".len), runtime.edit_state.cursor);
+    try std.testing.expectEqualStrings("\n", runtime.kill_ring.text.items);
+    try std.testing.expectEqual(@as(usize, 1), runtime.entities.pasted_blocks.items.len);
+    try std.testing.expectEqual(@as(usize, 1), images.items.len);
+    try std.testing.expectEqual(@as(usize, 1), runtime.entities.image_tokens.items.len);
+    try std.testing.expectEqual(
+        @as(usize, "[Pasted text #7, 1 line]".len),
+        runtime.entities.image_tokens.items[0].span.raw_start,
+    );
 }
 
 test "line deletion preserves newline ownership and utf8 outside the range" {
@@ -4398,7 +4450,7 @@ test "line deletion no-op preserves input state and metadata" {
 
     try primeComposerHistoryDraftForTest(&runtime, alloc, "draft");
     try runtime.textReplacementState().replace(alloc, "alpha\n[Pasted text #7, 1 line]\n[Image #8]");
-    runtime.edit_state.cursor = "alpha\n".len;
+    runtime.edit_state.cursor = 0;
     try runtime.kill_ring.text.appendSlice(alloc, "existing kill");
     try appendPastedBlockForTest(&runtime, alloc, 7, "pasted");
     try appendImageBlockForTest(&runtime, &images, alloc, 8);
@@ -4420,26 +4472,31 @@ test "line deletion no-op preserves input state and metadata" {
     try std.testing.expectEqualStrings("draft", runtime.composer_history.draftText().?);
 }
 
-test "line deletion no-ops on empty logical lines and clamps an oversized cursor" {
+test "line deletion on empty logical lines stops only at input boundaries and clamps an oversized cursor" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct {
-        input: []const u8,
-        cursor: usize,
-    }{
-        .{ .input = "", .cursor = 0 },
-        .{ .input = "alpha\n", .cursor = "alpha\n".len },
-    };
 
-    for (cases) |case| {
+    {
         var runtime = InputRuntime{};
         defer runtime.deinit(alloc);
-        try runtime.edit_state.input.appendSlice(alloc, case.input);
         try runtime.kill_ring.text.appendSlice(alloc, "existing kill");
-        runtime.edit_state.cursor = case.cursor;
         try std.testing.expect(!try runtime.killRingState(null).delete(alloc, .line_start));
         try std.testing.expect(!try runtime.killRingState(null).delete(alloc, .line_end));
-        try std.testing.expectEqualStrings(case.input, runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("", runtime.edit_state.input.items);
         try std.testing.expectEqualStrings("existing kill", runtime.kill_ring.text.items);
+    }
+
+    {
+        var runtime = InputRuntime{};
+        defer runtime.deinit(alloc);
+        try runtime.edit_state.input.appendSlice(alloc, "alpha\n");
+        try runtime.kill_ring.text.appendSlice(alloc, "existing kill");
+        runtime.edit_state.cursor = "alpha\n".len;
+        try std.testing.expect(!try runtime.killRingState(null).delete(alloc, .line_end));
+        try std.testing.expectEqualStrings("existing kill", runtime.kill_ring.text.items);
+        try std.testing.expect(try runtime.killRingState(null).delete(alloc, .line_start));
+        try std.testing.expectEqualStrings("alpha", runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, "alpha".len), runtime.edit_state.cursor);
+        try std.testing.expectEqualStrings("\n", runtime.kill_ring.text.items);
     }
 
     var runtime = InputRuntime{};
@@ -4681,7 +4738,7 @@ test "known-id pasted scans reject dense different-id prefixes" {
     try runtime.edit_state.input.appendSlice(alloc, "[Pasted text #7, 1 line]");
     for (0..128) |suffix| {
         var buf: [96]u8 = undefined;
-        const lookalike = try std.fmt.bufPrint(&buf, "[Pasted text #7{d}, nested ", .{suffix});
+        const lookalike = try std.mem.print(&buf, "[Pasted text #7{d}, nested ", .{suffix});
         try runtime.edit_state.input.appendSlice(alloc, lookalike);
     }
     try runtime.edit_state.input.append(alloc, ']');
@@ -4698,7 +4755,7 @@ test "atomic line deletion trace logs dropped backing without sensitive contents
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
-    const trace_path = try std.fs.path.join(alloc, &.{ root, "line-delete-trace.log" });
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "line-delete-trace.log" });
     defer alloc.free(trace_path);
 
     debug_trace.resetForTest();
@@ -4732,7 +4789,7 @@ test "atomic line deletion trace logs a same-id backing once and skips survivors
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
-    const trace_path = try std.fs.path.join(alloc, &.{ root, "line-delete-dedup-trace.log" });
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "line-delete-dedup-trace.log" });
     defer alloc.free(trace_path);
 
     debug_trace.resetForTest();

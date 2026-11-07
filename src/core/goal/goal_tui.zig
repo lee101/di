@@ -1,6 +1,7 @@
 const std = @import("std");
 const goal = @import("goal.zig");
 const io_mod = @import("../shared/io.zig");
+const agents = @import("../agents/agents.zig");
 
 pub const State = struct {
     driving: bool = false,
@@ -30,8 +31,8 @@ fn notice(comptime App: type, app: *App, tone: enum { neutral, err }, body: []co
 }
 
 fn totalTokens(comptime App: type, app: *App) u64 {
-    const t = app.session.usage.sessionTotals();
-    return t.input_tokens +| t.output_tokens;
+    const agent = agents.screenAgentOf(app);
+    return agents.loadTotal(&agent.total_input_tokens) +| agents.loadTotal(&agent.total_output_tokens);
 }
 
 fn paths(comptime App: type, app: *App, dir: *[]u8, path: *[]u8) !void {
@@ -139,7 +140,7 @@ fn start(comptime App: type, app: *App, g: *const goal.Goal, label: []const u8) 
     const first = try goal.firstPrompt(app.alloc, g.*);
     defer app.alloc.free(first);
     notice(App, app, .neutral, label);
-    _ = try app.enqueuePrompt(first);
+    _ = try app.enqueuePrompt(agents.screenAgentOf(app), first);
 }
 
 pub fn turnEnded(comptime App: type, app: *App) void {
@@ -186,5 +187,5 @@ fn turnEndedInner(comptime App: type, app: *App) !void {
     }
     const next = try goal.nextPrompt(app.alloc, cur.goal);
     defer app.alloc.free(next);
-    _ = try app.enqueuePrompt(next);
+    _ = try app.enqueuePrompt(agents.screenAgentOf(app), next);
 }

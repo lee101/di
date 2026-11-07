@@ -4,14 +4,11 @@ const command_replay_store = @import("../../core/session/command_replay_store.zi
 const session_child_store = @import("../../core/session/session_child_store.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
+const tool_args = @import("../../core/tooling/tool_args.zig");
 const compactor = @import("../../core/compactor/compactor.zig");
+const read_result_presentation = @import("../../core/tooling/read_tool_result_presentation.zig");
 
 const Allocator = std.mem.Allocator;
-
-const HandleNormalization = struct {
-    trimmed: []const u8,
-    suffix: []const u8,
-};
 
 pub const Input = struct {
     handle: []u8,
@@ -41,30 +38,28 @@ pub const Input = struct {
 };
 
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, args_json, .{}) catch {
-        return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result arguments must be valid JSON") };
-    };
+    var decoder: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .tool = "read_tool_result" };
+    var parsed = decoder.parse(args_json) catch |err| return .{ .failure = try decoder.takeFailure(err) };
     defer parsed.deinit();
-    if (parsed.value != .object) {
-        return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result arguments must be an object") };
-    }
     const args = if (parsed.value.object.get("request")) |request| blk: {
         if (request != .object) {
             return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result field \"request\" must be an object") };
         }
         break :blk request.object;
     } else parsed.value.object;
-    if (args.get("search")) |value| return decodeSearch(ctx.allocator, value);
-    const handle_value = args.get("handle") orelse {
-        return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result requires string field \"handle\"") };
-    };
-    if (handle_value != .string) {
-        return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result field \"handle\" must be a string") };
+    if (args.get("search")) |value| {
+        // search reads saved history and ignores a handle, so a call that
+        // sends both meant to look inside the handle's output.
+        if (args.get("handle")) |handle| if (handle != .null) {
+            return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result: search finds saved turns and takes no handle; to find text in this handle's output, pass query instead") };
+        };
+        return decodeSearch(ctx.allocator, value);
     }
+    const handle = decoder.requiredString(args, "handle") catch |err| return .{ .failure = try decoder.takeFailure(err) };
 
     const input = try ctx.allocator.create(Input);
     errdefer ctx.allocator.destroy(input);
-    input.* = .{ .handle = try ctx.allocator.dupe(u8, handle_value.string) };
+    input.* = .{ .handle = try ctx.allocator.dupe(u8, handle) };
     errdefer input.deinit(ctx.allocator);
 
     if (args.get("start_byte")) |value| {
@@ -130,20 +125,10 @@ fn inputDeinit(ptr: *anyopaque, alloc: Allocator) void {
     alloc.destroy(input);
 }
 
-fn classifyHandleNormalization(handle: []const u8) HandleNormalization {
-    const trimmed = std.mem.trim(u8, handle, " \t\r\n");
-    const suffix = if ((std.mem.startsWith(u8, trimmed, "result-") or result_store.isImageHandle(trimmed)) and
-        std.mem.findScalar(u8, trimmed, '.') == null)
-        ".txt"
-    else
-        "";
-    return .{ .trimmed = trimmed, .suffix = suffix };
-}
-
 pub fn validate(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!?[]u8 {
     const input = erased.as(Input);
     if (input.selector == .search) return null;
-    const normalization = classifyHandleNormalization(input.handle);
+    const normalization = read_result_presentation.classifyHandleNormalization(input.handle);
     if (normalization.trimmed.len == 0) return try ctx.allocator.dupe(u8, "read_tool_result field \"handle\" must not be empty");
     var record_buffer: compactor.RecordFileBuffer = undefined;
     if (compactor.recordFile(&record_buffer, normalization.trimmed)) |file| {
@@ -170,7 +155,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         };
         const queries: []const []const u8 = input.selector.search;
         const output = compactor.search(ctx.allocator, result_store.compactorStore(capability), queries) catch |err| return .{
-            .failure = try std.fmt.allocPrint(ctx.allocator, "Searching saved turns, tool calls and earlier compactions failed: {s}", .{@errorName(err)}),
+            .failure = try ctx.allocator.print("Searching saved turns, tool calls and earlier compactions failed: {s}", .{@errorName(err)}),
         };
         return .{ .success = output };
     }
@@ -263,13 +248,12 @@ fn readOutput(ctx: tool_dispatch.DispatchContext, input: *Input) ![]u8 {
 
 fn formatReadFailure(alloc: Allocator, handle: []const u8, err: anyerror) ![]u8 {
     if (err == error.ResultHandleNotFound) {
-        return std.fmt.allocPrint(
-            alloc,
+        return alloc.print(
             "read_tool_result failed for handle {s}: ResultHandleNotFound. No exact match exists in the active tool-result store; handles are session-scoped and must be copied exactly from the tool result preview.",
             .{handle},
         );
     }
-    return std.fmt.allocPrint(alloc, "read_tool_result failed for handle {s}: {s}", .{ handle, @errorName(err) });
+    return alloc.print("read_tool_result failed for handle {s}: {s}", .{ handle, @errorName(err) });
 }
 
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
@@ -279,6 +263,9 @@ pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
 pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
     return false;
 }
+
+/// Labels each call by what it reads. See `read_tool_result_presentation.zig`.
+pub const presentation = read_result_presentation.presentation;
 
 test "read_tool_result decodes range and query inputs" {
     const alloc = std.testing.allocator;
@@ -310,6 +297,32 @@ test "read_tool_result decodes range and query inputs" {
         .query => |query| try std.testing.expectEqualStrings("needle", query),
         .range => return error.TestUnexpectedDecodeFailure,
         .search => return error.TestUnexpectedDecodeFailure,
+    }
+}
+
+test "read_tool_result refuses search with a handle and points to query" {
+    const alloc = std.testing.allocator;
+    const decoded = try decode(.{ .allocator = alloc }, "{\"handle\":\"h.txt\",\"search\":[\"CHECKSUM\"]}");
+    switch (decoded) {
+        .input => |input| {
+            input.deinit(alloc);
+            return error.TestUnexpectedResult;
+        },
+        .failure => |failure| {
+            defer alloc.free(failure);
+            try std.testing.expect(std.mem.find(u8, failure, "pass query") != null);
+        },
+    }
+    const without_handle = try decode(.{ .allocator = alloc }, "{\"handle\":null,\"search\":[\"CHECKSUM\"]}");
+    switch (without_handle) {
+        .input => |input| {
+            defer input.deinit(alloc);
+            try std.testing.expect(input.as(Input).selector == .search);
+        },
+        .failure => |failure| {
+            alloc.free(failure);
+            return error.TestUnexpectedResult;
+        },
     }
 }
 
@@ -564,7 +577,7 @@ test "large web_search result is previewed and available through read_tool_resul
     try std.testing.expect(std.mem.find(u8, prepared.model_output, "<tool_result_preview") != null);
     try std.testing.expect(std.mem.find(u8, prepared.model_output, "Use read_tool_result") != null);
 
-    const args_json = try std.fmt.allocPrint(alloc, "{{\"handle\":\"{s}\",\"query\":\"needle\"}}", .{prepared.memory.output_handle.?});
+    const args_json = try alloc.print("{{\"handle\":\"{s}\",\"query\":\"needle\"}}", .{prepared.memory.output_handle.?});
     defer alloc.free(args_json);
     const decoded = try decode(.{ .allocator = alloc }, args_json);
     const input = switch (decoded) {
@@ -591,7 +604,7 @@ test "persisted provider search results remain readable" {
     const handle = try result_store.storeLargeResult(alloc, dir, "legacy_provider_call", "perplexity_search", "historical provider search result");
     defer alloc.free(handle);
 
-    const args_json = try std.fmt.allocPrint(alloc, "{{\"handle\":\"{s}\"}}", .{handle});
+    const args_json = try alloc.print("{{\"handle\":\"{s}\"}}", .{handle});
     defer alloc.free(args_json);
     const decoded = try decode(.{ .allocator = alloc }, args_json);
     const input = switch (decoded) {

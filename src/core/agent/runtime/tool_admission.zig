@@ -235,10 +235,29 @@ pub const TerminalValidationRetryState = struct {
     }
 };
 
+/// Model steps in a row in which the same shell call fails, with no file
+/// changed in between, before the turn ends. From the second identical
+/// failure on, the model is told not to retry unchanged
+/// (`appendToolResultContent` in tool_batch.zig), so the third means it
+/// ignored that.
+const max_unchanged_shell_failure_steps: u32 = 3;
+
+/// Ends a turn when the same shell call keeps failing while nothing changes.
+/// A shell call is the same when its arguments are. A step that changes a
+/// file starts every streak over, because rerunning a command after an edit
+/// is a new attempt, not a repeat
+/// (`tests/tla/shell_command/FailureStreak.tla` EditedRetryContinues,
+/// BlindLoopBounded).
 pub const ShellExecutionFailureRetryState = struct {
-    previous: std.ArrayList(TerminalValidationDigest) = .empty,
-    current: std.ArrayList(TerminalValidationDigest) = .empty,
-    stop_after_batch: bool = false,
+    const Streak = struct {
+        digest: TerminalValidationDigest,
+        steps: u32,
+    };
+
+    /// The previous step's failed shell calls, with their streaks.
+    previous: std.ArrayList(Streak) = .empty,
+    /// This step's failed shell calls; `steps` is set by `finishBatch`.
+    current: std.ArrayList(Streak) = .empty,
 
     pub fn deinit(self: *ShellExecutionFailureRetryState, alloc: Allocator) void {
         self.previous.deinit(alloc);
@@ -248,7 +267,6 @@ pub const ShellExecutionFailureRetryState = struct {
 
     pub fn beginBatch(self: *ShellExecutionFailureRetryState) void {
         self.current.clearRetainingCapacity();
-        self.stop_after_batch = false;
     }
 
     pub fn observe(
@@ -264,22 +282,34 @@ pub const ShellExecutionFailureRetryState = struct {
         hash.update("fx.shell-execution-failure.v1\x00");
         hash.update(call.arguments_json);
         const digest = hash.finalResult();
-        const decision = terminalValidationDigestDecision(
-            self.previous.items,
-            self.current.items,
-            digest,
-        );
-        if (decision.append_current) try self.current.append(alloc, digest);
-        self.stop_after_batch = self.stop_after_batch or decision.repeated;
+        if (findStreak(self.current.items, digest) != null) return;
+        try self.current.append(alloc, .{ .digest = digest, .steps = 0 });
     }
 
-    pub fn finishBatch(self: *ShellExecutionFailureRetryState) bool {
-        if (self.stop_after_batch) return true;
-        const previous = self.previous;
-        self.previous = self.current;
-        self.current = previous;
+    /// Ends the step and returns whether the turn should end. `files_changed`
+    /// is whether the step wrote or edited a file successfully.
+    pub fn finishBatch(self: *ShellExecutionFailureRetryState, files_changed: bool) bool {
+        var stop = false;
+        for (self.current.items) |*streak| {
+            const before: u32 = if (files_changed)
+                0
+            else if (findStreak(self.previous.items, streak.digest)) |previous|
+                previous.steps
+            else
+                0;
+            streak.steps = before +| 1;
+            stop = stop or streak.steps >= max_unchanged_shell_failure_steps;
+        }
+        std.mem.swap(std.ArrayList(Streak), &self.previous, &self.current);
         self.current.clearRetainingCapacity();
-        return false;
+        return stop;
+    }
+
+    fn findStreak(streaks: []const Streak, digest: TerminalValidationDigest) ?Streak {
+        for (streaks) |streak| {
+            if (std.mem.eql(u8, &streak.digest, &digest)) return streak;
+        }
+        return null;
     }
 };
 
@@ -342,8 +372,7 @@ pub fn appendIdenticalFailureEscalation(
     model_output: []const u8,
     failure_count: u32,
 ) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(
-        alloc,
+    return alloc.print(
         "{s}\n\nThis exact call has already failed {d} times this turn with the same arguments. Do not retry it unchanged.",
         .{ model_output, failure_count },
     );
@@ -511,7 +540,7 @@ test "shell request corrections stop after the complete repeated batch" {
     }
 }
 
-test "shell execution failures retain independent batch identities" {
+test "shell execution failures end the turn on the third unchanged step" {
     const alloc = std.testing.allocator;
     const first: ToolCall = .{
         .id = "first",
@@ -525,30 +554,47 @@ test "shell execution failures retain independent batch identities" {
     };
     const failed = ToolExecutionResult{
         .status = .failure,
-        .model_output = "session lost",
+        .model_output = "exit 1",
     };
     const succeeded = ToolExecutionResult{ .model_output = "ok" };
     var state: ShellExecutionFailureRetryState = .{};
     defer state.deinit(alloc);
 
-    state.beginBatch();
-    try state.observe(alloc, first, failed);
-    try state.observe(alloc, second, failed);
-    try std.testing.expect(!state.finishBatch());
-    state.beginBatch();
-    try state.observe(alloc, first, failed);
-    try state.observe(alloc, second, failed);
-    try std.testing.expect(state.finishBatch());
+    // The same call failing in three unchanged steps ends the turn.
+    for ([_]bool{ false, false, true }) |stops| {
+        state.beginBatch();
+        try state.observe(alloc, first, failed);
+        try state.observe(alloc, first, failed);
+        try std.testing.expectEqual(stops, state.finishBatch(false));
+    }
 
+    // A file change in a step starts the streak over: the failure in that
+    // step counts as the first.
     state.deinit(alloc);
-    state.beginBatch();
-    try state.observe(alloc, first, failed);
-    try state.observe(alloc, second, succeeded);
-    try std.testing.expect(!state.finishBatch());
-    state.beginBatch();
-    try state.observe(alloc, first, failed);
-    try state.observe(alloc, second, succeeded);
-    try std.testing.expect(state.finishBatch());
+    const steps = [_]struct { files_changed: bool, stops: bool }{
+        .{ .files_changed = false, .stops = false },
+        .{ .files_changed = true, .stops = false },
+        .{ .files_changed = false, .stops = false },
+        .{ .files_changed = false, .stops = true },
+        .{ .files_changed = true, .stops = false },
+    };
+    for (steps) |step| {
+        state.beginBatch();
+        try state.observe(alloc, first, failed);
+        try std.testing.expectEqual(step.stops, state.finishBatch(step.files_changed));
+    }
+
+    // Streaks are per call: a call that passes or doesn't run starts over.
+    state.deinit(alloc);
+    for ([_]bool{ true, false, true, true }) |second_fails| {
+        state.beginBatch();
+        try state.observe(alloc, first, failed);
+        try state.observe(alloc, second, if (second_fails) failed else succeeded);
+        _ = state.finishBatch(false);
+    }
+    try std.testing.expectEqual(@as(usize, 2), state.previous.items.len);
+    try std.testing.expectEqual(@as(u32, 4), state.previous.items[0].steps);
+    try std.testing.expectEqual(@as(u32, 2), state.previous.items[1].steps);
 }
 
 test "identical failure escalation counts exact repeats within one turn" {
@@ -703,7 +749,7 @@ test "turn review cache reuses only exact deterministic holds" {
 
     var arguments_buffer: [128]u8 = undefined;
     for (1..65) |index| {
-        const arguments = try std.fmt.bufPrint(
+        const arguments = try std.mem.print(
             &arguments_buffer,
             "{{\"action\":\"run\",\"command\":\"rm -rf generated-{d}\"}}",
             .{index},
@@ -723,7 +769,7 @@ test "turn review cache reuses only exact deterministic holds" {
         });
     }
     try std.testing.expectEqual(max_turn_review_holds, cache.holds.items.len);
-    const overflow_arguments = try std.fmt.bufPrint(
+    const overflow_arguments = try std.mem.print(
         &arguments_buffer,
         "{{\"action\":\"run\",\"command\":\"rm -rf generated-{d}\"}}",
         .{@as(usize, 64)},
@@ -742,7 +788,7 @@ test "turn review cache closes after the unavailable transport budget" {
 
     var arguments_buffer: [128]u8 = undefined;
     for (0..max_turn_unavailable_attempts) |index| {
-        const arguments = try std.fmt.bufPrint(
+        const arguments = try std.mem.print(
             &arguments_buffer,
             "{{\"action\":\"run\",\"command\":\"unknown-{d}\"}}",
             .{index},
@@ -889,9 +935,14 @@ pub fn requestToolPermissionTraced(
         }
         break :schema null;
     };
-    const outcome = hooks.request_tool_permission(hooks.ctx, arena, call, review_turn, mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names, review_schema) catch |err| {
+    if (hooks.observer) |observer| observer.emit(.{ .permission_start = call });
+    var observed_review = review_turn;
+    observed_review.observer = hooks.observer;
+    const outcome = hooks.request_tool_permission(hooks.ctx, arena, call, observed_review, mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names, review_schema) catch |err| {
+        if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .error_name = @errorName(err) } });
         return permissionErrorOutcome(arena, call, mode, err, target_class, ctx);
     };
+    if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .decision = outcome.decision } });
     tracePermissionOutcome(call, mode, local_grants.len, target_class, ctx, outcome);
     return outcome;
 }
@@ -921,9 +972,14 @@ pub fn requestPreparedFileMutationPermissionTraced(
             ctx,
         );
     };
-    const outcome = request(hooks.ctx, arena, call, prepared, review_turn, mode, local_grants, live_authority, advertised_dynamic_tool_names) catch |err| {
+    if (hooks.observer) |observer| observer.emit(.{ .permission_start = call });
+    var observed_review = review_turn;
+    observed_review.observer = hooks.observer;
+    const outcome = request(hooks.ctx, arena, call, prepared, observed_review, mode, local_grants, live_authority, advertised_dynamic_tool_names) catch |err| {
+        if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .error_name = @errorName(err) } });
         return permissionErrorOutcome(arena, call, mode, err, target_class, ctx);
     };
+    if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .decision = outcome.decision } });
     tracePermissionOutcome(call, mode, local_grants.len, target_class, ctx, outcome);
     return outcome;
 }
@@ -978,8 +1034,8 @@ fn classifyPermissionTarget(hooks: *const AgentRuntimeDeps, arena: Allocator, ca
     const target = hooks.permission_target_for_call(hooks.ctx, arena, call, advertised_dynamic_tool_names) catch |err| {
         return if (err == error.PathOutsideWorkspace) "true" else "unknown";
     };
-    const path_part = if (std.mem.indexOf(u8, target, "::")) |sep| target[0..sep] else target;
-    if (!std.fs.path.isAbsolute(path_part)) return "not_path";
+    const path_part = if (std.mem.find(u8, target, "::")) |sep| target[0..sep] else target;
+    if (!std.Io.Dir.path.isAbsolute(path_part)) return "not_path";
     return if (pathing.pathInside(workspace_root, path_part)) "false" else "true";
 }
 
@@ -1198,12 +1254,11 @@ test "preserved external file denial stops equivalent retry before effects or di
     const arena = arena_state.allocator();
     const tools = [_]tool_dispatch.Tool{test_builtin_tools.write_file};
     const registry: tool_dispatch.Registry = .{ .tools = &tools };
-    const target = try std.fs.path.join(
+    const target = try std.Io.Dir.path.join(
         arena,
         &.{ external, "denied", "nested", "file.txt" },
     );
-    const first_arguments = try std.fmt.allocPrint(
-        arena,
+    const first_arguments = try arena.print(
         "{{\"path\":\"{s}\",\"content\":\"private-value\\n\"}}",
         .{target},
     );
@@ -1282,7 +1337,7 @@ test "preserved external file denial stops equivalent retry before effects or di
         error.FileNotFound,
         std.Io.Dir.accessAbsolute(
             std.testing.io,
-            try std.fs.path.join(arena, &.{ external, "denied" }),
+            try std.Io.Dir.path.join(arena, &.{ external, "denied" }),
             .{},
         ),
     );

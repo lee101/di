@@ -9,11 +9,18 @@ const xai_grok_permission_reviewer = @import("../gateway/xai_grok_permission_rev
 const openpaths = @import("../gateway/openpaths.zig");
 const provider_catalog = @import("../core/auth/provider_catalog.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
+const chat_completions = @import("../gateway/chat_completions.zig");
+const configured_provider = @import("../core/config/configured_provider.zig");
+
+fn configuredBundle(_: ?*anyopaque, definition: *const configured_provider.Definition) provider_set.Bundle {
+    return chat_completions.bundle(definition);
+}
 
 pub const native = provider_set.Set{
-    .configured_fn = @import("../gateway/chat_completions.zig").bundle,
+    .configured_fn = configuredBundle,
     .gateway = gateway.provider_bundle,
     .codex = .{
+        .capabilities = .{ .sends_output_limit = false },
         .presentation = provider_catalog.find(.codex),
         .auth_strategy = .chatgpt,
         .title_model = openai_codex_models.title_model,
@@ -38,7 +45,6 @@ pub const native = provider_set.Set{
         .agent_stream = openpaths.agent_stream_provider,
         .cli_model_catalog = openpaths.cli_model_catalog_provider,
         .model_catalog = openpaths.model_catalog_provider,
-        .deferred_usage = openpaths.generation_usage_provider,
     },
 };
 

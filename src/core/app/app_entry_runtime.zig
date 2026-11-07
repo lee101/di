@@ -1,11 +1,17 @@
 const std = @import("std");
+const profile_paths = @import("../shared/profile_paths.zig");
+const agents = @import("../agents/agents.zig");
 const builtin = @import("builtin");
+const app_lifecycle = @import("app_lifecycle.zig");
 const app_process_runtime = @import("app_process_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const auto_upgrade = @import("../upgrade/auto_upgrade.zig");
 const acp_runner = @import("../cli/acp_runner.zig");
 const cli_surface = @import("../cli/cli_surface.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const types = @import("../shared/types.zig");
 const config_runtime = @import("../config/config_runtime.zig");
+const output_contracts = @import("../output/output_contracts.zig");
 const credentials = @import("../auth/credentials.zig");
 const process_provider = @import("../execution/process_provider.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
@@ -14,15 +20,16 @@ const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
-const session_adapter = @import("../session/session_adapter.zig");
+const terminal_env = @import("../shared/terminal_env.zig");
+const vt_emulator = @import("../terminal/engine.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const mode_registry = @import("../modes/mode_registry.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
-const mcp_command_provider = @import("../mcp/command_provider.zig");
 const mcp_health = @import("../mcp/health.zig");
-const mcp_runtime = @import("../mcp/mcp_runtime.zig");
+const mcp_host = @import("../mcp_host/host.zig");
+const mcp_verbs = @import("../mcp_host/verbs.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const test_builtin_gateway = if (builtin.is_test)
@@ -97,11 +104,7 @@ pub const Config = struct {
     inspect_mcp_profile_config: mcp_contract.InspectProfileConfigFn,
     inspect_mcp_local_config: mcp_health.InspectLocalConfigFn =
         mcp_health.inspectLocalConfigUnavailable,
-    load_mcp_runtime: mcp_runtime.LoadRuntimeFn,
-    add_mcp_profile_server: mcp_command_provider.AddProfileServerFn =
-        mcp_command_provider.addProfileServerUnavailable,
-    remove_mcp_profile_server: mcp_command_provider.RemoveProfileServerFn =
-        mcp_command_provider.removeProfileServerUnavailable,
+    load_mcp_host: ?mcp_host.LoadFn = null,
     acp_runner: acp_runner.Runner,
 };
 
@@ -162,11 +165,8 @@ fn runWithDeps(comptime App: type, alloc: Allocator, args: []const [:0]const u8,
 
 pub fn runBeforeInteractive(alloc: Allocator, args: []const [:0]const u8, cfg: Config) !BeforeInteractiveResult {
     const run_result = cli_surface.runIfRequested(alloc, args, cliSurfaceConfig(cfg)) catch |err| switch (err) {
-        error.UnknownCliCommand => return .{ .exit = 1 },
-        else => {
-            tryWriteErrorMessage(.{}, err);
-            return .{ .exit = 1 };
-        },
+        error.UnknownCliCommand => return .{ .exit = output_contracts.usage_exit_code },
+        else => return commandFailure(.{}, err),
     };
 
     return beforeInteractiveResultFromRunResult(alloc, run_result, benchEnabled());
@@ -174,11 +174,8 @@ pub fn runBeforeInteractive(alloc: Allocator, args: []const [:0]const u8, cfg: C
 
 fn runBeforeInteractiveWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: RunDeps) !BeforeInteractiveResult {
     const run_result = deps.run_if_requested(deps.cli_ctx, alloc, args, cliSurfaceConfig(cfg)) catch |err| switch (err) {
-        error.UnknownCliCommand => return .{ .exit = 1 },
-        else => {
-            tryWriteErrorMessage(deps, err);
-            return .{ .exit = 1 };
-        },
+        error.UnknownCliCommand => return .{ .exit = output_contracts.usage_exit_code },
+        else => return commandFailure(deps, err),
     };
 
     return beforeInteractiveResultFromRunResult(alloc, run_result, deps.getenv(deps.env_ctx, "FX_BENCH") != null);
@@ -225,87 +222,112 @@ fn unavailableCliDispatch(_: ?*anyopaque, _: Allocator, _: []const [:0]const u8,
     return error.UnknownCliCommand;
 }
 
-fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *App, alloc: Allocator, launch: *cli_surface.InteractiveLaunch, auth_mode: credentials.AuthMode, deps: RunDeps) !RunOutcome {
-    const resume_requested = launch.requested_resume != null;
-    app.* = App.init(alloc, launch, auth_mode) catch |err| {
-        switch (err) {
-            error.NotATerminal => {
-                writeStderr(deps, "di requires an interactive terminal (TTY).\n");
+/// The exit for an interactive launch whose app could not start.
+fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: Allocator, err: anyerror) anyerror!RunOutcome {
+    // This thread is the main loop's: the only one besides agents' workers
+    // that reads an agent (design section 10).
+    agents.markLoopThread();
+    switch (err) {
+        error.NotATerminal => {
+            writeStderr(deps, "di requires an interactive terminal (TTY).\n");
+            return .{ .exit = 1 };
+        },
+        error.DumbTerminal => {
+            writeStderr(deps, "di: TERM=dumb can't show the interactive session; use di ask, or run di in a terminal that supports cursor movement\n");
+            return .{ .exit = 1 };
+        },
+        error.TerminalTooSmall => {
+            writeStderr(deps, "di needs at least 5 terminal rows.\n");
+            return .returned;
+        },
+        error.RecordingStartFailed => {
+            writeStderr(deps, "di: unable to start terminal recording.\n");
+            return .{ .exit = 1 };
+        },
+        error.NoRememberedSession => {
+            writeStderr(deps, "di: no remembered session for this workspace; choose one with di -r or di --resume <id>\n");
+            return .{ .exit = 1 };
+        },
+        error.RememberedSessionUnavailable => {
+            writeStderr(deps, "di: the remembered session ID could not be read; choose one with di -r or di --resume <id>\n");
+            return .{ .exit = 1 };
+        },
+        error.NoSavedSessions => {
+            writeStderr(deps, "di: no saved sessions for this workspace.\n");
+            return .{ .exit = 1 };
+        },
+        error.NoReadableSessions => {
+            // The unreadable sessions can belong to any workspace, so only
+            // the absence of a readable one is tied to this workspace.
+            writeStderr(deps, "di: no readable saved sessions for this workspace, and some saved sessions are unreadable; run `di doctor` for recovery guidance.\n");
+            return .{ .exit = 1 };
+        },
+        error.SessionNotFound => {
+            writeStderr(deps, "di: saved session not found.\n");
+            return .{ .exit = 1 };
+        },
+        error.SessionBusy => {
+            writeStderr(deps, "di: another di process may be using this session (running or suspended); check other terminals or run jobs, then use fg or quit that process\n");
+            return .{ .exit = 1 };
+        },
+        error.SessionLockUnsupported => {
+            writeStderr(deps, "di: the filesystem cannot provide the required session lock\n");
+            return .{ .exit = 1 };
+        },
+        error.SessionAuthorityBoundaryUnavailable,
+        error.SessionCommitBoundaryUnavailable,
+        => {
+            writeStderr(deps, "di: a saved session has an unfinished update that could not be recovered; run `di doctor` to identify the affected session\n");
+            return .{ .exit = 1 };
+        },
+        error.OneOffSessionNotResumable => {
+            writeStderr(deps, "di: subagent child sessions cannot be resumed directly; message the named agent from its parent session\n");
+            return .{ .exit = 1 };
+        },
+        error.InvalidSessionFormat => {
+            if (launch.resume_refusal) |reason| {
+                const message = alloc.print("di: this session can't be converted (InvalidSessionFormat): {s}\n", .{reason}) catch null;
+                defer if (message) |text| alloc.free(text);
+                writeStderr(deps, message orelse "di: this session can't be converted (InvalidSessionFormat)\n");
+            } else writeStderr(deps, "di: saved session is unreadable. Run `di doctor`; if it is recoverable, use `di session recover <id>`.\n");
+            return .{ .exit = 1 };
+        },
+        error.UnsupportedSessionSchema => {
+            writeStderr(deps, "di: saved session uses an unsupported version and cannot be resumed by this di build.\n");
+            return .{ .exit = 1 };
+        },
+        else => {
+            // A storage fault is named (D29).
+            if (v2StorageFaultMessage(err)) |message| {
+                writeStderr(deps, message);
                 return .{ .exit = 1 };
-            },
-            error.TerminalTooSmall => {
-                writeStderr(deps, "di needs at least 5 terminal rows.\n");
-                return .returned;
-            },
-            error.RecordingStartFailed => {
-                writeStderr(deps, "di: unable to start terminal recording.\n");
-                return .{ .exit = 1 };
-            },
-            error.NoRememberedSession => {
-                writeStderr(deps, "di: no remembered session for this workspace; choose one with di -r or di --resume <id>\n");
-                return .{ .exit = 1 };
-            },
-            error.RememberedSessionUnavailable => {
-                writeStderr(deps, "di: the remembered session ID could not be read; choose one with di -r or di --resume <id>\n");
-                return .{ .exit = 1 };
-            },
-            error.NoSavedSessions => {
-                writeStderr(deps, "di: no saved sessions for this workspace.\n");
-                return .{ .exit = 1 };
-            },
-            error.NoReadableSessions => {
-                // The unreadable sessions can belong to any workspace, so only
-                // the absence of a readable one is tied to this workspace.
-                writeStderr(deps, "di: no readable saved sessions for this workspace, and some saved sessions are unreadable; run `di doctor` for recovery guidance.\n");
-                return .{ .exit = 1 };
-            },
-            error.SessionNotFound => {
-                writeStderr(deps, "di: saved session not found.\n");
-                return .{ .exit = 1 };
-            },
-            error.SessionBusy => {
-                writeStderr(deps, "di: another di process may be using this session (running or suspended); check other terminals or run jobs, then use fg or quit that process\n");
-                return .{ .exit = 1 };
-            },
-            error.SessionLockUnsupported => {
-                writeStderr(deps, "di: the filesystem cannot provide the required session lock\n");
-                return .{ .exit = 1 };
-            },
-            error.SessionAuthorityBoundaryUnavailable,
-            error.SessionCommitBoundaryUnavailable,
-            => {
-                writeStderr(deps, "di: a saved session has an unfinished update that could not be recovered; run `di doctor` to identify the affected session\n");
-                return .{ .exit = 1 };
-            },
-            error.OneOffSessionNotResumable => {
-                writeStderr(deps, "di: subagent child sessions cannot be resumed directly; message the named agent from its parent session\n");
-                return .{ .exit = 1 };
-            },
-            error.InvalidSessionFormat => {
-                writeStderr(deps, "di: saved session is unreadable. Run `di doctor`; if it is recoverable, use `di session recover <id>`.\n");
-                return .{ .exit = 1 };
-            },
-            error.UnsupportedSessionSchema => {
-                writeStderr(deps, "di: saved session uses an unsupported version and cannot be resumed by this di build.\n");
-                return .{ .exit = 1 };
-            },
-            else => {
-                // v2 names a storage fault (D29); v1 reports it as it always has.
-                if (session_adapter.enabled(launch.modifiers.sessions_v2)) {
-                    if (v2StorageFaultMessage(err)) |message| {
-                        writeStderr(deps, message);
-                        return .{ .exit = 1 };
-                    }
-                }
-                reportUnexpectedInteractiveError(deps, err);
-                return err;
-            },
-        }
-    };
-    if (comptime !cooperative) {
-        if (@hasDecl(App, "startMcpDiscovery")) app.startMcpDiscovery();
-        if (@hasDecl(App, "rebindAfterInit")) app.rebindAfterInit();
+            }
+            reportUnexpectedInteractiveError(deps, err);
+            return err;
+        },
     }
+}
+
+fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *App, alloc: Allocator, launch: *cli_surface.InteractiveLaunch, auth_mode: credentials.AuthMode, deps: RunDeps) !RunOutcome {
+    var resume_requested = launch.requested_resume != null;
+    // NO_COLOR keeps the session and removes its colors. Set before
+    // the session starts any other thread.
+    if (terminal_env.noColor()) vt_emulator.colors_enabled = false;
+    app.* = App.init(alloc, launch, auth_mode) catch |first_err| fresh: {
+        // An update relaunched a session that had no turn, which v2 never
+        // saved (D2): the new build opens a fresh session instead (D81).
+        if (first_err == error.SessionNotFound and launch.upgrade_relaunch != null) {
+            debug_trace.logf("session", "event=upgrade_relaunch_fresh_session reason=SessionNotFound", .{});
+            if (launch.requested_resume) |*target| target.deinit(alloc);
+            launch.requested_resume = null;
+            resume_requested = false;
+            if (App.init(alloc, launch, auth_mode)) |started| break :fresh started else |err| return initFailure(deps, launch, alloc, err);
+        }
+        return initFailure(deps, launch, alloc, first_err);
+    };
+    // `App.init` built the app in a local and copied it here: whatever holds
+    // a pointer to the app needs this address instead.
+    if (@hasDecl(App, "rebindAfterInit")) app.rebindAfterInit(&app.main_agent);
     var app_needs_deinit = true;
     defer if (app_needs_deinit) {
         if (comptime cooperative) {
@@ -316,14 +338,9 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             if (shutdown.failure) |err| reportShutdownFailure(deps, err);
         }
     };
-    if (comptime !cooperative and @hasField(App, "session") and
-        @hasDecl(@TypeOf(app.session), "attachProfileUsagePublisher"))
-    {
-        app.session.attachProfileUsagePublisher(app.alloc);
-    }
     if (comptime !cooperative) {
-        if (resume_requested) app.startResumedSessionReconciliation();
-        if (@hasDecl(App, "configureNotifications")) try app.configureNotifications();
+        if (resume_requested) app.startResumedSessionWarmup();
+        if (@hasDecl(App, "configureNotifications")) try app.configureNotifications(&app.main_agent);
         if (@hasDecl(App, "playStartupSound")) app.playStartupSound();
         if (@hasDecl(App, "startAutoUpgrade")) app.startAutoUpgrade();
         if (@hasDecl(App, "startFileIndex")) app.startFileIndex();
@@ -332,11 +349,17 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             reportUnexpectedInteractiveError(deps, err);
             return err;
         };
+        if (@hasDecl(App, "launchStartupInstances")) app.launchStartupInstances();
         app.startModelCacheWarmup();
-        if (@hasDecl(App, "startSessionCatalogPreload")) app.startSessionCatalogPreload();
+        if (resume_requested and @hasDecl(App, "startPendingResume")) app.startPendingResume(&app.main_agent);
     }
 
     app.run() catch |err| {
+        // Before the terminal is released, which puts back SIGHUP's default
+        // action: a closed window with a turn running ends fx here.
+        if (comptime !cooperative and @hasDecl(App, "closeOnHangup")) {
+            if (err == error.TerminalInputClosed) app.closeOnHangup();
+        }
         app.releaseTerminal();
         if (err == error.TerminalInputClosed) {
             app_needs_deinit = false;
@@ -361,12 +384,6 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         app.takeUpgradeRelaunchRequest()
     else
         null;
-    const resume_handoff_columns: u16 = if (comptime cooperative)
-        0
-    else if (comptime @hasDecl(App, "resumeHandoffColumns"))
-        app.resumeHandoffColumns()
-    else
-        0;
     var graceful_exit_sigint_guard = GracefulExitSigintGuard.install(
         !cooperative and relaunch_request == null,
     );
@@ -389,15 +406,10 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         if (handoff_value) |value| {
             var handoff = value;
             defer handoff.deinit(alloc);
-            var argv: [6][]const u8 = undefined;
+            var argv: [5][]const u8 = undefined;
             var argc: usize = 0;
             argv[argc] = request.executablePath();
             argc += 1;
-            // A v2 session resumes only with the flag that saved it.
-            if (handoff.sessions_v2) {
-                argv[argc] = cli_surface.sessions_v2_arg;
-                argc += 1;
-            }
             for ([_][]const u8{ "resume", handoff.session_id, cli_surface.upgrade_relaunch_arg }) |arg| {
                 argv[argc] = arg;
                 argc += 1;
@@ -412,7 +424,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
                 io_mod.getIo(),
                 .{ .argv = argv_slice },
             );
-            writeUpgradeRelaunchFailure(deps, replace_err, handoff.session_id, handoff.sessions_v2);
+            writeUpgradeRelaunchFailure(deps, replace_err, handoff.session_id);
         } else {
             writeStderr(
                 deps,
@@ -426,14 +438,9 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         defer handoff.deinit(alloc);
         var message_buffer: [512]u8 = undefined;
         const message = (if (comptime @hasDecl(App, "formatResumeHandoff"))
-            App.formatResumeHandoff(
-                &message_buffer,
-                handoff.session_id,
-                resume_handoff_columns,
-                handoff.sessions_v2,
-            )
+            App.formatResumeHandoff(&message_buffer, handoff.session_id)
         else
-            formatResumeHandoff(&message_buffer, handoff.session_id, handoff.sessions_v2)) catch return .returned;
+            formatResumeHandoff(&message_buffer, handoff.session_id)) catch return .returned;
         deps.write_stdout(deps.stdout_ctx, message) catch {};
     }
     return .returned;
@@ -441,8 +448,9 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
 
 fn reportShutdownFailure(deps: RunDeps, err: anyerror) void {
     var buffer: [256]u8 = undefined;
-    const text = std.fmt.bufPrint(&buffer, "di: session save failed: {s}\n", .{@errorName(err)}) catch
-        "di: session save failed\n";
+    var plain_buf: [96]u8 = undefined;
+    const text = std.mem.print(&buffer, "di: couldn't save the session: {s}\n", .{types.plainErrorText(@errorName(err), &plain_buf)}) catch
+        "di: couldn't save the session\n";
     writeStderr(deps, text);
 }
 
@@ -458,13 +466,14 @@ fn writeUpgradeRelaunchFailure(
     deps: RunDeps,
     err: std.process.ReplaceError,
     session_id: []const u8,
-    sessions_v2: bool,
 ) void {
+    debug_trace.logf("core", "upgrade relaunch failed err={s}", .{@errorName(err)});
     var buffer: [768]u8 = undefined;
-    const message = std.fmt.bufPrint(
+    var words: [128]u8 = undefined;
+    const message = std.mem.print(
         &buffer,
-        "di: upgrade installed, but relaunch failed: {s}\nContinue session with: di {s}--resume {s}\n",
-        .{ @errorName(err), if (sessions_v2) "--sessions-v2 " else "", session_id },
+        "di: upgrade installed, but relaunch failed: {s}\nResume this session with:\nfx --resume {s}\n",
+        .{ types.plainErrorText(@errorName(err), &words), session_id },
     ) catch "di: upgrade installed, but relaunch failed; run `di doctor`.\n";
     writeStderr(deps, message);
 }
@@ -501,22 +510,20 @@ fn cliSurfaceConfig(cfg: Config) cli_surface.Config {
         .tool_set = cfg.tool_set,
         .inspect_mcp_profile_config = cfg.inspect_mcp_profile_config,
         .inspect_mcp_local_config = cfg.inspect_mcp_local_config,
-        .load_mcp_runtime = cfg.load_mcp_runtime,
-        .add_mcp_profile_server = cfg.add_mcp_profile_server,
-        .remove_mcp_profile_server = cfg.remove_mcp_profile_server,
+        .load_mcp_host = cfg.load_mcp_host,
         .acp_runner = cfg.acp_runner,
     };
 }
 
 fn startWorkerThread(comptime App: type, app: *App, deps: RunDeps) !void {
-    if (!@hasField(App, "worker_thread")) {
+    if (!agents.hasAgentField(App, "worker_thread")) {
         const start = deps.start_worker_thread orelse return error.MissingWorkerThreadDependency;
         return start(deps.worker_ctx, @ptrCast(app));
     }
     if (deps.start_worker_thread) |start| {
         return start(deps.worker_ctx, @ptrCast(app));
     }
-    try app_process_runtime.Runtime(App).startWorkerThread(app);
+    try app_process_runtime.Runtime(App).startWorkerThread(app, &app.main_agent);
 }
 
 fn runIfRequestedDefault(_: ?*anyopaque, alloc: Allocator, args: []const [:0]const u8, cfg: cli_surface.Config) !cli_surface.RunResult {
@@ -535,23 +542,25 @@ fn writeRealStdout(_: ?*anyopaque, text: []const u8) !void {
     try std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text);
 }
 
-fn formatResumeHandoff(buffer: []u8, session_id: []const u8, sessions_v2: bool) ![]const u8 {
-    return std.fmt.bufPrint(
-        buffer,
-        "Continue session with: di {s}--resume {s}\n",
-        .{ if (sessions_v2) "--sessions-v2 " else "", session_id },
-    );
+fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
+    return std.mem.print(buffer, "Resume this session with:\nfx --resume {s}\n", .{session_id});
 }
 
+/// An error that ended the interactive session, in plain words
+/// (`types.plainErrorText`) unless fx has a message of its own for it.
 fn formatUnexpectedError(buffer: []u8, err: anyerror) ![]const u8 {
-    return std.fmt.bufPrint(buffer, "di: {s}\n", .{config_runtime.modelNotSelectedMessage(err) orelse @errorName(err)});
+    var words: [128]u8 = undefined;
+    const message = config_runtime.modelNotSelectedMessage(err) orelse
+        mcp_verbs.profileConfigNotice(err) orelse
+        types.plainErrorText(@errorName(err), &words);
+    return std.mem.print(buffer, "di: {s}\n", .{message});
 }
 
 /// A v2 session that cannot be written at startup, in one sentence; null
 /// for any other error.
 fn v2StorageFaultMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
-        error.AccessDenied => "di: this session cannot be opened for writing: permission denied. Check the permissions under ~/.fx/sessions/v2, then resume again.\n",
+        error.AccessDenied => profile_paths.displayText("di: this session cannot be opened for writing: permission denied. Check the permissions under ~/.fx/sessions/v2, then resume again.\n"),
         error.ReadOnlyFileSystem => "di: this session cannot be opened for writing: the disk is read-only.\n",
         error.NoSpaceLeft => "di: this session cannot be saved: the disk is full. Free some space, then resume again.\n",
         error.FileTooBig => "di: this session cannot be saved: a file-size limit was reached.\n",
@@ -559,7 +568,9 @@ fn v2StorageFaultMessage(err: anyerror) ?[]const u8 {
     };
 }
 
+/// The raw error name goes only to the trace.
 fn reportUnexpectedInteractiveError(deps: RunDeps, err: anyerror) void {
+    debug_trace.logf("core", "interactive error err={s}", .{@errorName(err)});
     var buffer: [256]u8 = undefined;
     const message = deps.format_unexpected_error(&buffer, err) catch return;
     deps.write_stderr(deps.stderr_ctx, message) catch {};
@@ -569,9 +580,28 @@ fn writeStderr(deps: RunDeps, text: []const u8) void {
     deps.write_stderr(deps.stderr_ctx, text) catch {};
 }
 
+/// The status a shell reports for a process SIGPIPE ended: 128 + 13.
+const output_reader_gone_exit_code: u8 = 141;
+
+/// How a command that ended on `err` exits. One whose output reader went
+/// away, as `head` does, ends quietly with SIGPIPE's status, as the commands
+/// that finish before fx's I/O starts do when SIGPIPE ends them.
+fn commandFailure(deps: RunDeps, err: anyerror) BeforeInteractiveResult {
+    if (err == error.OutputReaderGone) {
+        debug_trace.logf("core", "command ended after its output reader went away", .{});
+        return .{ .exit = output_reader_gone_exit_code };
+    }
+    tryWriteErrorMessage(deps, err);
+    return .{ .exit = 1 };
+}
+
+/// Reports an error that ended a command, such as `fx ask`, in plain words
+/// (`types.plainErrorText`). The raw name goes only to the trace.
 fn tryWriteErrorMessage(deps: RunDeps, err: anyerror) void {
+    debug_trace.logf("core", "command error err={s}", .{@errorName(err)});
+    var words: [128]u8 = undefined;
     writeStderr(deps, "di: ");
-    writeStderr(deps, config_runtime.modelNotSelectedMessage(err) orelse @errorName(err));
+    writeStderr(deps, config_runtime.modelNotSelectedMessage(err) orelse types.plainErrorText(@errorName(err), &words));
     writeStderr(deps, "\n");
 }
 
@@ -590,10 +620,6 @@ const test_entry_context_registry = context_contract.Registry{ .default_provider
     .append_static_fn = appendNoopStaticContextForTest,
     .append_transient_fn = appendNoopTransientContextForTest,
 } };
-
-fn noMcpRuntimeForTest(_: Allocator, _: []const u8, _: @import("../mcp/elicitation.zig").Capabilities) !?*mcp_runtime.McpRuntime {
-    return null;
-}
 
 fn noMcpConfigInspectionForTest(
     _: Allocator,
@@ -631,7 +657,6 @@ fn testConfig() Config {
         .context_registry = test_entry_context_registry,
         .mode_registry = .{ .default_mode_id = "entry" },
         .inspect_mcp_profile_config = noMcpConfigInspectionForTest,
-        .load_mcp_runtime = noMcpRuntimeForTest,
         .acp_runner = .{ .run_fn = unexpectedAcpRunForTest },
         .tool_set = .{
             .registry = .{ .tools = &.{} },
@@ -666,7 +691,7 @@ fn appendInitEvent(launch: *const cli_surface.InteractiveLaunch) void {
             .pick => appendTestEvent("init:pick"),
             .last => appendTestEvent("init:last"),
             .remembered => appendTestEvent("init:remembered"),
-            .id => |id| appendTestEvent(std.fmt.bufPrint(&test_init_event_buf, "init:{s}", .{id}) catch "init:<invalid>"),
+            .id => |id| appendTestEvent(std.mem.print(&test_init_event_buf, "init:{s}", .{id}) catch "init:<invalid>"),
         }
     } else {
         appendTestEvent("init:none");
@@ -682,12 +707,16 @@ fn expectEvents(expected: []const []const u8) !void {
 
 const TestCapture = struct {
     run_result: cli_surface.RunResult,
+    /// The error the command run returns in place of `run_result`.
+    cli_error: ?anyerror = null,
     cli_calls: usize = 0,
     seen_config: ?cli_surface.Config = null,
     stderr: std.Io.Writer.Allocating,
     stdout: std.Io.Writer.Allocating,
     bench_value: ?[]const u8 = null,
     init_error: ?anyerror = null,
+    /// `init_error` fails only the first init.
+    init_error_once: bool = false,
     worker_error: ?anyerror = null,
     run_error: ?anyerror = null,
     stderr_error: ?anyerror = null,
@@ -697,7 +726,6 @@ const TestCapture = struct {
     record_stderr_event: bool = false,
     record_stdout_event: bool = false,
     resume_handoff_id: ?[]const u8 = null,
-    resume_handoff_sessions_v2: bool = false,
     shutdown_failure: ?anyerror = null,
     raise_sigint_during_deinit: bool = false,
     upgrade_relaunch_path: ?[]const u8 = null,
@@ -755,6 +783,7 @@ fn runIfRequestedForTest(ctx: ?*anyopaque, _: Allocator, _: []const [:0]const u8
     const capture: *TestCapture = @ptrCast(@alignCast(ctx.?));
     capture.cli_calls += 1;
     capture.seen_config = cfg;
+    if (capture.cli_error) |err| return err;
     return capture.run_result;
 }
 
@@ -810,12 +839,16 @@ fn startWorkerThreadForTest(ctx: ?*anyopaque, _: *anyopaque) !void {
 }
 
 const TestApp = struct {
+    main_agent: struct {} = .{},
     requested_resume: ?cli_surface.ResumeTarget = null,
     terminal_released: bool = false,
 
     fn init(_: Allocator, launch: *cli_surface.InteractiveLaunch, _: credentials.AuthMode) !TestApp {
         appendInitEvent(launch);
-        if (active_capture.?.init_error) |err| return err;
+        if (active_capture.?.init_error) |err| {
+            if (active_capture.?.init_error_once) active_capture.?.init_error = null;
+            return err;
+        }
 
         var app = TestApp{};
         if (launch.requested_resume) |target| {
@@ -838,7 +871,7 @@ const TestApp = struct {
                 self.deinit();
                 return .{ .failure = error.OutOfMemory };
             };
-            break :blk .{ .session_id = session_id, .sessions_v2 = active_capture.?.resume_handoff_sessions_v2 };
+            break :blk .{ .session_id = session_id };
         } else null;
         if (active_capture.?.raise_sigint_during_deinit) {
             _ = std.c.raise(std.posix.SIG.INT);
@@ -847,7 +880,7 @@ const TestApp = struct {
         return .{ .handoff = handoff, .failure = active_capture.?.shutdown_failure };
     }
 
-    fn takeUpgradeRelaunchRequest(_: *TestApp) ?auto_upgrade.RelaunchRequest {
+    pub fn takeUpgradeRelaunchRequest(_: *TestApp) ?auto_upgrade.RelaunchRequest {
         const path = active_capture.?.upgrade_relaunch_path orelse return null;
         var request = auto_upgrade.RelaunchRequest{
             .executable_path_len = path.len,
@@ -860,29 +893,29 @@ const TestApp = struct {
         return request;
     }
 
+    pub fn closeOnHangup(_: *TestApp) void {
+        appendTestEvent("hangup-close");
+    }
+
     fn releaseTerminal(self: *TestApp) void {
         if (self.terminal_released) return;
         self.terminal_released = true;
         appendTestEvent("terminal-release");
     }
 
-    fn startResumedSessionReconciliation(_: *TestApp) void {
+    fn startResumedSessionWarmup(_: *TestApp) void {
         appendTestEvent("resume-reconciliation");
     }
 
-    fn startAutoUpgrade(_: *TestApp) void {
+    pub fn startAutoUpgrade(_: *TestApp) void {
         appendTestEvent("auto-upgrade");
     }
 
-    fn startFileIndex(_: *TestApp) void {
+    pub fn startFileIndex(_: *TestApp) void {
         appendTestEvent("file-index");
     }
 
-    fn startMcpDiscovery(_: *TestApp) void {
-        appendTestEvent("mcp-discovery");
-    }
-
-    fn rebindAfterInit(_: *TestApp) void {
+    pub fn rebindAfterInit(_: *TestApp, _: anytype) void {
         appendTestEvent("rebind-after-init");
     }
 
@@ -893,6 +926,9 @@ const TestApp = struct {
     fn run(_: *TestApp) !void {
         appendTestEvent("run");
         if (active_capture.?.run_error) |err| return err;
+    }
+    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        return &self.main_agent;
     }
 };
 
@@ -928,7 +964,6 @@ test "app entry returns after handled CLI success without initializing app" {
     try std.testing.expect(capture.seen_config.?.secret_store.context == cfg.secret_store.context);
     try std.testing.expect(capture.seen_config.?.secret_store.load_fn == cfg.secret_store.load_fn);
     try std.testing.expect(capture.seen_config.?.inspect_mcp_profile_config == noMcpConfigInspectionForTest);
-    try std.testing.expect(capture.seen_config.?.load_mcp_runtime == noMcpRuntimeForTest);
     try std.testing.expectEqual(@as(usize, 0), test_event_count);
 }
 
@@ -984,7 +1019,18 @@ test "app entry runs interactive startup callbacks in active order" {
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
-    try expectEvents(&.{ "init:none", "mcp-discovery", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+}
+
+test "a cooperative launch rebinds the app at its final address before running it" {
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    var launch: cli_surface.InteractiveLaunch = .{};
+    var app: TestApp = undefined;
+    const outcome = try runInteractiveWithDeps(TestApp, true, &app, std.testing.allocator, &launch, .local, capture.deps());
+
+    try std.testing.expectEqual(RunOutcome.returned, outcome);
+    try expectEvents(&.{ "init:none", "rebind-after-init", "run", "terminal-release", "deinit" });
 }
 
 test "app entry reports persistence failure after teardown instead of a successful handoff" {
@@ -996,7 +1042,7 @@ test "app entry reports persistence failure after teardown instead of a successf
     capture.record_stderr_event = true;
     const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
     try std.testing.expectEqual(RunOutcome{ .exit = 1 }, outcome);
-    try std.testing.expectEqualStrings("di: session save failed: InputOutput\n", capture.stderr.written());
+    try std.testing.expectEqualStrings("di: couldn't save the session: a disk read or write failed\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
     try std.testing.expectEqualStrings("deinit", test_events[test_event_count - 2]);
     try std.testing.expectEqualStrings("stderr-attempt", test_events[test_event_count - 1]);
@@ -1013,14 +1059,13 @@ test "app entry writes exact resume handoff after interactive teardown" {
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings(
-        "Continue session with: di --resume session-123\n",
+        "Resume this session with:\nfx --resume session-123\n",
         capture.stdout.written(),
     );
     try std.testing.expectEqual(@as(usize, 1), capture.stdout_calls);
     try std.testing.expectEqualStrings("", capture.stderr.written());
     try expectEvents(&.{
         "init:none",
-        "mcp-discovery",
         "rebind-after-init",
         "auto-upgrade",
         "file-index",
@@ -1054,33 +1099,13 @@ test "app entry bounds graceful-exit SIGINT suppression to handoff lifetime" {
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
     try std.testing.expectEqualStrings(
-        "Continue session with: di --resume session-123\n",
+        "Resume this session with:\nfx --resume session-123\n",
         capture.stdout.written(),
     );
     try std.testing.expectEqual(@as(usize, 0), test_sigint_count.load(.seq_cst));
 
     _ = std.c.raise(std.posix.SIG.INT);
     try std.testing.expectEqual(@as(usize, 1), test_sigint_count.load(.seq_cst));
-}
-
-test "a v2 handoff relaunches and hints with --sessions-v2" {
-    const alloc = std.testing.allocator;
-    var capture = TestCapture.init(.{ .interactive = .{} });
-    defer capture.deinit();
-    capture.resume_handoff_id = "session-123";
-    capture.resume_handoff_sessions_v2 = true;
-    capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
-
-    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
-
-    try std.testing.expectEqual(@as(u8, 1), outcome.exit);
-    try std.testing.expectEqual(@as(usize, 5), capture.replace_arg_count);
-    try std.testing.expectEqualStrings("/tmp/fx-upgraded", capture.replaceArg(0));
-    try std.testing.expectEqualStrings("--sessions-v2", capture.replaceArg(1));
-    try std.testing.expectEqualStrings("resume", capture.replaceArg(2));
-    try std.testing.expectEqualStrings("session-123", capture.replaceArg(3));
-    try std.testing.expectEqualStrings("--upgrade-relaunch", capture.replaceArg(4));
-    try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "di --sessions-v2 --resume session-123") != null);
 }
 
 test "app entry relaunches only after teardown with the validated handoff" {
@@ -1109,16 +1134,15 @@ test "app entry relaunches only after teardown with the validated handoff" {
     try std.testing.expect(std.mem.find(
         u8,
         capture.stderr.written(),
-        "relaunch failed: InvalidExe",
+        "relaunch failed: invalid exe",
     ) != null);
     try std.testing.expect(std.mem.find(
         u8,
         capture.stderr.written(),
-        "di --resume session-123",
+        "relaunch failed: invalid exe\nResume this session with:\nfx --resume session-123\n",
     ) != null);
     try expectEvents(&.{
         "init:none",
-        "mcp-discovery",
         "rebind-after-init",
         "auto-upgrade",
         "file-index",
@@ -1198,6 +1222,36 @@ fn runWithOuterCleanup(comptime App: type, alloc: Allocator, args: []const [:0]c
     return runWithDeps(App, alloc, args, cfg, deps);
 }
 
+test "a command that ends on an error reports it in plain words" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { err: anyerror, stderr: []const u8 }{
+        .{ .err = error.InvalidGatewaySseEvent, .stderr = "di: unreadable reply\n" },
+        .{ .err = error.NoSpaceLeft, .stderr = "di: the disk is full\n" },
+        .{ .err = error.ProviderRequestLimitReached, .stderr = "di: provider request limit reached\n" },
+        .{ .err = error.OutputWriteFailed, .stderr = "di: couldn't write the output\n" },
+    };
+    for (cases) |case| {
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.cli_error = case.err;
+
+        const outcome = try runWithDeps(TestApp, alloc, &.{"ask"}, testConfig(), capture.deps());
+        try std.testing.expectEqual(RunOutcome{ .exit = 1 }, outcome);
+        try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
+    }
+}
+
+test "a command whose output reader went away ends quietly with SIGPIPE's status" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.cli_error = error.OutputReaderGone;
+
+    const outcome = try runWithDeps(TestApp, alloc, &.{"ask"}, testConfig(), capture.deps());
+    try std.testing.expectEqual(RunOutcome{ .exit = 141 }, outcome);
+    try std.testing.expectEqualStrings("", capture.stderr.written());
+}
+
 test "app entry reports unexpected init errors once and preserves identity" {
     const alloc = std.testing.allocator;
     var capture = TestCapture.init(.{ .interactive = .{} });
@@ -1206,9 +1260,33 @@ test "app entry reports unexpected init errors once and preserves identity" {
     capture.record_stderr_event = true;
 
     try std.testing.expectError(error.TestInitFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expectEqualStrings("di: TestInitFailed\n", capture.stderr.written());
+    try std.testing.expectEqualStrings("di: test init failed\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
     try expectEvents(&.{ "init:none", "stderr-attempt" });
+}
+
+test "app entry reports an error that ends startup in plain words, not its name" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.init_error = error.UnknownHostName;
+
+    try std.testing.expectError(error.UnknownHostName, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectEqualStrings("di: cannot resolve host\n", capture.stderr.written());
+}
+
+test "app entry says what's wrong with ~/.fx/mcp.json instead of naming the error" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.init_error = error.McpConfigLinkLoop;
+
+    try std.testing.expectError(error.McpConfigLinkLoop, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
+    try std.testing.expectEqualStrings(
+        profile_paths.displayText("di: ~/.fx/mcp.json is a link that loops or passes through too many links; replace it with a plain file\n"),
+        capture.stderr.written(),
+    );
+    try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
 }
 
 test "app entry releases terminal before reporting worker start errors" {
@@ -1219,20 +1297,21 @@ test "app entry releases terminal before reporting worker start errors" {
     capture.record_stderr_event = true;
 
     try std.testing.expectError(error.TestWorkerStartFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expectEqualStrings("di: TestWorkerStartFailed\n", capture.stderr.written());
+    try std.testing.expectEqualStrings("di: test worker start failed\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
-    try expectEvents(&.{ "init:none", "mcp-discovery", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "terminal-release", "stderr-attempt", "deinit" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "terminal-release", "stderr-attempt", "deinit" });
 }
 
 test "app entry releases terminal before reporting initial context failures exactly" {
     const alloc = std.testing.allocator;
-    const errors = [_]context_contract.ProviderError{
-        error.OutOfMemory,
-        error.NoSpaceLeft,
-        error.WriteFailed,
+    const cases = [_]struct { err: context_contract.ProviderError, stderr: []const u8 }{
+        .{ .err = error.OutOfMemory, .stderr = "di: out of memory\n" },
+        .{ .err = error.NoSpaceLeft, .stderr = "di: the disk is full\n" },
+        .{ .err = error.WriteFailed, .stderr = "di: connection dropped\n" },
     };
 
-    for (errors) |expected_error| {
+    for (cases) |case| {
+        const expected_error = case.err;
         var capture = TestCapture.init(.{ .interactive = .{} });
         defer capture.deinit();
         capture.run_error = expected_error;
@@ -1242,17 +1321,10 @@ test "app entry releases terminal before reporting initial context failures exac
             expected_error,
             runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()),
         );
-        var expected_stderr_buf: [64]u8 = undefined;
-        const expected_stderr = try std.fmt.bufPrint(
-            &expected_stderr_buf,
-            "di: {s}\n",
-            .{@errorName(expected_error)},
-        );
-        try std.testing.expectEqualStrings(expected_stderr, capture.stderr.written());
+        try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
         try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
         try expectEvents(&.{
             "init:none",
-            "mcp-discovery",
             "rebind-after-init",
             "auto-upgrade",
             "file-index",
@@ -1274,10 +1346,10 @@ test "app entry reports run errors before deinit and outer cleanup" {
     capture.record_stderr_event = true;
 
     try std.testing.expectError(error.TestRunFailed, runWithOuterCleanup(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expectEqualStrings("di: TestRunFailed\n", capture.stderr.written());
+    try std.testing.expectEqualStrings("di: test run failed\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
-    try expectEvents(&.{ "init:none", "mcp-discovery", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit", "outer-defer" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit", "outer-defer" });
 }
 
 test "app entry treats terminal input closure as abnormal cleanup without stderr" {
@@ -1300,15 +1372,17 @@ test "app entry treats terminal input closure as abnormal cleanup without stderr
     try std.testing.expectEqualStrings("", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 0), capture.stderr_calls);
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
+    // The hang-up close comes before the terminal is released, while
+    // SIGHUP still reaches the closer.
     try expectEvents(&.{
         "init:none",
-        "mcp-discovery",
         "rebind-after-init",
         "auto-upgrade",
         "file-index",
         "worker-thread",
         "model-cache",
         "run",
+        "hangup-close",
         "terminal-release",
         "deinit",
     });
@@ -1324,7 +1398,7 @@ test "app entry preserves run errors when fatal formatting fails" {
     try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings("", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 0), capture.stderr_calls);
-    try expectEvents(&.{ "init:none", "mcp-discovery", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
 }
 
 test "app entry preserves run errors when fatal writer fails" {
@@ -1338,7 +1412,7 @@ test "app entry preserves run errors when fatal writer fails" {
     try std.testing.expectError(error.TestRunFailed, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
     try std.testing.expectEqualStrings("", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 1), capture.stderr_calls);
-    try expectEvents(&.{ "init:none", "mcp-discovery", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit" });
+    try expectEvents(&.{ "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "stderr-attempt", "deinit" });
 }
 
 test "app entry passes requested resume into app init" {
@@ -1349,7 +1423,22 @@ test "app entry passes requested resume into app init" {
     const outcome = try runWithDeps(TestApp, alloc, &.{ @constCast("resume"), @constCast("session-123") }, testConfig(), capture.deps());
 
     try std.testing.expectEqual(RunOutcome.returned, outcome);
-    try expectEvents(&.{ "init:session-123", "mcp-discovery", "rebind-after-init", "resume-reconciliation", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+    try expectEvents(&.{ "init:session-123", "rebind-after-init", "resume-reconciliation", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
+}
+
+test "app entry opens a fresh session when an upgrade relaunch hands over a session that saved nothing (D81)" {
+    const alloc = std.testing.allocator;
+    const id = try alloc.dupe(u8, "pristine-123");
+    var capture = TestCapture.init(.{ .interactive = .{ .requested_resume = .{ .id = id }, .upgrade_relaunch = .{} } });
+    defer capture.deinit();
+    capture.init_error = error.SessionNotFound;
+    capture.init_error_once = true;
+    const outcome = try runWithDeps(TestApp, alloc, &.{ @constCast("resume"), @constCast("pristine-123"), @constCast("--upgrade-relaunch") }, testConfig(), capture.deps());
+
+    try std.testing.expectEqual(RunOutcome.returned, outcome);
+    try std.testing.expectEqualStrings("", capture.stderr.written());
+    // The second init has no resume, so no resumed-session warmup runs.
+    try expectEvents(&.{ "init:pristine-123", "init:none", "rebind-after-init", "auto-upgrade", "file-index", "worker-thread", "model-cache", "run", "terminal-release", "deinit" });
 }
 
 test "app entry maps noninteractive terminal startup to exit one" {
@@ -1369,6 +1458,8 @@ test "app entry maps missing saved sessions to exit one" {
     const Case = struct { err: anyerror, stderr: []const u8 };
     for ([_]Case{
         .{ .err = error.NoSavedSessions, .stderr = "di: no saved sessions for this workspace.\n" },
+        // Only an update's own relaunch opens a fresh session instead (D81).
+        .{ .err = error.SessionNotFound, .stderr = "di: saved session not found.\n" },
         .{
             .err = error.NoReadableSessions,
             .stderr = "di: no readable saved sessions for this workspace, and some saved sessions are unreadable; run `di doctor` for recovery guidance.\n",
@@ -1439,7 +1530,7 @@ test "app entry names a v2 storage fault at startup, and v1 keeps the bare error
         .{ .init_error = error.FileTooBig, .message = "di: this session cannot be saved: a file-size limit was reached.\n" },
     };
     for (cases) |case| {
-        var capture = TestCapture.init(.{ .interactive = .{ .modifiers = .{ .sessions_v2 = true } } });
+        var capture = TestCapture.init(.{ .interactive = .{} });
         defer capture.deinit();
         capture.init_error = case.init_error;
         capture.fail_unexpected_format = true;
@@ -1449,14 +1540,6 @@ test "app entry names a v2 storage fault at startup, and v1 keeps the bare error
         try std.testing.expectEqual(@as(u8, 1), outcome.exit);
         try std.testing.expectEqualStrings(case.message, capture.stderr.written());
     }
-
-    // Without the flag, v1 reports the bare error name as before.
-    if (session_adapter.enabled(false)) return error.SkipZigTest;
-    var capture = TestCapture.init(.{ .interactive = .{} });
-    defer capture.deinit();
-    capture.init_error = error.AccessDenied;
-    try std.testing.expectError(error.AccessDenied, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expectEqualStrings("di: AccessDenied\n", capture.stderr.written());
 }
 
 test "app entry returns failure when terminal closure cannot save the session" {
@@ -1468,7 +1551,7 @@ test "app entry returns failure when terminal closure cannot save the session" {
     capture.record_stderr_event = true;
     const outcome = try runWithDeps(TestApp, std.testing.allocator, &.{}, testConfig(), capture.deps());
     try std.testing.expectEqual(RunOutcome{ .exit = 1 }, outcome);
-    try std.testing.expectEqualStrings("di: session save failed: InputOutput\n", capture.stderr.written());
+    try std.testing.expectEqualStrings("di: couldn't save the session: a disk read or write failed\n", capture.stderr.written());
     try std.testing.expectEqual(@as(usize, 0), capture.stdout_calls);
     try std.testing.expectEqualStrings("deinit", test_events[test_event_count - 2]);
     try std.testing.expectEqualStrings("stderr-attempt", test_events[test_event_count - 1]);
