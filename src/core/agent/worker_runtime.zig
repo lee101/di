@@ -1070,7 +1070,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (!self.worker_processing or self.active_turn_id == 0 or
             self.direct_steering_closed or self.worker_stop_requested or
-            self.worker_cancel_requested.load(.seq_cst) or self.olderMailWaitsLocked(true)) return false;
+            self.worker_cancel_requested.load(.seq_cst) or self.olderMailWaitsLocked()) return false;
         var queued = prompt;
         queued.delivery = .{ .active_turn = self.active_turn_id };
         try self.enqueuePromptLocked(alloc, queued);
@@ -1106,7 +1106,7 @@ pub const WorkerRuntime = struct {
         }
         const joins = self.worker_processing and self.active_turn_id != 0 and
             !self.direct_steering_closed and !self.worker_cancel_requested.load(.seq_cst) and
-            !self.olderMailWaitsLocked(false);
+            !self.olderMailWaitsLocked();
         queued.delivery = if (joins) .{ .active_turn = self.active_turn_id } else .continuation;
         queued.agent_settings = self.agent_turn_settings;
         try self.enqueuePromptLocked(alloc, queued);
@@ -1322,7 +1322,7 @@ pub const WorkerRuntime = struct {
         var interrupt_after_admission = false;
         const explicitly_cancelled = self.worker_cancel_requested.load(.seq_cst) and
             self.steering_cancel_turn_id != self.active_turn_id;
-        const older_waits = self.olderMailWaitsLocked(false);
+        const older_waits = self.olderMailWaitsLocked();
         if (steer_if_active and self.worker_processing and self.active_turn_id != 0 and
             !explicitly_cancelled and !older_waits)
         {
@@ -1363,10 +1363,8 @@ pub const WorkerRuntime = struct {
     /// Whether a prompt waits that isn't the running turn's own: queued work,
     /// or a message waiting for a later turn. A new message never joins the
     /// running turn past one, so messages arrive in the order they were sent.
-    fn olderMailWaitsLocked(self: *const WorkerRuntime, ignore_tab_queued: bool) bool {
+    fn olderMailWaitsLocked(self: *const WorkerRuntime) bool {
         for (self.queued_prompts.items) |prompt| {
-            // A tab-queued prompt is for the next turn and never blocks the user's steering.
-            if (ignore_tab_queued and queuedPromptVisible(prompt)) continue;
             if (prompt.delivery.activeTurnId() != self.active_turn_id) return true;
         }
         return false;
@@ -4854,11 +4852,14 @@ test "tab-queued prompts are not retracted into steering and idle workers expose
     try std.testing.expect((try runtime.popQueuedPromptForEdit(alloc)) == null);
 
     try std.testing.expect(runtime.beginDirectProcessing(7));
-    try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "steer", "model")));
+    // An older tab-queued prompt keeps its place: steering waits behind it.
+    const steer = try makePrompt(alloc, "steer", "model");
+    try std.testing.expect(!(try runtime.admitActiveSteering(alloc, steer)));
+    freeQueuedPrompt(alloc, steer);
     var mixed = try runtime.snapshotSteeringPresentation(alloc);
     defer mixed.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), mixed.queued.len);
-    try std.testing.expectEqual(@as(usize, 1), mixed.messages.len);
+    try std.testing.expectEqual(@as(usize, 0), mixed.messages.len);
 }
 
 test "direct steering rejects inactive cancelled and full-allocation admission without taking ownership" {

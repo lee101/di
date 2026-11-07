@@ -460,7 +460,8 @@ const files_only_keys = [_][]const u8{
     "context_limits",             "credential_source",      "disabledMcpjsonServers",
     "enableAllProjectMcpServers", "enabledMcpjsonServers",  "fast_mode_model_bound",
     "grok_model",                 "model",                  "models",
-    "permission",                 "providers",              "skill_symlink_authorities",
+    "permission",                 "prompt_cache_ttl",       "providers",
+    "skill_symlink_authorities",
     "workspaces",                 "yolo_acknowledged",
 };
 
