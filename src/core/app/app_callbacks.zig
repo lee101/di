@@ -1426,6 +1426,11 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             if (usage.input_tokens) |input| agents.storeTotal(&agent.total_input_tokens, input);
             if (usage.output_tokens) |output| agents.storeTotal(&agent.total_output_tokens, output);
+            if (comptime @hasField(AppAgent, "total_cost_micros")) {
+                if (usage.cost) |cost| {
+                    if (std.math.isFinite(cost) and cost > 0) agents.addTotal(&agent.total_cost_micros, @intFromFloat(@min(cost * 1_000_000.0, 1.0e15)));
+                }
+            }
         }
 
         fn agentReportInnerToolUsage(ctx: *anyopaque, tool_name: []const u8, usage: types.ToolUsage) void {

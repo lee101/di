@@ -932,6 +932,9 @@ pub fn Runtime(comptime App: type) type {
             }
             items.total_input_tokens = agents.loadTotal(&agent.total_input_tokens);
             items.total_output_tokens = agents.loadTotal(&agent.total_output_tokens);
+            if (comptime @hasField(@TypeOf(agent.*), "total_cost_micros")) {
+                items.total_cost = @as(f64, @floatFromInt(agents.loadTotal(&agent.total_cost_micros))) / 1_000_000.0;
+            }
             return items;
         }
 

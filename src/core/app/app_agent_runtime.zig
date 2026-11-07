@@ -1990,6 +1990,8 @@ const FakeApp = struct {
         change_tracker: change_tracker.ChangeTracker = .{},
         total_input_tokens: u64 = 0,
         total_output_tokens: u64 = 0,
+        /// Provider-reported exact spend (OpenPaths/OpenRouter `usage.cost`) in micro-dollars.
+        total_cost_micros: u64 = 0,
         total_web_search_requests: u64 = 0,
         session: session_runtime.SessionRuntime = .{ .max_history_turns = 4 },
         session_persistence: app_session_runtime.Persistence = .{},

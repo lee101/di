@@ -637,6 +637,7 @@ pub fn Runtime(comptime App: type) type {
             // A fresh session starts with no usage, whether or not it persists.
             agent.total_input_tokens = 0;
             agent.total_output_tokens = 0;
+            if (comptime @hasField(@TypeOf(agent.*), "total_cost_micros")) agent.total_cost_micros = 0;
             agent.total_web_search_requests = 0;
             if (comptime runtime_profile.allows(App, .js_host_sessions)) {
                 try beginFreshJsHostSession(app, agent, carried);
