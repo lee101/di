@@ -6,6 +6,12 @@ pub const max_retry_after_seconds: u64 = 30;
 /// minute and the UI shows a patient "still trying" state instead of attempt
 /// counters. The turn never dies from transient failure.
 const billable_retry_window_ns: u64 = 15 * 60 * std.time.ns_per_s;
+/// Hard ceilings so a flapping path that makes just enough progress to dodge
+/// the stall detector still ends: 30 min of retries (60 min parked on a dead
+/// network) or 60 attempts.
+const max_recovery_window_ns: u64 = 30 * 60 * std.time.ns_per_s;
+const max_connectivity_window_ns: u64 = 60 * 60 * std.time.ns_per_s;
+pub const max_total_attempts: usize = 60;
 const throttled_retry_delay_ns: u64 = 60 * std.time.ns_per_s;
 
 pub const FailureCause = enum {
@@ -109,6 +115,8 @@ pub const RequiredAction = enum {
     /// The same failure repeated at the same progress point. Surface it as a
     /// broken response instead of restarting forever.
     surface_stall,
+    /// Wall-clock or attempt ceiling reached; the circuit breaker opened.
+    surface_exhausted,
 };
 
 pub const Evidence = struct {
@@ -164,7 +172,15 @@ pub noinline fn decide(evidence: Evidence) Decision {
         else => {},
     }
 
-    // Connectivity loss waits indefinitely; probes transmit nothing, so there
+    if (evidence.recovery_elapsed_ns) |elapsed| {
+        const window = if (evidence.cause == .connectivity_lost) max_connectivity_window_ns else max_recovery_window_ns;
+        if (elapsed > window) return .{ .strategy = .stop, .required_action = .surface_exhausted };
+    }
+    if (evidence.cause != .connectivity_lost and evidence.attempts.consumed >= max_total_attempts) {
+        return .{ .strategy = .stop, .required_action = .surface_exhausted };
+    }
+
+    // Connectivity loss waits up to an hour; probes transmit nothing, so there
     // is nothing to budget and nothing to bill. The cadence ramps 1s, 2s, then
     // a 5s cap so a down network is polled gently, not hammered.
     if (evidence.cause == .connectivity_lost) {
@@ -631,4 +647,21 @@ test "system resume strategy uses independent retry pacing" {
     });
     try std.testing.expectEqual(Strategy.continue_response, past_budget.strategy);
     try std.testing.expect(past_budget.reserve_provider_attempt);
+}
+
+test "circuit breaker stops long or high-attempt recovery" {
+    const base = Evidence{ .cause = .transport_interrupted, .delivery = .possibly_sent, .attempts = .{ .consumed = 3 } };
+    try std.testing.expect(decide(base).strategy != .stop);
+    var slow = base;
+    slow.recovery_elapsed_ns = max_recovery_window_ns + 1;
+    try std.testing.expectEqual(RequiredAction.surface_exhausted, decide(slow).required_action);
+    var many = base;
+    many.attempts.consumed = max_total_attempts;
+    try std.testing.expectEqual(Strategy.stop, decide(many).strategy);
+    var down = base;
+    down.cause = .connectivity_lost;
+    down.recovery_elapsed_ns = max_recovery_window_ns + 1;
+    try std.testing.expectEqual(Strategy.wait_for_connectivity, decide(down).strategy);
+    down.recovery_elapsed_ns = max_connectivity_window_ns + 1;
+    try std.testing.expectEqual(RequiredAction.surface_exhausted, decide(down).required_action);
 }

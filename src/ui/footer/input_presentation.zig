@@ -62,6 +62,26 @@ pub fn composeSteeringMessageRows(
     row_limit: u16,
     waits_for_boundary: bool,
 ) !ComposedInputRows {
+    return composeBannerRows(alloc, message, width, row_limit, waits_for_boundary, "┋ ");
+}
+
+pub fn composeQueuedMessageRows(
+    alloc: Allocator,
+    message: []const u8,
+    width: u16,
+    row_limit: u16,
+) !ComposedInputRows {
+    return composeBannerRows(alloc, message, width, row_limit, true, "⇥ ");
+}
+
+fn composeBannerRows(
+    alloc: Allocator,
+    message: []const u8,
+    width: u16,
+    row_limit: u16,
+    waits_for_boundary: bool,
+    rail: []const u8,
+) !ComposedInputRows {
     var composed: ComposedInputRows = .{};
     errdefer composed.deinit(alloc);
     const layout = render_input.steering_message_layout(message, width, waits_for_boundary, row_limit);
@@ -77,7 +97,7 @@ pub fn composeSteeringMessageRows(
         var row: std.ArrayList(u8) = .empty;
         errdefer row.deinit(alloc);
         try row.appendSlice(alloc, if (waits_for_boundary) ui_render.dim_style else ui_render.hint_style);
-        if (waits_for_boundary) try row_text.appendClipped(alloc, &row, "┋ ", width);
+        if (waits_for_boundary) try row_text.appendClipped(alloc, &row, rail, width);
         const ellipsis = layout.truncated and index + 1 == layout.row_count and layout.content_width > 0;
         try row_text.appendClipped(alloc, &row, safe.bytes, layout.content_width - @as(u16, @intFromBool(ellipsis)));
         if (ellipsis) {
@@ -87,6 +107,15 @@ pub fn composeSteeringMessageRows(
         try composed.rows.append(alloc, row);
     }
     return composed;
+}
+
+test "queued rows use the tab rail and the same two-row preview" {
+    var rows = try composeQueuedMessageRows(std.testing.allocator, "run the tests\nthen lint\nHIDDEN", 40, 2);
+    defer rows.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), rows.rows.items.len);
+    try std.testing.expect(std.mem.find(u8, rows.rows.items[0].items, "⇥ run the tests") != null);
+    try std.testing.expect(std.mem.find(u8, rows.rows.items[1].items, "then lint") != null);
+    try std.testing.expect(std.mem.find(u8, rows.rows.items[1].items, "HIDDEN") == null);
 }
 
 test "steering rows use the dotted rail without an escape hint" {

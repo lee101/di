@@ -79,6 +79,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     exe.root_module.addImport("build_options", build_options.createModule());
+    const zash_module = b.dependency("zash", .{ .target = target, .optimize = optimize }).module("zash");
+    exe.root_module.addImport("zash", zash_module);
     const session_manager = addSessionManager(b, exe.root_module, target, optimize, null);
 
     b.installArtifact(exe);

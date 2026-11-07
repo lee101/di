@@ -285,8 +285,8 @@ pub fn CompletionRuntime(comptime App: type) type {
             }
         }
 
-        /// Pulls the newest queued steering prompt that still waits for a
-        /// boundary back into the empty composer for editing. Returns false when
+        /// Pulls the newest Tab-queued prompt, else the newest steering prompt
+        /// that still waits for a boundary, back into the empty composer for editing. Returns false when
         /// no steer is retractable, leaving history navigation to run unchanged.
         /// An active history episode keeps its stashed draft untouched.
         fn restoreQueuedSteerToComposer(app: *App) !bool {
@@ -294,7 +294,12 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime !@hasDecl(@TypeOf(app.worker), "popQueuedSteerForEdit")) return false;
             if (app.input_runtime.edit_state.input.items.len > 0) return false;
             if (app.input_runtime.composer_history.activeIndex() != null) return false;
-            const text = (try app.worker.popQueuedSteerForEdit(std.heap.c_allocator)) orelse return false;
+            const queued = if (comptime @hasDecl(@TypeOf(app.worker), "popQueuedPromptForEdit"))
+                try app.worker.popQueuedPromptForEdit(std.heap.c_allocator)
+            else
+                null;
+            const text = queued orelse
+                (try app.worker.popQueuedSteerForEdit(std.heap.c_allocator)) orelse return false;
             defer std.heap.c_allocator.free(text);
             try app.input_runtime.edit_state.setText(app.alloc, text);
             app.input_runtime.vertical_navigation.reset();
@@ -538,9 +543,10 @@ pub fn CompletionRuntime(comptime App: type) type {
             }
             var steering = try app.worker.snapshotSteeringPresentation(app.alloc);
             defer steering.deinit(app.alloc);
-            const requested_banner_rows = render_input.steeringBannerRowsForMessages(
+            const requested_banner_rows = render_input.bannerRowsFor(
                 steering.messages,
                 steering.waits_for_boundary,
+                steering.queued,
                 app.shell.layout.cols,
             );
             return .{

@@ -1441,7 +1441,7 @@ test "streamed presentation preserves ANSI OSC 8 code fence and table spans" {
     for ([3]?[]const u8{ exe_override, "zig", home_zig }) |toolchain| {
         const exe = toolchain orelse continue;
         const result = std.process.run(alloc, std.testing.io, .{
-            .argv = &.{ exe, "test", "-lc", "-Mroot=src/main.zig", "--test-filter", ansi_span_test_name },
+            .argv = &.{ exe, "test", "-lc", "--dep", "zash", "-Mroot=src/main.zig", "-Mzash=../zash/src/root.zig", "--test-filter", ansi_span_test_name },
             .cwd = .{ .path = cwd },
             .environ_map = &environ,
             .stdout_limit = .limited(64 * 1024),

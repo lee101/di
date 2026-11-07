@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
+const zash_runner = @import("zash_runner.zig");
 const command_contract = @import("command_contract.zig");
 const command_environment = @import("command_environment.zig");
 const process_tree = @import("process_tree.zig");
@@ -822,6 +823,25 @@ fn executeWithSnapshot(
         shell_resolver.snapshot_replay_failure_prefix,
         &nonce,
     });
+    if (zash_runner.enabled() and shell_resolver.shellKind(generation.shell_path) == .bash and
+        zash_runner.eligible(scratch, command, generation))
+    {
+        if (try executeZash(scratch, cfg, command, cwd, &generation.environ)) |result| {
+            const verdict = zashVerdict(result);
+            if (!result.cancelled) zash_runner.report(verdict, command, result.stderr);
+            switch (verdict) {
+                .crashed, .unsupported => debug_trace.logf(
+                    "core",
+                    "zash {s}; rerunning with bash generation={d}",
+                    .{ @tagName(verdict), generation.id },
+                ),
+                .ok, .not_found => {
+                    debug_trace.logf("core", "command runner zash generation={d}", .{generation.id});
+                    return try formatCollectedOutput(arena, command, cwd, result);
+                },
+            }
+        } else zash_runner.report(.crashed, command, "");
+    }
     const invocation = try shell_resolver.snapshotInvocation(scratch, generation.shell_path, failure_marker);
     const script = try shell_resolver.snapshotScript(scratch, generation.replay, command);
     debug_trace.logf(
@@ -1256,6 +1276,50 @@ fn finishCollectedProcess(
     result.duration_ms = duration_ms;
     result.cancelled = source == .cancelled;
     return result;
+}
+
+fn zashVerdict(result: CollectedProcess) zash_runner.Verdict {
+    if (result.cancelled) return .ok;
+    return switch (result.status) {
+        .signal => |sig| zash_runner.classify(sig, null, result.stderr),
+        .exit_code => |code| zash_runner.classify(null, code, result.stderr),
+        else => .ok,
+    };
+}
+
+/// Runs `command` in a forked zash interpreter. Null means zash could not
+/// start, so the caller runs the command with real bash.
+fn executeZash(
+    scratch: Allocator,
+    cfg: Config,
+    command: []const u8,
+    cwd: []const u8,
+    environ_map: ?*const std.process.Environ.Map,
+) !?CollectedProcess {
+    const started_ms = io_mod.milliTimestamp();
+    var child = zash_runner.spawn(scratch, command, cwd, environ_map) catch |err| {
+        debug_trace.logf("core", "zash spawn failed err={s}; using bash", .{@errorName(err)});
+        return null;
+    };
+    var output = OutputCollector.init(scratch, cfg);
+    defer output.deinit();
+    const collected = try collectSpawnedProcess(
+        scratch,
+        &child,
+        &output,
+        cfg,
+        null,
+        child.id,
+        .process_group,
+    );
+    return try finishCollectedProcess(
+        &output,
+        collected.status,
+        collected.output_incomplete,
+        elapsedMs(started_ms, io_mod.milliTimestamp()),
+        collected.source,
+        cfg.force_cancel_flag != null,
+    );
 }
 
 fn executeProcess(scratch: Allocator, cfg: Config, argv: []const []const u8, cwd: []const u8) !CollectedProcess {
@@ -1891,6 +1955,74 @@ fn executeRawInvocation(
         null,
     );
     return formatCollectedOutput(alloc, command, cwd, result);
+}
+
+test "zash forked interpreter matches bash for status, streams and pipelines" {
+    if (!zash_runner.supported) return error.SkipZigTest;
+    std.Io.Dir.accessAbsolute(io_mod.getIo(), "/bin/bash", .{}) catch return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cfg = Config{ .max_command_output_bytes = 16 * 1024 };
+    const scripts = [_][]const u8{
+        "printf 'a\\nb\\nc\\n' | head -n 2",
+        "echo out; echo err >&2; exit 3",
+        "cd /usr && pwd && echo \"$PWD\"",
+        "for i in 1 2 3; do echo $i; done | tr '\\n' ,",
+        "x=$(echo nested); echo \"${x^^}\"",
+        "false || echo recovered",
+    };
+    for (scripts) |script| {
+        try std.testing.expect(zash_runner.eligible(arena, script, zash_runner.NoNames{}));
+        const zash = (try executeZash(arena, cfg, script, "/tmp", null)).?;
+        const argv = [_][]const u8{ "/bin/bash", "-c", script };
+        const bash = try executeProcess(arena, cfg, &argv, "/tmp");
+        try std.testing.expectEqualStrings(bash.stdout, zash.stdout);
+        try std.testing.expectEqualStrings(bash.stderr, zash.stderr);
+        try std.testing.expectEqual(bash.status, zash.status);
+    }
+}
+
+test "zash leaves unparsable scripts, background jobs and profile names to bash" {
+    if (!zash_runner.supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const none = zash_runner.NoNames{};
+    try std.testing.expect(!zash_runner.eligible(arena, "echo 'unterminated", none));
+    try std.testing.expect(!zash_runner.eligible(arena, "sleep 5 &", none));
+    try std.testing.expect(!zash_runner.eligible(arena, "", none));
+    const Names = struct {
+        pub fn defines(_: @This(), name: []const u8) bool {
+            return std.mem.eql(u8, name, "ll");
+        }
+    };
+    try std.testing.expect(!zash_runner.eligible(arena, "ll /tmp | head", Names{}));
+    try std.testing.expect(zash_runner.eligible(arena, "ls /tmp | head", Names{}));
+}
+
+test "zash child honors cancellation by killing its process group" {
+    if (!zash_runner.supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel = std.atomic.Value(bool).init(false);
+    const cfg = Config{ .max_command_output_bytes = 16 * 1024, .cancel_flag = &cancel, .timeout_ms = 20_000 };
+    const Canceller = struct {
+        fn run(flag: *std.atomic.Value(bool)) void {
+            io_mod.sleep(300 * std.time.ns_per_ms);
+            flag.store(true, .seq_cst);
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Canceller.run, .{&cancel});
+    defer thread.join();
+    const started = io_mod.milliTimestamp();
+    const result = executeZash(arena, cfg, "echo started; sleep 30; echo late", "/tmp", null);
+    try std.testing.expect(io_mod.milliTimestamp() - started < 10_000);
+    if (result) |maybe| {
+        const collected = maybe.?;
+        try std.testing.expect(std.mem.find(u8, collected.stdout, "late") == null);
+    } else |err| try std.testing.expect(err == error.Cancelled);
 }
 
 test "explicit captured profiles execute exact shells without synthetic stderr" {

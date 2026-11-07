@@ -567,21 +567,23 @@ fn pushSteeringRows(
     ctx: render_input.RenderContext,
     width: u16,
 ) !void {
-    if (ctx.steering_messages.len == 0 or
+    const steer_count = if (ctx.steering_waits_for_boundary or ctx.queued_messages.len == 0) ctx.steering_messages.len else 0;
+    const total = steer_count + ctx.queued_messages.len;
+    if (total == 0 or
         !plan.footer.banner_active or
         plan.footer.banner_rows == 0) return;
 
     const gap_rows: u16 = @intFromBool(plan.footer.banner_rows > 1);
     const steering_row_budget = plan.footer.banner_rows -| gap_rows;
-    var visible_start = ctx.steering_messages.len;
+    var visible_start = total;
     var remaining_rows = steering_row_budget;
     var oldest_row_limit: u16 = 0;
     while (visible_start > 0 and remaining_rows > 0) {
         const candidate = visible_start - 1;
         const candidate_rows = render_input.steering_message_layout(
-            ctx.steering_messages[candidate],
+            bannerMessage(ctx, steer_count, candidate),
             width,
-            ctx.steering_waits_for_boundary,
+            candidate >= steer_count or ctx.steering_waits_for_boundary,
             render_input.max_steering_message_rows,
         ).row_count;
         visible_start = candidate;
@@ -591,19 +593,17 @@ fn pushSteeringRows(
     }
 
     var painted: u16 = 0;
-    for (ctx.steering_messages[visible_start..], visible_start..) |message, index| {
+    for (visible_start..total) |index| {
         if (painted >= steering_row_budget) break;
         const row_limit = if (index == visible_start)
             oldest_row_limit
         else
             render_input.max_steering_message_rows;
-        var rows = try input_presentation.composeSteeringMessageRows(
-            alloc,
-            message,
-            width,
-            row_limit,
-            ctx.steering_waits_for_boundary,
-        );
+        const message = bannerMessage(ctx, steer_count, index);
+        var rows = if (index < steer_count)
+            try input_presentation.composeSteeringMessageRows(alloc, message, width, row_limit, ctx.steering_waits_for_boundary)
+        else
+            try input_presentation.composeQueuedMessageRows(alloc, message, width, row_limit);
         defer rows.deinit(alloc);
         for (rows.rows.items) |*row| {
             if (painted >= steering_row_budget) break;
@@ -628,6 +628,13 @@ fn pushSteeringRows(
             &gap,
         );
     }
+}
+
+fn bannerMessage(ctx: render_input.RenderContext, steer_count: usize, index: usize) []const u8 {
+    return if (index < steer_count)
+        ctx.steering_messages[index]
+    else
+        ctx.queued_messages[index - steer_count];
 }
 
 pub fn composeFooterFrame(
@@ -1457,6 +1464,56 @@ test "steering banner keeps two clean lines and a composer gap in both delivery 
         try expectFrameRowTextTrimmed(&frame, banner + 2, shell.layout.cols, "");
         try expectFrameCellForeground(&frame, banner, shell.layout.cols, 1, .{ .indexed = if (waiting) 245 else 255 });
     }
+}
+
+test "queued messages paint below waiting steers with the tab rail" {
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var shell: TranscriptRuntime = .{
+        .layout = .{
+            .rows = 14,
+            .cols = 48,
+            .content_bottom = 7,
+            .divider_top_row = 9,
+            .input_row = 10,
+            .divider_bottom_row = 11,
+            .hint_row = 12,
+        },
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+        .cursor_row = 4,
+        .cursor_col = 1,
+    };
+    defer shell.deinit(alloc);
+
+    const steers = [_][]const u8{"STEER_ONE"};
+    const queued = [_][]const u8{ "QUEUED_ONE", "QUEUED_TWO" };
+    var ctx = testContext(&input);
+    ctx.steering_messages = &steers;
+    ctx.steering_waits_for_boundary = true;
+    ctx.queued_messages = &queued;
+    const planner_input: FooterPlannerInput = .{
+        .active_label = null,
+        .ctx = ctx,
+        .place_mid_line_active = false,
+        .input_extra = 0,
+        .input_visible = true,
+        .composer_top_chrome_rows = composerTopChromeRows(),
+        .picker_rows = 0,
+        .footer_extra_rows = 4,
+        .banner_active = true,
+        .banner_rows = 4,
+    };
+    const frame_plan = planFooterPaint(&shell, planner_input);
+    var frame = try composeFooterFrame(alloc, &shell, planner_input, frame_plan.paint);
+    defer frame.deinit(alloc);
+
+    const banner = frame_plan.paint.footer.banner;
+    try expectFrameRowContains(&frame, banner, shell.layout.cols, "┋ STEER_ONE");
+    try expectFrameRowContains(&frame, banner + 1, shell.layout.cols, "⇥ QUEUED_ONE");
+    try expectFrameRowContains(&frame, banner + 2, shell.layout.cols, "⇥ QUEUED_TWO");
+    try expectFrameRowTextTrimmed(&frame, banner + 3, shell.layout.cols, "");
 }
 
 test "current composer renders a white connected rail across its rows" {

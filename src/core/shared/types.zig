@@ -344,6 +344,9 @@ pub const ModelRecoveryRequiredAction = enum {
     /// The same failure repeated at the same progress point; surfaced as a
     /// broken response instead of an endless restart loop.
     surface_stall,
+    /// Recovery ran past its wall-clock or attempt ceiling; the circuit
+    /// breaker ends the turn instead of retrying for hours.
+    surface_exhausted,
 };
 
 pub const ModelFailureDiagnostic = struct {
@@ -633,6 +636,17 @@ pub const RouteRecoveryStatus = struct {
                 "⚠ {s} · kept failing at the same point · stopped",
                 .{cause_text},
             ) catch "⚠ Response kept failing at the same point";
+        }
+        if (self.required_action == .surface_exhausted) {
+            const cause_text: []const u8 = if (self.cause) |cause|
+                pausedCauseDisplayName(cause)
+            else
+                "Response failed";
+            return std.fmt.bufPrint(
+                buf,
+                "⚠ {s} · retry limit reached · stopped",
+                .{cause_text},
+            ) catch "⚠ Retry limit reached";
         }
         const cause = self.cause orelse return self.pausedCauseLabel(buf, "Provider unavailable");
         if (cause == .rate_limited) {

@@ -328,12 +328,15 @@ pub const CommandOutputChunk = struct {
 
 pub const SteeringPresentationSnapshot = struct {
     messages: [][]u8 = &.{},
+    queued: [][]u8 = &.{},
     pending_feedback: [][]u8 = &.{},
     waits_for_boundary: bool = false,
 
     pub fn deinit(self: *SteeringPresentationSnapshot, alloc: std.mem.Allocator) void {
         for (self.messages) |message| alloc.free(message);
         if (self.messages.len > 0) alloc.free(self.messages);
+        for (self.queued) |message| alloc.free(message);
+        if (self.queued.len > 0) alloc.free(self.queued);
         for (self.pending_feedback) |message| alloc.free(message);
         if (self.pending_feedback.len > 0) alloc.free(self.pending_feedback);
         self.* = .{};
@@ -1785,6 +1788,7 @@ pub const WorkerRuntime = struct {
             }
             break :pending feedback;
         };
+        snapshot.queued = try self.snapshotQueuedTextLocked(alloc);
         if (steering_count == 0) return snapshot;
 
         const messages = try alloc.alloc([]u8, steering_count);
@@ -1800,6 +1804,60 @@ pub const WorkerRuntime = struct {
         }
         snapshot.messages = messages;
         return snapshot;
+    }
+
+    fn snapshotQueuedTextLocked(self: *WorkerRuntime, alloc: std.mem.Allocator) ![][]u8 {
+        if (!self.worker_processing) return &.{};
+        var count: usize = 0;
+        for (self.queued_prompts.items) |prompt| {
+            if (queuedPromptVisible(prompt)) count += 1;
+        }
+        if (count == 0) return &.{};
+        const texts = try alloc.alloc([]u8, count);
+        var copied: usize = 0;
+        errdefer {
+            for (texts[0..copied]) |text| alloc.free(text);
+            alloc.free(texts);
+        }
+        for (self.queued_prompts.items) |prompt| {
+            if (!queuedPromptVisible(prompt)) continue;
+            texts[copied] = try alloc.dupe(u8, prompt.prompt);
+            copied += 1;
+        }
+        return texts;
+    }
+
+    fn queuedPromptVisible(prompt: QueuedPrompt) bool {
+        return prompt.delivery == .ordinary and prompt.recovery_checkpoint == null and
+            prompt.prompt.len > 0;
+    }
+
+    /// Removes the newest text-only ordinary prompt still waiting behind the
+    /// running turn and returns an allocator-owned copy of its text for
+    /// editing or cancellation. Returns null when none is retractable.
+    pub fn popQueuedPromptForEdit(self: *WorkerRuntime, alloc: std.mem.Allocator) !?[]u8 {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (!self.worker_processing) return null;
+        var index: usize = self.queued_prompts.items.len;
+        const remove_index = while (index > 0) {
+            index -= 1;
+            const prompt = self.queued_prompts.items[index];
+            if (queuedPromptVisible(prompt) and sameTurnSteeringEligible(prompt)) break index;
+        } else return null;
+
+        const text = try alloc.dupe(u8, self.queued_prompts.items[remove_index].prompt);
+        const prompt = self.queued_prompts.orderedRemove(remove_index);
+        if (self.queued_prompts.items.len == 0) {
+            types.freeHistoryTurnSlice(alloc, self.queued_history);
+            self.queued_history = &.{};
+        }
+        const turn_id = prompt.turn_id;
+        const remaining = self.queuedWorkCountLocked();
+        freeQueuedPrompt(alloc, prompt);
+        debug_trace.eventf("worker", "prompt_queue_retracted", .{ .turn_id = turn_id }, "remaining={d}", .{remaining});
+        self.worker_cond.broadcast(io_mod.getIo());
+        return text;
     }
 
     pub fn queuedPromptCount(self: *WorkerRuntime) usize {
@@ -4425,6 +4483,50 @@ test "direct steering output allocation failure preserves feedback and cancellat
     try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 41, .cancelled)) == .interrupt);
     runtime.deinit(alloc);
     try std.testing.expectEqual(SteeringDelivery.not_applied, receipt.state.load(.seq_cst));
+}
+
+test "tab-queued prompts wait behind the running turn, show in the snapshot and retract newest first" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "queued one", "model"));
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "queued two", "model"));
+
+    var snapshot = try runtime.snapshotSteeringPresentation(alloc);
+    try std.testing.expectEqual(@as(usize, 2), snapshot.queued.len);
+    try std.testing.expectEqualStrings("queued one", snapshot.queued[0]);
+    try std.testing.expectEqualStrings("queued two", snapshot.queued[1]);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.messages.len);
+    snapshot.deinit(alloc);
+
+    const popped = (try runtime.popQueuedPromptForEdit(alloc)).?;
+    defer alloc.free(popped);
+    try std.testing.expectEqualStrings("queued two", popped);
+    try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+
+    const first = (try runtime.popQueuedPromptForEdit(alloc)).?;
+    defer alloc.free(first);
+    try std.testing.expectEqualStrings("queued one", first);
+    try std.testing.expect((try runtime.popQueuedPromptForEdit(alloc)) == null);
+}
+
+test "tab-queued prompts are not retracted into steering and idle workers expose no queue" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "idle queued", "model"));
+    var idle = try runtime.snapshotSteeringPresentation(alloc);
+    try std.testing.expectEqual(@as(usize, 0), idle.queued.len);
+    idle.deinit(alloc);
+    try std.testing.expect((try runtime.popQueuedPromptForEdit(alloc)) == null);
+
+    try std.testing.expect(runtime.beginDirectProcessing(7));
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "steer", "model")));
+    var mixed = try runtime.snapshotSteeringPresentation(alloc);
+    defer mixed.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), mixed.queued.len);
+    try std.testing.expectEqual(@as(usize, 1), mixed.messages.len);
 }
 
 test "direct steering rejects inactive cancelled and full-allocation admission without taking ownership" {

@@ -136,12 +136,15 @@ const RenderReconciliation = union(enum) {
 
 const SteeringProjection = struct {
     messages: [][]u8 = &.{},
+    queued: [][]u8 = &.{},
     pending_feedback: [][]u8 = &.{},
     waits_for_boundary: bool = false,
 
     fn deinit(self: *SteeringProjection, alloc: std.mem.Allocator) void {
         for (self.messages) |message| alloc.free(message);
         if (self.messages.len > 0) alloc.free(self.messages);
+        for (self.queued) |message| alloc.free(message);
+        if (self.queued.len > 0) alloc.free(self.queued);
         for (self.pending_feedback) |message| alloc.free(message);
         if (self.pending_feedback.len > 0) alloc.free(self.pending_feedback);
         self.* = .{};
@@ -406,6 +409,8 @@ fn buildSteeringProjection(comptime App: type, app: *App) !SteeringProjection {
         projection.waits_for_boundary = snapshot.waits_for_boundary;
         projection.messages = snapshot.messages;
         snapshot.messages = &.{};
+        projection.queued = snapshot.queued;
+        snapshot.queued = &.{};
         projection.pending_feedback = snapshot.pending_feedback;
         snapshot.pending_feedback = &.{};
     }
@@ -734,6 +739,7 @@ pub fn Runtime(comptime App: type) type {
                     .ask,
                 .steering_messages = steering.messages,
                 .steering_waits_for_boundary = steering.waits_for_boundary,
+                .queued_messages = steering.queued,
                 .fast_indicator_active = fast_indicator_active,
                 .effort = visible_effort,
                 .model_supports_effort = model_supports_effort,

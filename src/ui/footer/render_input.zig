@@ -420,6 +420,7 @@ pub const RenderContext = struct {
     permission_mode: types.PermissionMode = .ask,
     steering_messages: []const []const u8 = &.{},
     steering_waits_for_boundary: bool = false,
+    queued_messages: []const []const u8 = &.{},
     fast_indicator_active: bool = false,
     effort: types.ReasoningEffort = .auto,
     model_supports_effort: bool = false,
@@ -581,18 +582,33 @@ pub fn steeringBannerRowsForMessages(
     waits_for_boundary: bool,
     width: u16,
 ) u16 {
-    if (messages.len == 0 or !waits_for_boundary) return 0;
+    return bannerRowsFor(messages, waits_for_boundary, &.{}, width);
+}
+
+pub fn bannerRowsFor(
+    steering: []const []const u8,
+    waits_for_boundary: bool,
+    queued: []const []const u8,
+    width: u16,
+) u16 {
     var rows: u16 = 0;
-    for (messages) |message| {
-        rows +|= steering_message_layout(message, width, waits_for_boundary, max_steering_message_rows).row_count;
+    if (waits_for_boundary) {
+        for (steering) |message| {
+            rows +|= steering_message_layout(message, width, true, max_steering_message_rows).row_count;
+        }
     }
+    for (queued) |message| {
+        rows +|= steering_message_layout(message, width, true, max_steering_message_rows).row_count;
+    }
+    if (rows == 0) return 0;
     return rows +| steering_composer_gap_rows;
 }
 
 pub fn steeringBannerRows(ctx: RenderContext, width: u16) u16 {
-    return steeringBannerRowsForMessages(
+    return bannerRowsFor(
         ctx.steering_messages,
         ctx.steering_waits_for_boundary,
+        ctx.queued_messages,
         width,
     );
 }
@@ -613,6 +629,14 @@ test "steering banner reserves message rows and one composer gap" {
         @as(u16, 5),
         steeringBannerRowsForMessages(&.{ "first steering message", "second steering message" }, true, 12),
     );
+}
+
+test "queued messages reserve banner rows with or without waiting steers" {
+    try std.testing.expectEqual(@as(u16, 2), bannerRowsFor(&.{}, false, &.{"next"}, 80));
+    try std.testing.expectEqual(@as(u16, 3), bannerRowsFor(&.{"steer"}, true, &.{"next"}, 80));
+    try std.testing.expectEqual(@as(u16, 2), bannerRowsFor(&.{"steer"}, false, &.{"next"}, 80));
+    try std.testing.expectEqual(@as(u16, 0), bannerRowsFor(&.{"steer"}, false, &.{}, 80));
+    try std.testing.expectEqual(@as(u16, 5), bannerRowsFor(&.{}, false, &.{ "a\nb", "c\nd" }, 80));
 }
 
 test "steering preview layout retains prefix slices at row boundaries" {

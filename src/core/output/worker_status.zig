@@ -192,6 +192,11 @@ fn format_status_label(
                 "{s} · the response kept failing at the same point",
                 .{status.label(&base_buf)},
             ) catch status.label(buf),
+            .surface_exhausted => std.fmt.bufPrint(
+                buf,
+                "{s} · retry limit reached",
+                .{status.label(&base_buf)},
+            ) catch status.label(buf),
             .none => status.label(buf),
         }
     else

@@ -1530,6 +1530,8 @@ pub fn Runtime(comptime App: type) type {
                                 }
                                 app.shell.render_requests.request(.footer);
                             }
+                        } else {
+                            try queueComposerOnTab(app, max_prompt_history);
                         }
                     }
                 },
@@ -1668,6 +1670,17 @@ pub fn Runtime(comptime App: type) type {
                     }
                 },
             }
+        }
+
+        /// Tab with composer text submits it as a prompt that waits for the
+        /// running turn to finish. With no turn running it submits normally.
+        fn queueComposerOnTab(app: *App, max_prompt_history: usize) !void {
+            if (app.input_runtime.model_picker_draft != null) return;
+            const text = std.mem.trim(u8, app.input_runtime.edit_state.input.items, " \t\r\n");
+            if (text.len == 0 or text[0] == '/') return;
+            app.input_runtime.queue_next_submit = true;
+            defer app.input_runtime.queue_next_submit = false;
+            try submit_rt.submit(app, max_prompt_history);
         }
 
         /// While the picker borrows the composer, destructive global gestures
@@ -3918,6 +3931,7 @@ const RoutingFakeApp = struct {
     file_index_loading: bool = false,
     file_index_failed: bool = false,
     submitted_prompt_count: usize = 0,
+    submitted_prompt_queued: bool = false,
     submitted_prompt: [128]u8 = undefined,
     submitted_prompt_len: usize = 0,
     approval_resize_interlock: shell_runtime.ResizeApprovalInterlock = .{},
@@ -4278,6 +4292,7 @@ const RoutingFakeApp = struct {
         self.submitted_prompt_len = @min(text.len, self.submitted_prompt.len);
         @memcpy(self.submitted_prompt[0..self.submitted_prompt_len], text[0..self.submitted_prompt_len]);
         self.submitted_prompt_count += 1;
+        self.submitted_prompt_queued = self.input_runtime.queue_next_submit;
         return true;
     }
 
@@ -13059,6 +13074,47 @@ test "composer shortcut yank commits fresh image ids only after insertion" {
     try std.testing.expectEqualStrings("full", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 11), app.next_image_id_counter);
+}
+
+test "app_input_runtime tab queues composer text behind the running turn" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.stream.active = true;
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "run it after");
+    app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+
+    try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
+    try std.testing.expectEqualStrings("run it after", app.submitted_prompt[0..app.submitted_prompt_len]);
+    try std.testing.expect(app.submitted_prompt_queued);
+    try std.testing.expect(!app.input_runtime.queue_next_submit);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
+}
+
+test "app_input_runtime enter still steers and tab ignores empty and slash input" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.stream.active = true;
+
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "/zzz-unknown arg");
+    app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+    try std.testing.expectEqualStrings("/zzz-unknown arg", app.input_runtime.edit_state.input.items);
+    app.input_runtime.edit_state.input.clearRetainingCapacity();
+    app.input_runtime.edit_state.cursor = 0;
+
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "steer now");
+    app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
+    try std.testing.expect(!app.submitted_prompt_queued);
 }
 
 test "app_input_runtime submit resolves slash completion through core command specs" {

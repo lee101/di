@@ -53,6 +53,9 @@ pub const Runtime = struct {
     /// catalog's query box, then for its inline effort and fast stages. Holds
     /// the draft the composer is restored to when that flow ends.
     model_picker_draft: ?composer_stash.State = null,
+    /// Set only while Tab submits the composer so the prompt waits for the
+    /// running turn instead of steering it.
+    queue_next_submit: bool = false,
 
     pub fn initInto(self: *Runtime) void {
         inline for (std.meta.fields(Runtime)) |field| {

@@ -1421,7 +1421,11 @@ const App = struct {
             false,
         );
         errdefer worker_runtime.freeQueuedPrompt(std.heap.c_allocator, queued);
-        try self.worker.admitInteractivePrompt(std.heap.c_allocator, queued);
+        if (self.input_runtime.queue_next_submit) {
+            try self.worker.enqueuePrompt(std.heap.c_allocator, queued);
+        } else {
+            try self.worker.admitInteractivePrompt(std.heap.c_allocator, queued);
+        }
         HerdrAppRuntime.reportWorking(self);
         return true;
     }

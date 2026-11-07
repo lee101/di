@@ -659,7 +659,7 @@ fn buildFooterSurfaceProjection(
         .composer_top_chrome_rows = composer_top_chrome_rows,
         .picker_rows = picker_rows,
         .top_gap_rows = if (viewer_active or modal_active) 1 else 0,
-        .footer_gap_active = !viewer_active and (modal_active or ctx.steering_messages.len > 0),
+        .footer_gap_active = !viewer_active and (modal_active or ctx.steering_messages.len > 0 or ctx.queued_messages.len > 0),
         .banner_active = banner_active,
         .banner_rows = banner_rows,
         .footer_extra = geometry.input_extra + banner_rows + picker_extra,

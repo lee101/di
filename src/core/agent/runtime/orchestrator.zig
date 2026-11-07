@@ -3935,6 +3935,7 @@ fn recoveryRequiredAction(
         .inspect_uncertain_tool => .inspect_uncertain_tool,
         .change_request => .change_request,
         .surface_stall => .surface_stall,
+        .surface_exhausted => .surface_exhausted,
     };
 }
 
@@ -5227,6 +5228,7 @@ fn finishRecoveryStalled(
     consumed_attempts: usize,
     attempt_limit: usize,
     diagnostic: ?types.ModelFailureDiagnostic,
+    action: types.ModelRecoveryRequiredAction,
 ) !void {
     try stream_ctx.provisional_statuses.finishUnmatchedRecoveryStarts(
         deps,
@@ -5240,7 +5242,7 @@ fn finishRecoveryStalled(
         .failed_attempt = consumed_attempts,
         .attempt_limit = attempt_limit,
         .cause = checkpointCause(cause),
-        .required_action = .surface_stall,
+        .required_action = action,
         .diagnostic = diagnostic orelse defaultRecoveryDiagnostic(cause),
     });
     // A stall-stopped turn is terminally dead: without clearing the durable
@@ -6987,8 +6989,9 @@ fn processQueuedPromptLoop(
     else
         .none;
     var restore_recovery_source = job.recovery_checkpoint != null;
+    const effective_agent_step_limit: usize = if (config.origin == .subagent) 0 else config.agent_step_limit;
     var step: usize = 0;
-    agent_steps_loop: while (agent_steps.allowsStep(config.agent_step_limit, step)) : (step += 1) {
+    agent_steps_loop: while (agent_steps.allowsStep(effective_agent_step_limit, step)) : (step += 1) {
         current_step_index = step + 1;
         const step_ctx: TraceContext = .{ .turn_id = turn_id, .step_id = debug_trace.nextStepId(), .subagent_id = config.subagent_id };
         const presentation_group_id = runtime_tool_presentation.presentationGroupForStep(
@@ -7072,8 +7075,8 @@ fn processQueuedPromptLoop(
             response_language_context_conflicts(response_language_expectation, history_messages.items) or
             response_language_context_conflicts(response_language_expectation, within_turn_suffix.items);
 
-        debug_trace.logf("agent", "step start step={d} limit={d} messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
-        debug_trace.eventf("agent", "step_begin", step_ctx, "step_index={d} step_limit={d} gateway_messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
+        debug_trace.logf("agent", "step start step={d} limit={d} messages={d}", .{ current_step_index, effective_agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
+        debug_trace.eventf("agent", "step_begin", step_ctx, "step_index={d} step_limit={d} gateway_messages={d}", .{ current_step_index, effective_agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
 
         var stream_ctx = runtime_assistant_stream.StreamChunkContext{
             .hooks = deps,
@@ -7987,7 +7990,7 @@ fn processQueuedPromptLoop(
                     );
                     return;
                 }
-                if (recovery_decision.required_action == .surface_stall) {
+                if (recovery_decision.required_action == .surface_stall or recovery_decision.required_action == .surface_exhausted) {
                     try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
                     try finishRecoveryStalled(
                         deps,
@@ -7999,6 +8002,7 @@ fn processQueuedPromptLoop(
                         consumed_attempts,
                         semantic_limit,
                         failure_diagnostic,
+                        recoveryRequiredAction(recovery_decision.required_action),
                     );
                     restorePromptAfterTerminalFailure(deps, job, config);
                     return;
@@ -8418,7 +8422,7 @@ fn processQueuedPromptLoop(
                     );
                     return;
                 }
-                if (decision.required_action == .surface_stall) {
+                if (decision.required_action == .surface_stall or decision.required_action == .surface_exhausted) {
                     try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
                     try finishRecoveryStalled(
                         deps,
@@ -8430,6 +8434,7 @@ fn processQueuedPromptLoop(
                         semantic_attempt + 1,
                         semantic_limit,
                         diagnostic,
+                        recoveryRequiredAction(decision.required_action),
                     );
                     restorePromptAfterTerminalFailure(deps, job, config);
                     return;
@@ -8799,7 +8804,7 @@ fn processQueuedPromptLoop(
                     );
                     return;
                 }
-                if (decision.required_action == .surface_stall) {
+                if (decision.required_action == .surface_stall or decision.required_action == .surface_exhausted) {
                     try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
                     try finishRecoveryStalled(
                         deps,
@@ -8811,6 +8816,7 @@ fn processQueuedPromptLoop(
                         semantic_attempt + 1,
                         semantic_limit,
                         diagnostic,
+                        recoveryRequiredAction(decision.required_action),
                     );
                     restorePromptAfterTerminalFailure(deps, job, config);
                     return;
@@ -9360,7 +9366,7 @@ fn processQueuedPromptLoop(
                 finish_reason.label(),
                 completion.tool_calls.len,
             });
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
+            if (agent_steps.allowsStep(effective_agent_step_limit, step + 1) and
                 try append_pending_steering_after_assistant(
                     deps,
                     arena,
@@ -9449,7 +9455,7 @@ fn processQueuedPromptLoop(
             const history_text = try arena.dupe(u8, raw_final);
             const history_replay = if (has_content) final_provider_replay else try deps.agent_stream_provider.projectReplay(arena, final_provider_replay, &.{}, false, true);
 
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
+            if (agent_steps.allowsStep(effective_agent_step_limit, step + 1) and
                 try append_pending_steering_after_assistant(
                     deps,
                     arena,
@@ -9465,7 +9471,7 @@ fn processQueuedPromptLoop(
                 continue;
             }
 
-            if (disposition == .completed and agent_steps.allowsStep(config.agent_step_limit, step + 1) and
+            if (disposition == .completed and agent_steps.allowsStep(effective_agent_step_limit, step + 1) and
                 try continue_pending_subagent(deps, arena, &within_turn_suffix, turn_id, step_ctx.step_id, history_text, history_replay)) continue;
 
             if (!lifecycle.view.hasStop() or stop_state.dispatched) {
@@ -9523,7 +9529,7 @@ fn processQueuedPromptLoop(
                     .step_index = current_step_index,
                     .assistant_text = rendered,
                     .provider_disposition = disposition,
-                    .can_continue = agent_steps.allowsStep(config.agent_step_limit, step + 1),
+                    .can_continue = agent_steps.allowsStep(effective_agent_step_limit, step + 1),
                 },
             ) catch |err| switch (err) {
                 error.Cancelled => {
@@ -12133,7 +12139,7 @@ fn processQueuedPromptLoop(
             &step_batch,
         );
         if (malformed_arguments_retry.finishBatch()) {
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
+            if (agent_steps.allowsStep(effective_agent_step_limit, step + 1)) {
                 const terminal_action = try observe_steering_boundary(
                     deps,
                     arena,
@@ -12172,7 +12178,7 @@ fn processQueuedPromptLoop(
             return;
         }
         if (terminal_validation_retry.finishBatch()) {
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
+            if (agent_steps.allowsStep(effective_agent_step_limit, step + 1)) {
                 const terminal_action = try observe_steering_boundary(
                     deps,
                     arena,
@@ -12217,7 +12223,7 @@ fn processQueuedPromptLoop(
             return;
         }
         if (shell_execution_failure_retry.finishBatch()) {
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
+            if (agent_steps.allowsStep(effective_agent_step_limit, step + 1)) {
                 const terminal_action = try observe_steering_boundary(
                     deps,
                     arena,
@@ -12258,7 +12264,7 @@ fn processQueuedPromptLoop(
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else "Done.";
 
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
+            if (agent_steps.allowsStep(effective_agent_step_limit, step + 1) and
                 try append_pending_steering_after_assistant(
                     deps,
                     arena,
@@ -12274,7 +12280,7 @@ fn processQueuedPromptLoop(
                 continue;
             }
 
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
+            if (agent_steps.allowsStep(effective_agent_step_limit, step + 1) and
                 try continue_pending_subagent(deps, arena, &within_turn_suffix, turn_id, step_ctx.step_id, raw_final, final_provider_replay)) continue;
 
             if (!lifecycle.view.hasStop() or stop_state.dispatched) {
@@ -12324,7 +12330,7 @@ fn processQueuedPromptLoop(
                     .step_index = current_step_index,
                     .assistant_text = rendered,
                     .provider_disposition = disposition,
-                    .can_continue = agent_steps.allowsStep(config.agent_step_limit, step + 1),
+                    .can_continue = agent_steps.allowsStep(effective_agent_step_limit, step + 1),
                 },
             ) catch |err| switch (err) {
                 error.Cancelled => {
@@ -12386,7 +12392,7 @@ fn processQueuedPromptLoop(
     runtime_telemetry.traceStepLimitReached(.{
         .ctx = last_step_ctx,
         .step_index = current_step_index,
-        .step_limit = config.agent_step_limit,
+        .step_limit = effective_agent_step_limit,
         .gateway_message_count = last_gateway_message_count,
         .completed_tool_names = completed_tool_names.items,
         .last_tool_call_name = last_tool_call_name,
