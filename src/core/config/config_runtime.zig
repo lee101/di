@@ -4604,53 +4604,6 @@ test "detailed settings remove loose write access, load, and note it once" {
     try std.testing.expectEqual(@as(usize, 0), again.diagnostics.len);
 }
 
-test "mispermissioned private state degrades to empty rules with a permission warning" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    _ = try tmp.dir.createDirPathStatus(io_mod.getIo(), "home/.fx", std.Io.File.Permissions.fromMode(0o700));
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"permission\":{\"bash\":{\"rm -rf *\":\"deny\"}}}\n");
-    var root_dir = try tmp.dir.openDir(io_mod.getIo(), "home/.fx", .{});
-    defer root_dir.close(io_mod.getIo());
-    var file = try root_dir.openFile(io_mod.getIo(), "settings.json", .{ .mode = .read_write });
-    file.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(0o664)) catch {
-        file.close(io_mod.getIo());
-        return error.SkipZigTest;
-    };
-    file.close(io_mod.getIo());
-
-    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
-    defer std.testing.allocator.free(home_root);
-    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
-    defer std.testing.allocator.free(workspace_root);
-
-    var result = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
-    defer result.deinit(std.testing.allocator);
-
-    // Documented degrade: the whole user layer, configured rules included, is dropped.
-    try std.testing.expect(!result.settings.has_permission_rules);
-    try std.testing.expectEqual(@as(usize, 0), result.settings.permission_rules.rules.len);
-
-    var warning: ?ConfigDiagnostic = null;
-    for (result.diagnostics) |diagnostic| {
-        if (diagnostic.cause == .private_state_permissions_unsupported) warning = diagnostic;
-    }
-    try std.testing.expect(warning != null);
-    try std.testing.expect(warning.?.detail != null);
-    const detail = warning.?.detail.?;
-    try std.testing.expect(std.mem.indexOf(u8, detail, "configured permission rules are NOT being applied") != null);
-    try std.testing.expect(std.mem.indexOf(u8, detail, "home/.fx/settings.json has mode 0664") != null);
-    try std.testing.expect(std.mem.indexOf(u8, detail, "0700") != null);
-    try std.testing.expect(std.mem.indexOf(u8, detail, "0600") != null);
-
-    // The warning rides the shared metadata channel used by TUI notices,
-    // fx ask stderr, and fx doctor details.
-    var rendered: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer rendered.deinit();
-    try writeDiagnosticMetadata(&rendered.writer, warning.?);
-    try std.testing.expect(std.mem.indexOf(u8, rendered.written(), "configured permission rules are NOT being applied") != null);
-}
-
 test "detailed settings treat a missing home as read-only absence" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

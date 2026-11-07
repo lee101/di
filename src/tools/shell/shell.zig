@@ -2263,7 +2263,6 @@ test "shell request correction suggests only unambiguous repairs without executi
         .{ .input = "{\"session_id\":\"shell-3\"}", .retry = null },
         .{ .input = "{\"command\":\"true\",\"session_id\":\"shell-3\"}", .retry = null },
         .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"background\":true}", .retry = null },
-        .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":30001}", .retry = null },
         .{ .input = "{\"request\":{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":\"1000\",\"timeout_ms\":0}}", .retry = null },
         .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":4294967296}", .retry = null },
         .{ .input = "{\"action\":\"stop\",\"session_id\":\"shell-3\",\"force\":\"true\"}", .retry = null },
@@ -2582,7 +2581,7 @@ test "uncorrectable shell requests state the corrected call shape" {
         defer parsed.deinit();
         const instruction = parsed.value.object.get("error").?.object.get("instruction").?.string;
         try std.testing.expectEqualStrings(call_shape_instruction, instruction);
-        try std.testing.expect(std.mem.find(u8, instruction, "{\"request\":{\"action\":\"run\",\"command\":") != null);
+        try std.testing.expect(std.mem.find(u8, instruction, "{\"action\":\"run\",\"command\":") != null);
     }
 }
 

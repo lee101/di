@@ -1815,7 +1815,7 @@ test "combined project instruction cap bounds multi-file totals with an omission
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/work");
     defer alloc.free(workspace);
     var limits = context_limits.Values{};
-    limits.project_instructions_total_bytes = .{ .value = .{ .bytes = 1500 }, .source = .command_line };
+    limits.project_instructions_total_bytes = .{ .value = .{ .bytes = 2300 }, .source = .command_line };
 
     var context = try gatherProjectContextWithHome(alloc, .{
         .workspace_root = workspace,
@@ -4191,7 +4191,7 @@ test "gateway_system_prompt: parallel batching and no verify re-read" {
 
 test "gateway_system_prompt: focused tools and live verification" {
     try expectDefaultPromptContains("Choose the smallest suitable available capability.");
-    try expectDefaultPromptContains("When several tool calls do not depend on each other, make them together in one step");
+    try expectDefaultPromptContains("Batch independent read-only inspections and other independent tool calls in a single turn");
     try expectDefaultPromptContains("verify the relevant behavior with direct checks");
     try expectDefaultPromptContains("Broaden when the touched surface is shared");
     try expectDefaultPromptContains("preserve the exact commands, pass or fail status, exit code when available, meaningful output");

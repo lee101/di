@@ -1318,7 +1318,7 @@ pub const Runtime = struct {
     /// within one frame.
     fn completeFetch(self: *Self, result: model_catalog.FetchResult) void {
         var no_origins: std.ArrayList(?ModelOrigin) = .empty;
-        self.completeFetchWithOrigins(result, &no_origins);
+        self.completeFetchWithOrigins(result, &no_origins, null);
     }
 
     /// `completeFetch` with the per-entry origins of a merged catalog, which
@@ -1327,6 +1327,7 @@ pub const Runtime = struct {
         self: *Self,
         result: model_catalog.FetchResult,
         origins: *std.ArrayList(?ModelOrigin),
+        primary_failure: ?model_catalog.FailedOutcome,
     ) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -1359,6 +1360,8 @@ pub const Runtime = struct {
             return;
         }
         self.applyFetchLocked(result).record();
+        // The primary route failed but other catalogs answered: keep the failure visible.
+        if (primary_failure) |failure| self.outcome.last_failure = failure;
     }
 
     /// Installs a fetch result, keeping the previous catalog when the new one
@@ -1456,6 +1459,7 @@ pub const Runtime = struct {
         var result = fetched;
         var origins: std.ArrayList(?ModelOrigin) = .empty;
         defer origins.deinit(self.alloc);
+        var primary_failure: ?model_catalog.FailedOutcome = null;
         switch (result) {
             .loaded => |*loaded| {
                 if (loaded.catalog.items.len > 0) {
@@ -1468,6 +1472,7 @@ pub const Runtime = struct {
                 var catalog: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
                 const merged_access = self.fetchMergeSourcesInto(&catalog, &origins, null, null);
                 if (catalog.items.len > 0) {
+                    primary_failure = failure;
                     result = .{ .loaded = .{
                         .catalog = catalog,
                         .provenance = .{
@@ -1481,7 +1486,7 @@ pub const Runtime = struct {
                 }
             },
         }
-        self.completeFetchWithOrigins(result, &origins);
+        self.completeFetchWithOrigins(result, &origins, primary_failure);
     }
 
     fn discardStagedLocked(self: *Self) void {
@@ -2749,9 +2754,10 @@ test "model menu ranks fuzzy matches below verbatim ones and keeps the selection
     try std.testing.expect(menu.itemAt(4) == null);
 
     menu.provider_index = @backingInt(ModelProviderFilter.openai);
-    try std.testing.expectEqual(@as(usize, 2), menu.filteredItemCount());
+    try std.testing.expectEqual(@as(usize, 3), menu.filteredItemCount());
     try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt(0).?.id);
     try std.testing.expectEqualStrings("openai/gpt-4.5-preview", menu.itemAt(1).?.id);
+    try std.testing.expect(menu.itemAt(2).?.custom);
     menu.provider_index = @backingInt(ModelProviderFilter.all);
 
     try std.testing.expect(menu.moveVisibleItems(1, 3));
@@ -3319,6 +3325,7 @@ test "model catalog cache loads when the network result is a failure" {
     runtime.loadCooperative(failing.provider(), authenticatedCatalogAccess("test-key", "team_123"));
     try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
 
+    runtime.retry_not_before_ms = model_catalog.clockMs();
     try runtime.openMenu();
     try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
     try std.testing.expectEqual(@as(usize, 2), runtime.menu.items.items.len);
