@@ -520,6 +520,8 @@ pub const RouteRecoveryStatus = struct {
     attempt: usize = 0,
     cause: ?ModelRecoveryCause = null,
     diagnostic: ?ModelFailureDiagnostic = null,
+    /// The DI recovery circuit breaker ended the request.
+    retry_limit: bool = false,
 
     /// Null for `clear`, which hosts receive as the clear event.
     pub fn fromRecovery(status: recovery.Status, attempt: usize) ?RouteRecoveryStatus {
@@ -694,6 +696,17 @@ pub const RouteRecoveryStatus = struct {
 
     fn terminalLabel(self: RouteRecoveryStatus, buf: []u8) []const u8 {
         const name = if (self.cause) |cause| causeDisplayName(cause) else "Provider unavailable";
+        if (self.retry_limit) {
+            if (self.diagnostic) |diagnostic| {
+                var words: [ModelFailureDiagnostic.max_bytes]u8 = undefined;
+                return std.mem.print(
+                    buf,
+                    "⚠ {s} · {s} · retry limit reached · stopped",
+                    .{ name, diagnostic.humanText(&words) },
+                ) catch "⚠ Retry limit reached";
+            }
+            return std.mem.print(buf, "⚠ {s} · retry limit reached · stopped", .{name}) catch "⚠ Retry limit reached";
+        }
         const plural: []const u8 = if (self.attempt == 1) "" else "s";
         if (self.diagnostic) |diagnostic| {
             var words: [ModelFailureDiagnostic.max_bytes]u8 = undefined;
@@ -749,6 +762,10 @@ test "route recovery status carries the module's status and labels with its text
 
 test "route recovery terminal label names the cause, diagnostic, and attempts" {
     var label_buf: [RouteRecoveryStatus.label_max_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "⚠ Provider unavailable · retry limit reached · stopped",
+        (RouteRecoveryStatus{ .kind = .terminal_provider_error, .attempt = 60, .retry_limit = true }).label(&label_buf),
+    );
     try std.testing.expectEqualStrings(
         "⚠ Provider unavailable · HTTP 503 · no_available_providers: No providers are currently available · stopped after 4 attempts",
         (RouteRecoveryStatus{

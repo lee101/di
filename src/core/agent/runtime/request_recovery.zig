@@ -98,6 +98,8 @@ pub const RequestRecovery = struct {
     /// Replies this request could not read. Touched only by the request's
     /// own thread.
     unreadable_replies: u8 = 0,
+    /// Set once `exhausted` opened the circuit breaker.
+    breaker_open: bool = false,
     /// Boot-clock time of the first failure this request reported to `exhausted`.
     first_failure_ms: ?u64 = null,
     /// Links the request into `registry` while it is registered. Guarded by
@@ -392,8 +394,16 @@ pub const RequestRecovery = struct {
         };
         const offline = kind == .offline;
         const window = if (offline) max_offline_window_ms else max_recovery_window_ms;
-        if (now_ms -| first > window) return true;
-        return !offline and self.attempts >= max_total_attempts;
+        const open = now_ms -| first > window or (!offline and self.attempts >= max_total_attempts);
+        if (open) self.breaker_open = true;
+        return open;
+    }
+
+    pub fn breakerOpened(self: *RequestRecovery) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.breaker_open;
     }
 
     pub fn attempt(self: *RequestRecovery) u16 {

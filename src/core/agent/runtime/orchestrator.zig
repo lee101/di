@@ -5239,6 +5239,7 @@ fn pushTerminalAutoRetryStatusIfNeeded(
         .kind = .terminal_provider_error,
         .attempt = request.attempt(),
         .diagnostic = diagnostic,
+        .retry_limit = request.breakerOpened(),
     });
 }
 
@@ -5357,6 +5358,7 @@ fn pushTerminalProviderFailureStatus(
         .kind = .terminal_provider_error,
         .attempt = request.attempt(),
         .diagnostic = diagnostic,
+        .retry_limit = request.breakerOpened(),
     });
 }
 
