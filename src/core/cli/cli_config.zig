@@ -440,7 +440,8 @@ pub const Effective = union(enum) {
 /// The keys `fx config` reads from the resolved state instead of the files.
 /// A test checks that each plain key is here or in `files_only_keys`.
 pub const resolved_keys = [_][]const u8{
-    "auto_compact_percent",     "auto_upgrade",           "cache_warming",
+    "auto_compact_percent",     "auto_compact_warm_percent", "auto_upgrade",
+    "cache_warming",
     "collapse_tool_calls",      "context",                "effort",
     "fast_mode",                "first_call_tool_choice", "max_agent_steps",
     "max_tool_result_bytes",    "permission_mode",        "prompt_history.enabled",
@@ -474,6 +475,7 @@ pub fn effectiveValue(
 ) Allocator.Error!Effective {
     const eql = std.mem.eql;
     if (eql(u8, key, "auto_compact_percent")) return integer(arena, state.auto_compact_percent);
+    if (eql(u8, key, "auto_compact_warm_percent")) return integer(arena, state.auto_compact_warm_percent);
     if (eql(u8, key, "auto_upgrade")) return boolean(state.auto_upgrade);
     if (eql(u8, key, "collapse_tool_calls")) return boolean(state.collapse_tool_calls);
     if (eql(u8, key, "context")) return boolean(state.context_enabled);

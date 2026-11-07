@@ -564,7 +564,7 @@ pub const launch_options = launch_wide_options ++ [_]command_specs.OptionDoc{
 /// with each `--x` and `--no-x` pair written as `[--x|--no-x]`.
 pub const launch_usage: []const u8 = blk: {
     @setEvalBranchQuota(20_000);
-    var out: []const u8 = "usage: fx";
+    var out: []const u8 = "usage: di";
     var i: usize = 0;
     while (i < launch_options.len) : (i += 1) {
         const doc = launch_options[i];
@@ -961,7 +961,7 @@ test "every launch flag appears in fx --help" {
 }
 
 test "the launch usage line pairs each --no- spelling with its flag" {
-    try std.testing.expect(std.mem.startsWith(u8, launch_usage, "usage: fx [--context-limit <spec>] [--add-dir <path>] [--no-additional-dirs] "));
+    try std.testing.expect(std.mem.startsWith(u8, launch_usage, "usage: di [--context-limit <spec>] [--add-dir <path>] [--no-additional-dirs] "));
     try std.testing.expect(std.mem.find(u8, launch_usage, " [--fast|--no-fast] ") != null);
     try std.testing.expect(std.mem.endsWith(u8, launch_usage, " <command>\n"));
 }

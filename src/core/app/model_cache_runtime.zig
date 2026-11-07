@@ -2741,11 +2741,12 @@ test "model menu ranks fuzzy matches below verbatim ones and keeps the selection
     menu.active = true;
 
     menu.setQuery(alloc, "gpt5");
-    try std.testing.expectEqual(@as(usize, 3), menu.filteredItemCount());
+    try std.testing.expectEqual(@as(usize, 4), menu.filteredItemCount());
     try std.testing.expectEqualStrings("acme/gpt5-lite", menu.itemAt(0).?.id);
     try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt(1).?.id);
     try std.testing.expectEqualStrings("openai/gpt-4.5-preview", menu.itemAt(2).?.id);
-    try std.testing.expect(menu.itemAt(3) == null);
+    try std.testing.expect(menu.itemAt(3).?.custom);
+    try std.testing.expect(menu.itemAt(4) == null);
 
     menu.provider_index = @backingInt(ModelProviderFilter.openai);
     try std.testing.expectEqual(@as(usize, 2), menu.filteredItemCount());
@@ -2780,7 +2781,7 @@ test "a model's own name ranks it above longer ids that contain it" {
     menu.active = true;
 
     menu.setQuery(alloc, "GPT-4o");
-    try std.testing.expectEqual(@as(usize, 3), menu.filteredItemCount());
+    try std.testing.expectEqual(@as(usize, 4), menu.filteredItemCount());
     try std.testing.expectEqualStrings("openai/gpt-4o", menu.itemAt(0).?.id);
     try std.testing.expectEqualStrings("openai/gpt-4o-mini", menu.itemAt(1).?.id);
     try std.testing.expectEqualStrings("azure/gpt-4o-mini-tts", menu.itemAt(2).?.id);

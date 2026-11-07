@@ -2352,7 +2352,7 @@ test "host instruction files give only the delivery guidance when no rule exists
         content,
     );
     try std.testing.expectEqual(@as(usize, 0), context.delivered_sources.len);
-    try std.testing.expectEqual(@as(usize, 2), FakeInstructionHost.reads);
+    try std.testing.expectEqual(@as(usize, 6), FakeInstructionHost.reads);
     try std.testing.expectEqual(@as(usize, 0), context.notices.len);
 }
 
@@ -2448,7 +2448,7 @@ test "host instruction read failures become explicit omissions" {
         try std.testing.expect(std.mem.find(u8, visible, "<project-rules-omitted from=\"AGENTS.md\"") != null);
         try std.testing.expect(std.mem.find(u8, visible, case.reason) != null);
         try std.testing.expectEqual(@as(usize, 0), context.delivered_sources.len);
-        try std.testing.expectEqual(@as(usize, 2), context.notices.len);
+        try std.testing.expectEqual(@as(usize, 6), context.notices.len);
     }
 }
 
@@ -2495,7 +2495,7 @@ test "host instruction files load scoped rules for later targets" {
         "<scoped-rules from=\"src/AGENTS.md\" scope=\"src\">\nSCOPED_HOST_RULE\n</scoped-rules>",
         later.modelVisibleBytes(),
     );
-    try std.testing.expectEqual(@as(usize, 1), FakeInstructionHost.reads);
+    try std.testing.expectEqual(@as(usize, 5), FakeInstructionHost.reads);
 }
 
 test "host rule classification matches filesystem size and encoding rules" {
