@@ -1852,7 +1852,7 @@ test "context: false project instruction loading discovers no rule files" {
         .targets = &.{},
         .home = home,
         .initial = true,
-        .load_project_instruction_files = false,
+        .instruction_files = .none,
     });
     defer context.deinit(alloc);
 

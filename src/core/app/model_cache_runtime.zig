@@ -2737,10 +2737,10 @@ test "model menu ranks fuzzy matches below verbatim ones and keeps the selection
     };
     var menu: ModelMenu = .{};
     defer menu.deinit(alloc);
-    try hydrateMenuSnapshot(alloc, &menu, &entries);
+    try hydrateMenuSnapshot(alloc, &menu, &entries, &.{}, null);
     menu.active = true;
 
-    menu.setQuery("gpt5");
+    menu.setQuery(alloc, "gpt5");
     try std.testing.expectEqual(@as(usize, 3), menu.filteredItemCount());
     try std.testing.expectEqualStrings("acme/gpt5-lite", menu.itemAt(0).?.id);
     try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt(1).?.id);
@@ -2761,7 +2761,7 @@ test "model menu ranks fuzzy matches below verbatim ones and keeps the selection
     const revalidated = [_]model_catalog.ModelCatalogEntry{
         .{ .id = @constCast("acme/gpt5-pro"), .model_type = @constCast("language") },
     } ++ entries;
-    try hydrateMenuSnapshot(alloc, &menu, &revalidated);
+    try hydrateMenuSnapshot(alloc, &menu, &revalidated, &.{}, null);
     try std.testing.expectEqual(@as(usize, 2), menu.selected_index);
     try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt(menu.selected_index).?.id);
 }
@@ -2776,16 +2776,16 @@ test "a model's own name ranks it above longer ids that contain it" {
     };
     var menu: ModelMenu = .{};
     defer menu.deinit(alloc);
-    try hydrateMenuSnapshot(alloc, &menu, &entries);
+    try hydrateMenuSnapshot(alloc, &menu, &entries, &.{}, null);
     menu.active = true;
 
-    menu.setQuery("GPT-4o");
+    menu.setQuery(alloc, "GPT-4o");
     try std.testing.expectEqual(@as(usize, 3), menu.filteredItemCount());
     try std.testing.expectEqualStrings("openai/gpt-4o", menu.itemAt(0).?.id);
     try std.testing.expectEqualStrings("openai/gpt-4o-mini", menu.itemAt(1).?.id);
     try std.testing.expectEqualStrings("azure/gpt-4o-mini-tts", menu.itemAt(2).?.id);
 
-    menu.setQuery("stand");
+    menu.setQuery(alloc, "stand");
     try std.testing.expectEqualStrings("standalone", menu.itemAt(0).?.id);
     try std.testing.expectEqual(@as(?fuzzy_match.Match, .{ .tier = .prefix, .field = 0 }), modelIdMatch("stand", "standalone"));
     try std.testing.expectEqual(@as(?fuzzy_match.Match, .{ .tier = .exact, .field = 1 }), modelIdMatch("gpt-4o", "openai/gpt-4o"));

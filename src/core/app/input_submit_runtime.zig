@@ -2696,15 +2696,15 @@ test "failed skill catalog refresh still queues the presented prompt" {
     defer app.deinit();
     app.skill_refresh = .failed;
 
-    Runtime.noteCommittedFrame(&app);
-    Runtime.collectPendingSubmissionFacts(&app);
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
 
-    try std.testing.expectEqual(PendingPhase.queued, app.submission.pending.?.phase);
-    try std.testing.expectEqual(@as(?u64, 506), app.worker.queued_turn_id);
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(?u64, 506), app.agent().worker.queued_turn_id);
     try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
     try std.testing.expectEqual(@as(usize, 1), app.adoption_count);
-    try std.testing.expect(!app.worker.held);
-    try std.testing.expectEqual(@as(usize, 1), app.worker.release_count);
+    try std.testing.expect(!app.agent().worker.held);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
 
     // The degradation is reported as a skills warning, never as a lost prompt.
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
@@ -2719,13 +2719,13 @@ test "a real finalization failure still reports the prompt error" {
     app.skill_refresh = .failed;
     app.finalization_error = true;
 
-    Runtime.noteCommittedFrame(&app);
-    Runtime.collectPendingSubmissionFacts(&app);
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
 
     // The degradation notice must not mask a genuine submission failure, and
     // the genuine failure must not be downgraded to a skills warning.
     try std.testing.expectEqual(@as(usize, 2), app.notice_count);
     try std.testing.expectEqualStrings("prompt", app.last_notice_topic.?);
     try std.testing.expectEqual(types.NoticeTone.@"error", app.last_notice_tone.?);
-    try std.testing.expect(app.submission.pending == null);
+    try std.testing.expect(app.agent().submission.pending == null);
 }

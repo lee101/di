@@ -967,7 +967,7 @@ fn countOpen(list: List) usize {
 
 test "todo operation names cover every enum member and reject unknown input" {
     try std.testing.expectEqual(@as(usize, 9), operation_names.len);
-    inline for (std.meta.fieldNames(Operation), 0..) |name, index| {
+    inline for (@typeInfo(Operation).@"enum".field_names, 0..) |name, index| {
         try std.testing.expectEqualStrings(name, operation_names[index]);
         try std.testing.expectEqual(@as(Operation, @fromBackingInt(@intCast(index))), Operation.parse(name));
     }

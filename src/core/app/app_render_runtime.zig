@@ -3913,6 +3913,7 @@ const CoordinatorTestApp = struct {
         pending_images: std.ArrayList(types.ImageAttachment) = .empty,
         effort: types.ReasoningEffort = .auto,
         total_input_tokens: u64 = 0,
+        total_output_tokens: u64 = 0,
         approval_prompt: approval_prompt.ApprovalPrompt = .{},
         question_prompt: question_prompt.QuestionPrompt = .{},
         submission: @import("input_submit_runtime.zig").State = .{},

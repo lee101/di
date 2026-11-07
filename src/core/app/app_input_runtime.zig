@@ -13025,7 +13025,7 @@ test "app_input_runtime tab queues composer text behind the running turn" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
-    app.stream.active = true;
+    app.agent().stream.active = true;
     try app.input_runtime.edit_state.input.appendSlice(alloc, "run it after");
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
 
@@ -13042,7 +13042,7 @@ test "app_input_runtime enter still steers and tab ignores empty and slash input
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
-    app.stream.active = true;
+    app.agent().stream.active = true;
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
     try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);

@@ -166,7 +166,6 @@ test "provider set selects each provider's complete route" {
     try std.testing.expect(providers.select(.codex).agent_stream_or_unavailable().context.? == @as(*anyopaque, @ptrCast(&codex_tag)));
     providers.openpaths = gateway;
     try std.testing.expect(providers.select(.openpaths).agent_stream.?.context.? == @as(*anyopaque, @ptrCast(&gateway_tag)));
-    try std.testing.expect(providers.select(.openpaths).deferred_usage != null);
 
     providers.codex.model_catalog = null;
     try std.testing.expect(providers.select(.codex).model_catalog == null);
