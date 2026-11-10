@@ -196,6 +196,7 @@ pub const Shell = struct {
     in_trap: u32 = 0,
     in_debug_trap: bool = false,
     in_subshell: bool = false,
+    no_utils: bool = false,
     subshell_level: u32 = 0,
     interactive: bool = false,
     loop_depth: u32 = 0,

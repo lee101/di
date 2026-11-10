@@ -33,6 +33,9 @@ pub const entries = [_]Entry{
     .{ .name = "seq", .run = @import("seq.zig").run, .supports = @import("seq.zig").supports },
     .{ .name = "tee", .run = @import("tee.zig").run, .supports = @import("tee.zig").supports },
     .{ .name = "git", .run = @import("git.zig").run, .supports = @import("git.zig").supports, .supports_fs = @import("git.zig").supportsFs },
+    .{ .name = "rg", .run = @import("rg.zig").run, .supports = @import("rg.zig").supports, .supports_fs = @import("rg.zig").supportsFs },
+    .{ .name = "xargs", .run = @import("xargs.zig").run, .supports = @import("xargs.zig").supports },
+    .{ .name = "awk", .run = @import("awk.zig").run, .supports = @import("awk.zig").supports, .supports_env = @import("awk.zig").supportsEnv, .supports_fs = @import("awk.zig").supportsFs },
 };
 
 fn find(name: []const u8) ?*const Entry {
@@ -62,6 +65,11 @@ pub fn supportsFs(cwd: []const u8, env: *const EnvView, argv: []const []const u8
     const e = find(argv[0]) orelse return false;
     if (e.supports_fs) |f| return f(cwd, env, argv);
     return true;
+}
+
+pub fn stdinSensitive(argv: []const []const u8) bool {
+    if (argv.len == 0 or !std.mem.eql(u8, argv[0], "rg")) return false;
+    return @import("rg.zig").stdinSensitive(argv);
 }
 
 test {

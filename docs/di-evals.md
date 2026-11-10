@@ -21,10 +21,10 @@ Six fixed pipelines, one bash call each, 5 runs per mode, `duration_ms` as repor
 
 | mode | median ms | ls\|head | grep\|head | sort\|uniq | wc | find | for\|tr |
 |---|---|---|---|---|---|---|---|
-| bash | 16 | 14 | 16 | 17 | 15 | 15 | 16 |
-| zash | 8 | 6 | 8 | 10 | 6 | 8 | 7 |
+| bash | 14 | 12 | 13 | 16 | 12 | 14 | 13 |
+| zash | 7 | 7 | 8 | 10 | 5 | 7 | 7 |
 
-About 2x lower tool latency in this run (an earlier, quieter run measured 14 ms vs 3 ms; absolute values move with host load). Turn wall time is dominated by the model (median 12.0 s vs 11.9 s for six calls). Commands zash cannot parse, background jobs, non-bash snapshot shells and commands naming a profile alias or function run in real bash.
+Rerun on 2026-11-10 after re-vendoring zash from `perf/widen-20261106` (in-process rg, awk and xargs added, re-ported to Zig 0.17) and rebuilding with ReleaseFast; only this section was rerun, the other tables are from the earlier run. About 2x lower tool latency (an earlier run measured 16 ms vs 8 ms, a quieter one 14 ms vs 3 ms; absolute values move with host load, and the host was at load average about 30 during this run, with a Zig build running alongside). None of the six pipelines uses rg, awk or xargs, so this measures the unchanged core and not the new utilities. Turn wall time is dominated by the model (median 11.2 s bash vs 12.9 s zash for six calls, which is model variance and not a zash cost). Commands zash cannot parse, background jobs, non-bash snapshot shells and commands naming a profile alias or function run in real bash. `rg` runs in process only when `HOME` has no global git ignore, which holds for the isolated eval `HOME`.
 
 ## Subagent fan-out
 

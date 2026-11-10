@@ -272,8 +272,7 @@ fn regexOptions(cfg: Config, utf8: bool) regex.Options {
 }
 
 fn checkSupported(argv: []const []const u8, env: ?*const common.EnvView) bool {
-    const sfa = std.heap.smp_allocator;
-    const a = sfa;
+    const a = std.heap.smp_allocator;
     var pr = parseArgs(a, argv, null, true) catch return false;
     if (!pr.ok) return false;
     const cfg = pr.cfg;
@@ -472,7 +471,7 @@ pub const Searcher = struct {
     ends: std.ArrayList(usize) = .empty,
     zap: std.ArrayList(u8) = .empty,
 
-    fn deinit(self: *Searcher) void {
+    pub fn deinit(self: *Searcher) void {
         self.carry.deinit(self.ctx.alloc);
         self.ends.deinit(self.ctx.alloc);
         self.zap.deinit(self.ctx.alloc);

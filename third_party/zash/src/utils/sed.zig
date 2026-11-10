@@ -640,8 +640,7 @@ fn parseArgs(a: Allocator, argv: []const []const u8, err: ?*Io.Writer) !Options 
 }
 
 fn checkSupported(argv: []const []const u8, env: ?*const common.EnvView) bool {
-    const sfa = std.heap.smp_allocator;
-    const a = sfa;
+    const a = std.heap.smp_allocator;
     var o = parseArgs(a, argv, null) catch return false;
     const src = o.script(a) orelse return false;
     const utf8 = if (env) |e| common.isUtf8Locale(e) else false;

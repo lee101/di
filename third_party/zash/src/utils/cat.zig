@@ -19,8 +19,22 @@ const specs = [_]common.OptSpec{
 
 pub fn supports(argv: []const []const u8) bool {
     var p = common.Parser.init(argv, &specs, null);
-    while (p.next() catch return false) |_| {}
-    return true;
+    var ends = false;
+    var nonprint = false;
+    while (p.next() catch return false) |it| switch (it) {
+        .opt => |m| switch (m.id) {
+            'A', 'e' => {
+                ends = true;
+                nonprint = true;
+            },
+            't' => nonprint = true,
+            'v' => nonprint = true,
+            'E' => ends = true,
+            else => {},
+        },
+        else => {},
+    };
+    return !ends or nonprint;
 }
 
 const Config = struct {

@@ -917,6 +917,7 @@ fn run_coproc(sh: *Shell, cp: ast.Coproc) Err!u8 {
         _ = sys.close(out_p[0]);
         _ = sys.close(out_p[1]);
         enter_child(sh);
+        sh.no_utils = true;
         const st = child_body(sh, cp.body);
         child_exit(sh, st);
     }
@@ -1499,15 +1500,22 @@ const ExportedEnv = struct {
 };
 
 pub fn util_supported(sh: *Shell, argv: []const []const u8) bool {
+    if (sh.no_utils) return false;
     if (!registry.supports(argv)) return false;
     var ec: ExportedEnv = .{ .sh = sh };
     const env: common.EnvView = .{ .context = &ec, .get_fn = ExportedEnv.get };
     if (!registry.supportsEnv(&env, argv)) return false;
-    return registry.supportsFs(sh.get_scalar("PWD") orelse ".", &env, argv);
+    if (!registry.supportsFs(sh.get_scalar("PWD") orelse ".", &env, argv)) return false;
+    if (registry.stdinSensitive(argv)) {
+        if (sys.stat_fd(0)) |s0| {
+            if (s0.is_reg() or s0.is_fifo() or s0.is_sock()) return false;
+        }
+    }
+    return true;
 }
 
 fn tty_blocks(name: []const u8) bool {
-    return std.mem.eql(u8, name, "ls") and sys.isatty(1) != 0;
+    return (std.mem.eql(u8, name, "ls") or std.mem.eql(u8, name, "rg")) and sys.isatty(1) != 0;
 }
 
 pub fn util_ok_stage(sh: *Shell, name: []const u8, redirs: []const ast.Redirect, first: bool) bool {
@@ -1526,6 +1534,14 @@ fn util_path_ok(sh: *Shell, name: []const u8) bool {
 
 fn util_ok(sh: *Shell, name: []const u8, redirs: []const ast.Redirect) bool {
     if (tty_blocks(name)) return false;
+    if (std.mem.eql(u8, name, "rg")) {
+        for (redirs) |r| {
+            switch (r.op) {
+                .in, .dup_in, .read_write => if (r.fd == .none or (r.fd == .num and r.fd.num == 0)) return false,
+                else => {},
+            }
+        }
+    }
     if (std.mem.eql(u8, name, "head")) {
         if (sys.stat_fd(0)) |st| {
             if (st.is_reg()) return false;
