@@ -117,7 +117,7 @@ def med(xs):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default=os.path.join(ROOT, "zig-out/bin/di"))
-    ap.add_argument("--model", default="stealth/crouton-alpha")
+    ap.add_argument("--model", default="deepseek-flash")
     ap.add_argument("--out", default=os.path.join(ROOT, "docs/evals.json"))
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--fanout", default="1,2,4")

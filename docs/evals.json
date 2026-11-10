@@ -1,0 +1,614 @@
+{
+ "model": "deepseek-flash",
+ "binary": "/nvme0n1-disk/code/di/zig-out/bin/di",
+ "date": "2026-11-10",
+ "reps": 3,
+ "tasks": [
+  {
+   "task": "trivial",
+   "rep": 0,
+   "success": true,
+   "input_tokens": 4873,
+   "output_tokens": 2,
+   "steps": 0,
+   "tool_calls": 0,
+   "wall_s": 1.45,
+   "error": null
+  },
+  {
+   "task": "trivial",
+   "rep": 1,
+   "success": true,
+   "input_tokens": 4873,
+   "output_tokens": 2,
+   "steps": 0,
+   "tool_calls": 0,
+   "wall_s": 1.5,
+   "error": null
+  },
+  {
+   "task": "trivial",
+   "rep": 2,
+   "success": true,
+   "input_tokens": 4873,
+   "output_tokens": 2,
+   "steps": 0,
+   "tool_calls": 0,
+   "wall_s": 1.13,
+   "error": null
+  },
+  {
+   "task": "bash_list",
+   "rep": 0,
+   "success": true,
+   "input_tokens": 9907,
+   "output_tokens": 69,
+   "steps": 1,
+   "tool_calls": 1,
+   "wall_s": 2.5,
+   "error": null
+  },
+  {
+   "task": "bash_list",
+   "rep": 1,
+   "success": true,
+   "input_tokens": 9921,
+   "output_tokens": 78,
+   "steps": 1,
+   "tool_calls": 1,
+   "wall_s": 2.68,
+   "error": null
+  },
+  {
+   "task": "bash_list",
+   "rep": 2,
+   "success": true,
+   "input_tokens": 9916,
+   "output_tokens": 80,
+   "steps": 1,
+   "tool_calls": 1,
+   "wall_s": 2.7,
+   "error": null
+  },
+  {
+   "task": "grep_count",
+   "rep": 0,
+   "success": true,
+   "input_tokens": 9926,
+   "output_tokens": 64,
+   "steps": 1,
+   "tool_calls": 1,
+   "wall_s": 2.68,
+   "error": null
+  },
+  {
+   "task": "grep_count",
+   "rep": 1,
+   "success": true,
+   "input_tokens": 9927,
+   "output_tokens": 64,
+   "steps": 1,
+   "tool_calls": 1,
+   "wall_s": 3.82,
+   "error": null
+  },
+  {
+   "task": "grep_count",
+   "rep": 2,
+   "success": true,
+   "input_tokens": 9924,
+   "output_tokens": 48,
+   "steps": 1,
+   "tool_calls": 1,
+   "wall_s": 3.08,
+   "error": null
+  },
+  {
+   "task": "write_run",
+   "rep": 0,
+   "success": true,
+   "input_tokens": 14966,
+   "output_tokens": 102,
+   "steps": 2,
+   "tool_calls": 2,
+   "wall_s": 4.21,
+   "error": null
+  },
+  {
+   "task": "write_run",
+   "rep": 1,
+   "success": true,
+   "input_tokens": 15092,
+   "output_tokens": 157,
+   "steps": 2,
+   "tool_calls": 2,
+   "wall_s": 4.1,
+   "error": null
+  },
+  {
+   "task": "write_run",
+   "rep": 2,
+   "success": true,
+   "input_tokens": 14974,
+   "output_tokens": 102,
+   "steps": 2,
+   "tool_calls": 2,
+   "wall_s": 3.32,
+   "error": null
+  }
+ ],
+ "bash_latency": [
+  {
+   "mode": "bash",
+   "rep": 0,
+   "command": "ls | head -3",
+   "duration_ms": 14,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 0,
+   "command": "grep -rn TODO . | head -5",
+   "duration_ms": 15,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 0,
+   "command": "cat data.txt | sort | uniq -c | sort -rn | head -3",
+   "duration_ms": 16,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 0,
+   "command": "wc -l *.py",
+   "duration_ms": 13,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 0,
+   "command": "find . -name '*.py' | head -4",
+   "duration_ms": 16,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 0,
+   "command": "for i in 1 2 3; do echo $i; done | tr '\\n' ' '",
+   "duration_ms": 13,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 0,
+   "summary": true,
+   "calls": 6,
+   "input_tokens": 38280,
+   "output_tokens": 413,
+   "wall_s": 8.86
+  },
+  {
+   "mode": "bash",
+   "rep": 1,
+   "command": "ls | head -3",
+   "duration_ms": 12,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 1,
+   "command": "grep -rn TODO . | head -5",
+   "duration_ms": 14,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 1,
+   "command": "cat data.txt | sort | uniq -c | sort -rn | head -3",
+   "duration_ms": 16,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 1,
+   "command": "wc -l *.py",
+   "duration_ms": 16,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 1,
+   "command": "find . -name '*.py' | head -4",
+   "duration_ms": 18,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 1,
+   "command": "for i in 1 2 3; do echo $i; done | tr '\\n' ' '",
+   "duration_ms": 14,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 1,
+   "summary": true,
+   "calls": 6,
+   "input_tokens": 38288,
+   "output_tokens": 392,
+   "wall_s": 20.74
+  },
+  {
+   "mode": "bash",
+   "rep": 2,
+   "command": "ls | head -3",
+   "duration_ms": 12,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 2,
+   "command": "grep -rn TODO . | head -5",
+   "duration_ms": 14,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 2,
+   "command": "cat data.txt | sort | uniq -c | sort -rn | head -3",
+   "duration_ms": 16,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 2,
+   "command": "wc -l *.py",
+   "duration_ms": 12,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 2,
+   "command": "find . -name '*.py' | head -4",
+   "duration_ms": 16,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 2,
+   "command": "for i in 1 2 3; do echo $i; done | tr '\\n' ' '",
+   "duration_ms": 14,
+   "exit_code": 0
+  },
+  {
+   "mode": "bash",
+   "rep": 2,
+   "summary": true,
+   "calls": 6,
+   "input_tokens": 38283,
+   "output_tokens": 391,
+   "wall_s": 9.28
+  },
+  {
+   "mode": "zash",
+   "rep": 0,
+   "command": "ls | head -3",
+   "duration_ms": 2,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 0,
+   "command": "grep -rn TODO . | head -5",
+   "duration_ms": 4,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 0,
+   "command": "cat data.txt | sort | uniq -c | sort -rn | head -3",
+   "duration_ms": 3,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 0,
+   "command": "wc -l *.py",
+   "duration_ms": 3,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 0,
+   "command": "find . -name '*.py' | head -4",
+   "duration_ms": 3,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 0,
+   "command": "for i in 1 2 3; do echo $i; done | tr '\\n' ' '",
+   "duration_ms": 6,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 0,
+   "summary": true,
+   "calls": 6,
+   "input_tokens": 38286,
+   "output_tokens": 392,
+   "wall_s": 9.76
+  },
+  {
+   "mode": "zash",
+   "rep": 1,
+   "command": "ls | head -3",
+   "duration_ms": 2,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 1,
+   "command": "grep -rn TODO . | head -5",
+   "duration_ms": 3,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 1,
+   "command": "cat data.txt | sort | uniq -c | sort -rn | head -3",
+   "duration_ms": 4,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 1,
+   "command": "wc -l *.py",
+   "duration_ms": 3,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 1,
+   "command": "find . -name '*.py' | head -4",
+   "duration_ms": 4,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 1,
+   "command": "for i in 1 2 3; do echo $i; done | tr '\\n' ' '",
+   "duration_ms": 10,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 1,
+   "summary": true,
+   "calls": 6,
+   "input_tokens": 38270,
+   "output_tokens": 392,
+   "wall_s": 8.31
+  },
+  {
+   "mode": "zash",
+   "rep": 2,
+   "command": "ls | head -3",
+   "duration_ms": 2,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 2,
+   "command": "grep -rn TODO . | head -5",
+   "duration_ms": 4,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 2,
+   "command": "cat data.txt | sort | uniq -c | sort -rn | head -3",
+   "duration_ms": 3,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 2,
+   "command": "wc -l *.py",
+   "duration_ms": 3,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 2,
+   "command": "find . -name '*.py' | head -4",
+   "duration_ms": 3,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 2,
+   "command": "for i in 1 2 3; do echo $i; done | tr '\\n' ' '",
+   "duration_ms": 6,
+   "exit_code": 0
+  },
+  {
+   "mode": "zash",
+   "rep": 2,
+   "summary": true,
+   "calls": 6,
+   "input_tokens": 38279,
+   "output_tokens": 392,
+   "wall_s": 8.07
+  }
+ ],
+ "bash_summary": {
+  "bash_tool_ms_median": {
+   "bash": 14.0,
+   "zash": 3.0
+  },
+  "per_command_ms_median": {
+   "ls | head -3": {
+    "bash": 12,
+    "zash": 2
+   },
+   "grep -rn TODO . | head -5": {
+    "bash": 14,
+    "zash": 4
+   },
+   "cat data.txt | sort | uniq -c | sort -rn | head -3": {
+    "bash": 16,
+    "zash": 3
+   },
+   "wc -l *.py": {
+    "bash": 13,
+    "zash": 3
+   },
+   "find . -name '*.py' | head -4": {
+    "bash": 16,
+    "zash": 3
+   },
+   "for i in 1 2 3; do echo $i; done | tr '\\n' ' '": {
+    "bash": 14,
+    "zash": 6
+   }
+  }
+ },
+ "subagent_fanout": [
+  {
+   "subagents": 1,
+   "rep": 0,
+   "wall_s": 16.44,
+   "input_tokens": 6374,
+   "output_tokens": 3,
+   "tool_calls": 5,
+   "success": true,
+   "final_output": "agent-1",
+   "error": null
+  },
+  {
+   "subagents": 1,
+   "rep": 1,
+   "wall_s": 40.3,
+   "input_tokens": 6902,
+   "output_tokens": 3,
+   "tool_calls": 7,
+   "success": true,
+   "final_output": "agent-1",
+   "error": null
+  },
+  {
+   "subagents": 1,
+   "rep": 2,
+   "wall_s": 12.06,
+   "input_tokens": 6188,
+   "output_tokens": 3,
+   "tool_calls": 4,
+   "success": true,
+   "final_output": "agent-1",
+   "error": null
+  },
+  {
+   "subagents": 2,
+   "rep": 0,
+   "wall_s": 5.86,
+   "input_tokens": 17308,
+   "output_tokens": 572,
+   "tool_calls": 3,
+   "success": false,
+   "final_output": "",
+   "error": null
+  },
+  {
+   "subagents": 2,
+   "rep": 1,
+   "wall_s": 6.15,
+   "input_tokens": 17314,
+   "output_tokens": 565,
+   "tool_calls": 3,
+   "success": false,
+   "final_output": "",
+   "error": null
+  },
+  {
+   "subagents": 2,
+   "rep": 2,
+   "wall_s": 21.85,
+   "input_tokens": 6976,
+   "output_tokens": 29,
+   "tool_calls": 9,
+   "success": true,
+   "final_output": "agent-1, agent-2\n\nBoth reports are in: agent-a returned agent-1, agent-b returned agent-2.",
+   "error": null
+  },
+  {
+   "subagents": 4,
+   "rep": 0,
+   "wall_s": 70.33,
+   "input_tokens": 10959,
+   "output_tokens": 46,
+   "tool_calls": 33,
+   "success": true,
+   "final_output": "Duplicate report from child-4 (re-send of its restatement), same output: agent-4. No change.\n\nFinal answer: agent-1, agent-2, agent-3, agent-4",
+   "error": null
+  },
+  {
+   "subagents": 4,
+   "rep": 1,
+   "wall_s": 84.97,
+   "input_tokens": 10462,
+   "output_tokens": 133,
+   "tool_calls": 21,
+   "success": true,
+   "final_output": "agent-four's follow-up report repeats agent-4, consistent with its earlier report. All four children have now confirmed twice.\n\nFinal answer\u2014the four echoed texts joined by commas:\n\nagent-1, agent-2, ",
+   "error": null
+  },
+  {
+   "subagents": 4,
+   "rep": 2,
+   "wall_s": 9.11,
+   "input_tokens": 17479,
+   "output_tokens": 1203,
+   "tool_calls": 3,
+   "success": false,
+   "final_output": "",
+   "error": null
+  },
+  {
+   "subagents": 8,
+   "rep": 0,
+   "wall_s": 12.32,
+   "input_tokens": 17757,
+   "output_tokens": 2477,
+   "tool_calls": 3,
+   "success": false,
+   "final_output": "",
+   "error": null
+  },
+  {
+   "subagents": 8,
+   "rep": 1,
+   "wall_s": 66.38,
+   "input_tokens": 8059,
+   "output_tokens": 69,
+   "tool_calls": 14,
+   "success": false,
+   "final_output": "ageant-1, agent-2, agent-3, agent-4, agent-5, agent-6, agent-7, agent-8\n\nAll eight commands returned exit code 0 in the report, and the child's note says one malformed shell call was rejected before r",
+   "error": null
+  },
+  {
+   "subagents": 8,
+   "rep": 2,
+   "wall_s": 10.66,
+   "input_tokens": 17751,
+   "output_tokens": 2159,
+   "tool_calls": 3,
+   "success": false,
+   "final_output": "",
+   "error": null
+  }
+ ]
+}
