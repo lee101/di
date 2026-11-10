@@ -91,19 +91,51 @@ def bash_rows(binary, model, ws, reps):
     return rows
 
 
+def session_usage(path):
+    last = None
+    try:
+        for line in open(path):
+            d = json.loads(line)
+            if d.get("kind") == "set" and d.get("key") == "usage":
+                last = d["value"]
+    except OSError:
+        pass
+    return last or {}
+
+
+def child_tokens(home, before, parent_id):
+    root = os.path.join(home, ".fx", "sessions", "v2")
+    total = {"input_tokens": 0, "output_tokens": 0, "children": 0}
+    for name in set(os.listdir(root)) - before - {parent_id, "index.jsonl", "index.lock"}:
+        u = session_usage(os.path.join(root, name, "log.jsonl"))
+        if u:
+            total["children"] += 1
+            total["input_tokens"] += u.get("input_tokens") or 0
+            total["output_tokens"] += u.get("output_tokens") or 0
+    return total
+
+
 def fanout_rows(binary, model, ws, ns, reps, env_extra=None):
     rows = []
+    home = os.environ.get("HOME", "")
+    root = os.path.join(home, ".fx", "sessions", "v2")
     for n, rep in ((n, r) for n in ns for r in range(reps)):
-        tasks = " and ".join(f"task {k}: use bash to run sleep 4 then echo agent-{k}, and reply with only the echoed text" for k in range(1, n + 1))
-        prompt = (f"Call the subagent tool {n} times in ONE response (parallel tool calls) with action run, one call per task, so the children run concurrently. "
-                  f"{tasks}. After all children return, reply with the echoed texts joined by commas.")
+        names = ", ".join(f"w{k}" for k in range(1, n + 1))
+        prompt = (f"Start {n} subagents in parallel, named {names}, with the subagent tool (action message, agent wK, "
+                  f"message: use bash to run sleep 4 then echo agent-K and reply with only the echoed text). "
+                  f"Then reply with the {n} echoed texts joined by commas.")
+        before = set(os.listdir(root)) if os.path.isdir(root) else set()
         doc, wall = ask(binary, model, prompt, ws, env_extra, timeout=600, save=True)
         out = doc.get("final_output", "")
         i, o = tokens(doc)
+        kids = child_tokens(home, before, doc.get("session_id", "")) if os.path.isdir(root) else {}
         rows.append({
             "subagents": n, "rep": rep, "wall_s": round(wall, 2), "input_tokens": i, "output_tokens": o,
+            "child_input_tokens": kids.get("input_tokens"), "child_output_tokens": kids.get("output_tokens"),
+            "child_sessions": kids.get("children"),
             "tool_calls": len(doc.get("tool_calls") or []),
-            "success": all(f"agent-{k}" in out for k in range(1, n + 1)), "final_output": out[:200], "error": doc.get("error"),
+            "success": doc.get("exit_code") == 0 and all(f"agent-{k}" in out for k in range(1, n + 1)),
+            "final_output": out[:200], "error": doc.get("error"),
         })
         print(rows[-1], flush=True)
     return rows

@@ -2218,6 +2218,12 @@ fn runAskTurn(
     config: agent_runtime.Config,
     job: worker_runtime.QueuedPrompt,
 ) !?PromptRunResult {
+    // Open the worker's steering so a subagent report posted while this turn
+    // runs joins it at the next boundary instead of waiting for a later turn.
+    const cancel_before = ctx.worker.worker_cancel_requested.load(.seq_cst);
+    const steering = ctx.worker.beginDirectProcessing(job.turn_id);
+    if (cancel_before) ctx.worker.worker_cancel_requested.store(true, .seq_cst);
+    defer if (steering) ctx.worker.finishProcessing();
     options.deps.process_queued_prompt(&ctx.session.agent, deps, semantic_presentation, ctx.lifecycleContext(), config, job) catch |err| switch (err) {
         error.NonInteractivePermissionRequired => {
             const assistant_output = try alloc.dupe(u8, ctx.assistant_output.items);
@@ -2373,6 +2379,16 @@ fn takeToolCallRecords(ctx: *AskContext, alloc: Allocator) ![]ToolCallRecord {
     return owned;
 }
 
+fn takeAskSteeringBoundary(
+    raw: *anyopaque,
+    arena: Allocator,
+    turn_id: u64,
+    kind: worker_runtime.SteeringBoundaryKind,
+) !worker_runtime.SteeringBoundaryResult {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw));
+    return ctx.worker.takeSteeringBoundaryInto(std.heap.c_allocator, arena, turn_id, kind);
+}
+
 fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
     return .{
         .ctx = @ptrCast(ctx),
@@ -2382,6 +2398,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .context_registry = ctx.deps.context_registry,
         .context_enabled = ctx.context_enabled,
         .finalize_turn = finalizeTurn,
+        .take_steering_boundary = takeAskSteeringBoundary,
         .release_agent_terminal_lease = releaseAgentTerminalLease,
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
@@ -5265,6 +5282,34 @@ test "di ask's report sink queues a report as its subagent's message" {
     try std.testing.expect(std.mem.find(u8, queued.prompt, "looks good") != null);
     // No turn is running, so it waits for the ask's next turn.
     try std.testing.expect(queued.delivery == .continuation);
+}
+
+test "di ask hands a report posted during its turn to the running turn at the next boundary" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.max_tool_result_bytes = 1024;
+    var reporting_host: subagent_tool_host.Runtime = undefined;
+    const deps = agentRuntimeDeps(&ctx);
+    const take = deps.take_steering_boundary orelse return error.TestExpectedEqual;
+
+    try std.testing.expect(ctx.worker.beginDirectProcessing(9));
+    try postAskReport(&ctx, &reporting_host, .{ .report = .{ .agent = "w1", .child_id = "c1", .work_id = "k1", .outcome = .completed, .output = "agent-1" } });
+    try std.testing.expect(ctx.worker.queued_prompts.items[0].delivery.activeTurnId() == 9);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const boundary = try take(deps.ctx, arena_state.allocator(), 9, .model);
+    try std.testing.expect(boundary == .continue_turn);
+    try std.testing.expectEqual(@as(usize, 1), boundary.continue_turn.len);
+    try std.testing.expect(std.mem.find(u8, boundary.continue_turn[0].text, "agent-1") != null);
+    try std.testing.expectEqual(types.MessageAuthor.child, boundary.continue_turn[0].author);
+    try std.testing.expectEqual(@as(usize, 0), ctx.worker.queuedPromptCount());
+    ctx.worker.finishProcessing();
 }
 
 test "di ask deps validate malformed registered calls" {
