@@ -22,7 +22,7 @@ def make_workspace():
 
 def ask(binary, model, prompt, cwd, env_extra=None, timeout=300, save=False):
     env = dict(os.environ, **(env_extra or {}))
-    cmd = ["python3", RUN_AGENT, binary, "ask", *([] if save else ["--no-save"]), "--json", "--full-access", "--model", model, prompt]
+    cmd = ["python3", RUN_AGENT, "env", f"HOME={os.environ['HOME']}", binary, "ask", *([] if save else ["--no-save"]), "--json", "--full-access", "--model", model, prompt]
     t0 = time.perf_counter()
     p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
     wall = time.perf_counter() - t0
@@ -120,9 +120,8 @@ def fanout_rows(binary, model, ws, ns, reps, env_extra=None):
     home = os.environ.get("HOME", "")
     root = os.path.join(home, ".fx", "sessions", "v2")
     for n, rep in ((n, r) for n in ns for r in range(reps)):
-        names = ", ".join(f"w{k}" for k in range(1, n + 1))
-        prompt = (f"Start {n} subagents in parallel, named {names}, with the subagent tool (action message, agent wK, "
-                  f"message: use bash to run sleep 4 then echo agent-K and reply with only the echoed text). "
+        per = "; ".join(f"agent w{k}: use bash to run sleep 4 then echo agent-{k}, and reply with only the echoed text" for k in range(1, n + 1))
+        prompt = (f"Start {n} subagents in parallel with the subagent tool (action message), one call each, named w1 to w{n}. {per}. "
                   f"Then reply with the {n} echoed texts joined by commas.")
         before = set(os.listdir(root)) if os.path.isdir(root) else set()
         doc, wall = ask(binary, model, prompt, ws, env_extra, timeout=600, save=True)
