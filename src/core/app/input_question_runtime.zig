@@ -9,6 +9,7 @@ const input_limit_rejection = @import("../input/input_limit_rejection.zig");
 const question_ui = @import("../../ui/footer/question_ui.zig");
 const question_freeform_layout = @import("../../ui/footer/question_freeform_layout.zig");
 const input_interrupt_runtime = @import("input_interrupt_runtime.zig");
+const app_worker_runtime = @import("app_worker_runtime.zig");
 
 pub fn QuestionRuntime(comptime App: type) type {
     return struct {
@@ -69,13 +70,9 @@ pub fn QuestionRuntime(comptime App: type) type {
             interrupt.traceInterruptRequested(app, agent, "input_question");
             if (!route_recovery) {
                 if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
-                if (comptime @hasDecl(@TypeOf(agent.worker), "requestInteractiveCancel")) {
-                    agent.worker.requestInteractiveCancel();
-                } else {
-                    agent.worker.requestCancel();
-                }
+                _ = interrupt.cancelShownTurn(agent, .kept_in_log, interrupt.cancelQuestion(app));
             }
-            app.pacer.clear(app.alloc);
+            app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel_question");
             if (!route_recovery and !mcp_elicitation) try finalizeQuestionTranscript(app, agent, true);
             try agent.worker.submitQuestionBatchAnswer(std.heap.c_allocator, null, null);
             agent.question_prompt.discard(app.alloc, "cancelled");
@@ -114,6 +111,18 @@ pub fn QuestionRuntime(comptime App: type) type {
             app.shell.render_requests.request(.modal);
         }
 
+        pub fn submitExternalAnswers(app: *App, agent: *AppAgent, answers: []const []const u8) !bool {
+            if (!agent.question_prompt.isActive()) return false;
+            if (answers.len != agent.question_prompt.entries.items.len) return false;
+            for (agent.question_prompt.entries.items, answers) |*entry, answer_text| {
+                entry.confirmed_freeform_buffer.clearRetainingCapacity();
+                try entry.confirmed_freeform_buffer.appendSlice(app.alloc, answer_text);
+                entry.answer = entry.confirmed_freeform_buffer.items;
+            }
+            try submitQuestionBatch(app, agent);
+            return true;
+        }
+
         pub fn rerenderQuestionBlock(app: *App) !void {
             app.shell.render_requests.request(.modal);
         }
@@ -135,21 +144,36 @@ pub fn QuestionRuntime(comptime App: type) type {
         }
 
         fn finalizeQuestionTranscript(app: *App, agent: *AppAgent, cancelled: bool) !void {
-            const text = try question_ui.composeQuestionResolutions(
-                app.alloc,
-                &agent.question_prompt,
-                cancelled,
-                app.shell.layout.cols,
-            );
-            defer app.alloc.free(text);
-            try appendQuestionResolution(app, text, cancelled);
-        }
-
-        fn appendQuestionResolution(app: *App, body: []const u8, cancelled: bool) !void {
-            _ = if (cancelled)
-                try app.appendReplaceableTranscriptLineClassified(body, .question_resolution)
-            else
-                try app.appendReplaceableTranscriptLine(body);
+            // A turn whose session keeps the cancel's mark says "Cancelling…"
+            // until the mark is synced; the worker's tick then says
+            // "Cancelled" (D108, `tests/tla/recovery/Resume.tla`
+            // ShownCancelKept).
+            if (cancelled and comptime @hasField(AppAgent, "cancel_notice")) {
+                if (interrupt.cancelMarkDue(agent)) {
+                    const text = try question_ui.composeCancelResolution(app.alloc, "Cancelling\u{2026}");
+                    defer app.alloc.free(text);
+                    _ = try app.appendReplaceableTranscriptLineClassified(text, .question_resolution);
+                    app_worker_runtime.takeCancelNotice(agent, .{ .turn_id = agent.worker.activeTurnId(), .shown_on = .question });
+                    app.shell.render_requests.request(.modal);
+                    return;
+                }
+            }
+            if (cancelled) {
+                const text = try question_ui.composeQuestionResolutions(
+                    app.alloc,
+                    &agent.question_prompt,
+                    true,
+                    app.shell.layout.cols,
+                );
+                defer app.alloc.free(text);
+                _ = try app.appendReplaceableTranscriptLineClassified(text, .question_resolution);
+            } else {
+                // The transcript keeps the answers, not rows, so the block
+                // re-wraps when the terminal is resized.
+                const answers = try question_ui.resolvedAnswers(app.alloc, &agent.question_prompt);
+                defer app.alloc.free(answers);
+                _ = try app.appendQuestionAnswers(answers);
+            }
             app.shell.render_requests.request(.modal);
         }
 
@@ -182,26 +206,16 @@ pub fn QuestionRuntime(comptime App: type) type {
                         try rerenderQuestionBlock(app);
                         return;
                     },
-                    .history_up => {
-                        agent.question_prompt.moveChoice(-1);
-                        try rerenderQuestionBlock(app);
-                        return;
-                    },
-                    .history_down => {
-                        agent.question_prompt.moveChoice(1);
-                        try rerenderQuestionBlock(app);
-                        return;
-                    },
                     else => {},
                 }
             }
 
             switch (action) {
-                .history_up, .cursor_up => {
+                .cursor_up => {
                     agent.question_prompt.moveChoice(-1);
                     try rerenderQuestionBlock(app);
                 },
-                .history_down, .cursor_down => {
+                .cursor_down => {
                     agent.question_prompt.moveChoice(1);
                     try rerenderQuestionBlock(app);
                 },
@@ -248,4 +262,49 @@ pub fn QuestionRuntime(comptime App: type) type {
             };
         }
     };
+}
+
+test "a question's cancel in a later turn parks the notice of an earlier turn that did not settle (D108)" {
+    // Turn 40's cancel still says "Cancelling…" when turn 41 asks a
+    // question and the person cancels it. Turn 40's notice must wait below
+    // the later turn, not be dropped (`tests/tla/turn_cancel/TurnCancel.tla`
+    // NoticeOffLaterRows).
+    const agents = @import("../agents/agents.zig");
+    const alloc = std.testing.allocator;
+    const saved_session: u8 = 0;
+    const App = struct {
+        alloc: std.mem.Allocator,
+        lines: usize = 0,
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            question_prompt: question_prompt.QuestionPrompt = .{},
+            // A saved session, so the cancel says "Cancelling…" first.
+            session_persistence: struct { v2: ?*const u8 = &saved_session } = .{},
+            cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
+            closing_cancel_notice: @FieldType(agents.Agent, "closing_cancel_notice") = null,
+        } = .{},
+        shell: struct {
+            layout: struct { cols: u16 = 80 } = .{},
+            render_requests: struct {
+                fn request(_: *@This(), _: anytype) void {}
+            } = .{},
+        } = .{},
+
+        pub fn appendReplaceableTranscriptLineClassified(self: *@This(), _: []const u8, _: anytype) !void {
+            self.lines += 1;
+        }
+
+        pub fn appendQuestionAnswers(_: *@This(), _: anytype) !void {}
+    };
+    var app: App = .{ .alloc = alloc };
+    const agent = &app.main_agent;
+    defer agent.worker.deinit(alloc);
+    agent.cancel_notice = .{ .turn_id = 40, .shown_on = .line };
+    try std.testing.expect(agent.worker.beginDirectProcessing(41));
+
+    try QuestionRuntime(App).finalizeQuestionTranscript(&app, agent, true);
+    try std.testing.expectEqual(@as(usize, 1), app.lines);
+    try std.testing.expectEqual(@as(u64, 41), agent.cancel_notice.?.turn_id);
+    try std.testing.expect(agent.cancel_notice.?.shown_on == .question);
+    try std.testing.expectEqual(@as(u64, 40), agent.closing_cancel_notice.?.turn_id);
 }

@@ -7,12 +7,15 @@
 //
 // Usage: bun tests/tla/drivers/mcp/fakes/stdio.ts --script <rules.json> [--log <file>]
 //          [--banner <text>] [--exit-at-start <code>] [--start-delay <ms>] [--linger] [--ignore-term]
-//          [--once <file>] [--exit-after <ms>]
+//          [--once <file>] [--exit-after <ms>] [--fail-starts <n> --start-count <file>]
 //
 //   --banner         write <text> to stdout first, as a server printing a non-MCP line would
 //   --exit-at-start  exit with <code> before reading anything (a crash loop)
 //   --once           a rule's "exit" or "crash" happens in the first process only, which leaves <file>
 //   --exit-after     exit with code 1 this long after starting (a server that dies later)
+//   --fail-starts    the first <n> processes exit with code 1 before reading anything, and later
+//                    ones run (a server that is down for a while, then back); --start-count
+//                    names the file that counts the processes, one byte each
 //   --start-delay    hold every input line until <ms> after start (a slow server)
 //   --linger         keep running after stdin closes (forces the client's SIGTERM)
 //   --ignore-term    ignore SIGTERM (forces the client's SIGKILL)
@@ -32,6 +35,8 @@ export interface Rule {
   times?: number;
   /** Lines to write before the reply, for example notifications. */
   before?: unknown[];
+  /** Lines to write as they are, after `before` (`{id}` becomes the request's id): JSON text that `before` would rewrite, such as a string with an escape. */
+  beforeRaw?: string[];
   /** Wait this long between `before` lines, in milliseconds. */
   beforeEveryMs?: number;
   /** Reply: a result, an error, a raw line (for malformed output; `{id}` becomes the request's id), or nothing. */
@@ -74,6 +79,12 @@ function main(): void {
   }
   const exitAtStart = get("--exit-at-start");
   if (exitAtStart !== undefined) process.exit(Number(exitAtStart));
+  const failStarts = get("--fail-starts");
+  const startCount = get("--start-count");
+  if (failStarts !== undefined && startCount !== undefined) {
+    appendFileSync(startCount, "x");
+    if (readFileSync(startCount).length <= Number(failStarts)) process.exit(1);
+  }
   const exitAfter = get("--exit-after");
   if (exitAfter !== undefined) setTimeout(() => process.exit(1), Number(exitAfter));
   const once = get("--once");
@@ -136,6 +147,7 @@ function main(): void {
       if (n > 0 && rule.beforeEveryMs) await Bun.sleep(rule.beforeEveryMs);
       send(JSON.stringify(withId(extra, message.id)));
     }
+    for (const line of rule.beforeRaw ?? []) send(line.replaceAll("{id}", JSON.stringify(message.id ?? null)));
     if (rule.raw !== undefined) send(rule.raw.replaceAll("{id}", JSON.stringify(message.id ?? null)));
     else if (rule.error) send(JSON.stringify({ jsonrpc: "2.0", id: message.id ?? null, error: rule.error }));
     else if (!rule.noReply && (isRequest || rule.result !== undefined)) {

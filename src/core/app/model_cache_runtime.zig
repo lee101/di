@@ -1,18 +1,24 @@
 const std = @import("std");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const auth_runtime = @import("../auth/auth_runtime.zig");
+const stored_login_testing = @import("../auth/stored_login_testing.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
 const collections = @import("../shared/collections.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
 const model_catalog_metadata = @import("../gateway/model_catalog_metadata.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
+const model_provider = @import("../config/model_provider.zig");
+const token_pass_mod = @import("../gateway/token_pass.zig");
+const token_pass_team = @import("../gateway/token_pass_team.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
 const io_mod = @import("../shared/io.zig");
 const list_window = @import("../shared/list_window.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
-const model_provider = @import("../config/model_provider.zig");
 const test_builtin_gateway = if (@import("builtin").is_test)
     @import("../../builtins/gateway.zig")
 else
@@ -45,9 +51,19 @@ const picker_revalidate_floor_ms: i64 = 5_000;
 const failure_backoff_base_ms: i64 = 5_000;
 const failure_backoff_cap_ms: i64 = 5 * std.time.ms_per_min;
 
-/// How long a request waits for a failed catalog's retry before it goes out
-/// without the catalog's limits.
-const failed_catalog_retry_wait_ms: i64 = 2_000;
+/// How long a request waits for a catalog fetch in flight, the first load or
+/// a failed catalog's retry, before it goes out with fx's own limits for the
+/// model. A slow link can take far longer to load the catalog than a turn
+/// should wait for its first request.
+const catalog_fetch_wait_ms: i64 = 2_000;
+
+/// How long a turn that starts with a launch `--effort` waits for the model
+/// catalog, so the effort is checked against the model's levels before the
+/// turn's first request. It waits for a load that is due, too, such as one
+/// that starts after the first frame or once the credential is there. A
+/// catalog that does not load in this time cannot name the levels, and the
+/// effort stands.
+pub const launch_effort_catalog_wait_ms: i64 = 10_000;
 
 fn failureBackoffMs(failure_streak: u32) i64 {
     var delay = failure_backoff_base_ms;
@@ -149,6 +165,75 @@ const OwnedCatalogAccess = struct {
     }
 };
 
+/// A warmup's copy of the shared sign-in it fetches with; it owns the account
+/// and team bytes.
+const OwnedSignIn = struct {
+    sign_in: auth_runtime.SharedSignIn,
+
+    fn init(alloc: Allocator, sign_in: auth_runtime.SharedSignIn) !OwnedSignIn {
+        var owned = sign_in;
+        owned.account_id = if (sign_in.account_id) |account| try alloc.dupe(u8, account) else null;
+        errdefer if (owned.account_id) |account| alloc.free(account);
+        owned.team = if (sign_in.team) |team| try alloc.dupe(u8, team) else null;
+        return .{ .sign_in = owned };
+    }
+
+    fn deinit(self: *OwnedSignIn, alloc: Allocator) void {
+        if (self.sign_in.account_id) |account| alloc.free(account);
+        if (self.sign_in.team) |team| alloc.free(team);
+        self.* = undefined;
+    }
+};
+
+/// Gives the model list's fetch the stored token of its shared sign-in, which
+/// another fx process may have refreshed since the app read it. It never
+/// refreshes the sign-in, and it owns every token it hands to the fetch until
+/// the fetch returns.
+const CatalogSignIn = struct {
+    alloc: Allocator,
+    sign_in: auth_runtime.SharedSignIn,
+    stored: ?credentials.Credential = null,
+    replacement: ?credentials.Credential = null,
+
+    /// The stored token when it differs from `current`
+    /// (tests/tla/session_title/SessionTitle.tla CatalogFirstSendUsesStore).
+    fn storedToken(self: *CatalogSignIn, current: []const u8) ?[]const u8 {
+        var credential = (auth_runtime.readStoredCredential(self.alloc, self.sign_in) catch |err| {
+            debug_trace.logf("catalog", "model catalog keeps its credential reason=stored_read_failed err={s}", .{@errorName(err)});
+            return null;
+        }) orelse return null;
+        if (std.mem.eql(u8, credential.token, current)) {
+            credential.deinit(self.alloc);
+            return null;
+        }
+        if (self.stored) |*old| old.deinit(self.alloc);
+        self.stored = credential;
+        return credential.token;
+    }
+
+    fn hook(self: *CatalogSignIn) model_catalog.RenewAfterRejection {
+        return .{ .context = self, .renew_fn = replace };
+    }
+
+    /// The stored token that replaced `rejected`, or null to fall back.
+    fn replace(context: *anyopaque, rejected: []const u8) ?[]const u8 {
+        const self: *CatalogSignIn = @ptrCast(@alignCast(context));
+        const credential = (auth_runtime.storedReplacement(self.alloc, self.sign_in, rejected) catch |err| {
+            debug_trace.logf("catalog", "model catalog falls back reason=stored_read_failed err={s}", .{@errorName(err)});
+            return null;
+        }) orelse return null;
+        if (self.replacement) |*old| old.deinit(self.alloc);
+        self.replacement = credential;
+        return credential.token;
+    }
+
+    fn deinit(self: *CatalogSignIn) void {
+        if (self.stored) |*credential| credential.deinit(self.alloc);
+        if (self.replacement) |*credential| credential.deinit(self.alloc);
+        self.* = undefined;
+    }
+};
+
 pub const ModelMenuLoadState = enum {
     loading,
     ready,
@@ -181,6 +266,8 @@ pub const ModelOrigin = enum {
     stored_key,
     chatgpt_subscription,
     grok_subscription,
+    gemini_api_key,
+    google_subscription,
     host_managed,
     configured,
 
@@ -194,6 +281,8 @@ pub const ModelOrigin = enum {
             .stored_key => .stored_key,
             .chatgpt_subscription => .chatgpt_subscription,
             .grok_subscription => .grok_subscription,
+            .gemini_api_key => .gemini_api_key,
+            .google_subscription => .google_subscription,
             .host_managed => .host_managed,
             .configured => .configured,
         };
@@ -209,6 +298,8 @@ pub const ModelOrigin = enum {
             .stored_key => "Gateway key",
             .chatgpt_subscription => "ChatGPT plan",
             .grok_subscription => "Grok plan",
+            .gemini_api_key => "Gemini API key",
+            .google_subscription => "Google AI Ultra",
             .host_managed => "host managed",
             .configured => "configured provider",
         };
@@ -219,6 +310,7 @@ pub const ModelOrigin = enum {
             .openpaths_api_key, .openrouter_api_key => .openpaths,
             .chatgpt_subscription => .codex,
             .grok_subscription => .grok,
+            .gemini_api_key, .google_subscription => .google,
             .fx_login, .ai_gateway_api_key, .vercel_oidc_token, .stored_key, .host_managed => .gateway,
             .configured => .{ .configured = .{ .len = 0 } },
         };
@@ -245,6 +337,8 @@ pub const ModelOrigin = enum {
             .stored_key => .stored_key,
             .chatgpt_subscription => .chatgpt_subscription,
             .grok_subscription => .grok_subscription,
+            .gemini_api_key => .gemini_api_key,
+            .google_subscription => .google_subscription,
             .host_managed => .host_managed,
             .configured => .configured,
         };
@@ -315,52 +409,54 @@ pub const model_provider_filter_count = @typeInfo(ModelProviderFilter).@"enum".f
 
 pub const ModelMenuItem = struct {
     id: []u8,
+    name: ?[]u8 = null,
     provider: []const u8,
     capabilities: model_capabilities.Capabilities,
     origin: ?ModelOrigin = null,
     /// Trailing typed-model row ("Use <query>"); its id is the user's query,
     /// not a catalog entry.
     custom: bool = false,
+    /// Whether the catalog marks this model as paid by the team's Token Pass.
+    token_pass: bool = false,
+
+    pub fn displayName(self: ModelMenuItem, shows_display_names: bool) []const u8 {
+        return if (shows_display_names) self.name orelse self.id else self.id;
+    }
 
     fn deinit(self: ModelMenuItem, alloc: Allocator) void {
         alloc.free(self.id);
+        if (self.name) |name| alloc.free(name);
     }
 };
 
+/// The `/model` catalog menu. Its search is the composer text, which every
+/// reader passes in as `query`; the menu keeps no copy of it.
 pub const ModelMenu = struct {
     active: bool = false,
     load_state: ModelMenuLoadState = .loading,
     catalog_state: ModelMenuCatalogState = .{},
     items: std.ArrayList(ModelMenuItem) = .empty,
+    shows_display_names: bool = false,
     provider_index: usize = 0,
     selected_index: usize = 0,
     window_start: usize = 0,
-    query_buf: [256]u8 = undefined,
-    query_len: usize = 0,
 
     pub fn deinit(self: *ModelMenu, alloc: Allocator) void {
         self.clearSnapshot(alloc);
         self.* = .{};
     }
 
-    pub fn query(self: *const ModelMenu) []const u8 {
-        return self.query_buf[0..self.query_len];
-    }
-
-    pub fn setQuery(self: *ModelMenu, alloc: Allocator, query_text: []const u8) void {
-        const len = @min(query_text.len, self.query_buf.len);
-        if (len > 0) @memmove(self.query_buf[0..len], query_text[0..len]);
-        self.query_len = len;
+    /// The search changed, so the highlight goes back to the first match.
+    pub fn resetForQuery(self: *ModelMenu) void {
         self.selected_index = 0;
         self.window_start = 0;
-        self.refreshCustomRow(alloc);
     }
 
-    /// Rebuilds the trailing "Use <query>" row for the current query. It shows
+    /// Rebuilds the trailing "Use <query>" row for `query_text`. It shows
     /// only for valid typed ids that do not exactly match a listed item. The
     /// row is a display affordance: allocation failure drops it, and selection
     /// resolves typed ids straight from the query either way.
-    fn refreshCustomRow(self: *ModelMenu, alloc: Allocator) void {
+    pub fn syncCustomRow(self: *ModelMenu, alloc: Allocator, query_text: []const u8) void {
         var index = self.items.items.len;
         while (index > 0) {
             index -= 1;
@@ -369,7 +465,7 @@ pub const ModelMenu = struct {
                 _ = self.items.orderedRemove(index);
             }
         }
-        const typed = std.mem.trim(u8, self.query(), " \t\r\n");
+        const typed = std.mem.trim(u8, query_text, " \t\r\n");
         if (!validTypedModelId(typed)) return;
         for (self.items.items) |item| {
             if (std.mem.eql(u8, item.id, typed)) return;
@@ -390,29 +486,18 @@ pub const ModelMenu = struct {
         return @fromBackingInt(@intCast(@min(self.provider_index, model_provider_filter_count - 1)));
     }
 
-    pub fn filteredItemCount(self: *const ModelMenu) usize {
-        return modelMenuFilteredItemCount(self.items.items, self.providerFilter(), self.query());
+    pub fn filteredItemCount(self: *const ModelMenu, query: []const u8) usize {
+        return modelMenuFilteredItemCount(self.items.items, self.providerFilter(), query, self.shows_display_names);
     }
 
-    pub fn itemAt(self: *const ModelMenu, display_index: usize) ?*const ModelMenuItem {
-        return modelMenuItemAt(self.items.items, self.providerFilter(), self.query(), display_index);
+    pub fn itemAt(self: *const ModelMenu, query: []const u8, display_index: usize) ?*const ModelMenuItem {
+        return modelMenuItemAt(self.items.items, self.providerFilter(), query, self.shows_display_names, display_index);
     }
 
-    pub fn moveVisibleItems(self: *ModelMenu, delta: i32, visible_items: u16) bool {
-        const item_count = self.filteredItemCount();
+    pub fn moveVisibleItems(self: *ModelMenu, query: []const u8, delta: i32, visible_items: u16) bool {
+        const item_count = self.filteredItemCount(query);
         if (!self.active or self.load_state != .ready or item_count == 0) return false;
-
-        const current: i32 = @intCast(self.selected_index % item_count);
-        var next = current + delta;
-        if (next < 0) next = @as(i32, @intCast(item_count)) - 1;
-        if (next >= @as(i32, @intCast(item_count))) next = 0;
-        self.selected_index = @intCast(next);
-        self.window_start = list_window.updateEdgeStart(
-            self.window_start,
-            item_count,
-            self.selected_index,
-            @max(visible_items, 1),
-        );
+        list_window.advanceSelectionWithin(&self.selected_index, &self.window_start, item_count, delta, @max(visible_items, 1));
         return true;
     }
 
@@ -439,9 +524,15 @@ pub const ModelMenu = struct {
         return false;
     }
 
-    pub fn selectedItemAlloc(self: *const ModelMenu, alloc: Allocator) !?SelectedModel {
+    pub fn selectedModelAlloc(self: *const ModelMenu, alloc: Allocator, query: []const u8) !?[]u8 {
+        if (!self.active or self.load_state != .ready) return null;
+        const item = self.itemAt(query, self.selected_index) orelse return null;
+        return try alloc.dupe(u8, item.id);
+    }
+
+    pub fn selectedItemAlloc(self: *const ModelMenu, alloc: Allocator, query: []const u8) !?SelectedModel {
         if (!self.active) return null;
-        const item = self.itemAt(self.selected_index) orelse return null;
+        const item = self.itemAt(query, self.selected_index) orelse return null;
         if (self.load_state != .ready and !item.custom) return null;
         return .{ .id = try alloc.dupe(u8, item.id), .origin = item.origin };
     }
@@ -450,12 +541,12 @@ pub const ModelMenu = struct {
     /// wins, so a filtered query never overrides what the user picked. With
     /// the trailing "Use <query>" row highlighted (or nothing listed), the
     /// typed id becomes the selection and invalid typed ids are rejected.
-    pub fn enterSelectionAlloc(self: *const ModelMenu, alloc: Allocator) !?SelectedModel {
+    pub fn enterSelectionAlloc(self: *const ModelMenu, alloc: Allocator, query: []const u8) !?SelectedModel {
         if (!self.active) return null;
-        const typed = std.mem.trim(u8, self.query(), " \t\r\n");
-        if (typed.len == 0) return self.selectedItemAlloc(alloc);
+        const typed = std.mem.trim(u8, query, " \t\r\n");
+        if (typed.len == 0) return self.selectedItemAlloc(alloc, query);
         if (self.load_state == .ready) {
-            if (self.itemAt(self.selected_index)) |item| {
+            if (self.itemAt(query, self.selected_index)) |item| {
                 if (!item.custom) return .{ .id = try alloc.dupe(u8, item.id), .origin = item.origin };
             }
         }
@@ -473,6 +564,7 @@ pub const ModelMenu = struct {
         for (self.items.items) |item| item.deinit(alloc);
         self.items.deinit(alloc);
         self.items = .empty;
+        self.shows_display_names = false;
         self.provider_index = 0;
         self.selected_index = 0;
         self.window_start = 0;
@@ -483,8 +575,9 @@ pub fn modelMenuFilteredItemCount(
     items: []const ModelMenuItem,
     provider_filter: ModelProviderFilter,
     query: []const u8,
+    shows_display_names: bool,
 ) usize {
-    return modelMenuRanking(items, provider_filter, query).count();
+    return modelMenuRanking(items, provider_filter, query, shows_display_names).count();
 }
 
 /// Returns the row at `display_index`. Better matches list first, and rows
@@ -493,9 +586,10 @@ pub fn modelMenuItemAt(
     items: []const ModelMenuItem,
     provider_filter: ModelProviderFilter,
     query: []const u8,
+    shows_display_names: bool,
     display_index: usize,
 ) ?*const ModelMenuItem {
-    const position = modelMenuRanking(items, provider_filter, query).at(display_index) orelse return null;
+    const position = modelMenuRanking(items, provider_filter, query, shows_display_names).at(display_index) orelse return null;
     return &items[position];
 }
 
@@ -504,12 +598,13 @@ fn modelMenuDisplayIndex(
     items: []const ModelMenuItem,
     provider_filter: ModelProviderFilter,
     query: []const u8,
+    shows_display_names: bool,
     id: []const u8,
 ) ?usize {
     const position = for (items, 0..) |item, position| {
         if (std.mem.eql(u8, item.id, id)) break position;
     } else return null;
-    return modelMenuRanking(items, provider_filter, query).rankOf(position);
+    return modelMenuRanking(items, provider_filter, query, shows_display_names).rankOf(position);
 }
 
 /// True when the trailing typed-model row ("Use <query>") is showing.
@@ -518,7 +613,7 @@ pub fn modelMenuCustomRowVisible(
     provider_filter: ModelProviderFilter,
     query: []const u8,
 ) bool {
-    const ranking = modelMenuRanking(items, provider_filter, query);
+    const ranking = modelMenuRanking(items, provider_filter, query, false);
     for (items, 0..) |item, position| {
         if (item.custom and ranking.context.matchAt(position) != null) return true;
     }
@@ -550,6 +645,7 @@ const ModelMenuMatches = struct {
     items: []const ModelMenuItem,
     provider_filter: ModelProviderFilter,
     query: []const u8,
+    shows_display_names: bool = false,
 
     pub fn matchAt(self: ModelMenuMatches, position: usize) ?fuzzy_match.Match {
         const item = self.items[position];
@@ -560,8 +656,12 @@ const ModelMenuMatches = struct {
             return .{ .tier = .fuzzy, .field = fuzzy_match.ranked_field_limit - 1 };
         }
         if (!providerMatchesFilter(item.provider, self.provider_filter)) return null;
-        var fields: [4]fuzzy_match.Field = undefined;
+        var fields: [5]fuzzy_match.Field = undefined;
         var count: usize = 0;
+        if (self.shows_display_names) if (item.name) |name| {
+            fields[count] = .{ .text = name };
+            count += 1;
+        };
         fields[count] = .{ .text = item.id };
         count += 1;
         if (std.mem.findScalarLast(u8, item.id, '/')) |slash| {
@@ -582,9 +682,15 @@ fn modelMenuRanking(
     items: []const ModelMenuItem,
     provider_filter: ModelProviderFilter,
     query: []const u8,
+    shows_display_names: bool,
 ) fuzzy_match.Ranking(ModelMenuMatches) {
     return .{
-        .context = .{ .items = items, .provider_filter = provider_filter, .query = query },
+        .context = .{
+            .items = items,
+            .provider_filter = provider_filter,
+            .query = query,
+            .shows_display_names = shows_display_names,
+        },
         .len = items.len,
     };
 }
@@ -629,6 +735,29 @@ fn providerMatchesFilter(provider: []const u8, filter: ModelProviderFilter) bool
     return filter == .all or providerFilter(provider) == filter;
 }
 
+/// Whether the provider tab `filter` lists `item`, whatever is typed.
+pub fn modelProviderFilterKeeps(item: ModelMenuItem, filter: ModelProviderFilter) bool {
+    return providerMatchesFilter(item.provider, filter);
+}
+
+/// One catalog fetch, an owned `std.Io` task. Its worker reads only its own
+/// copies and its own cancel flag, and reaches the runtime only through
+/// `completeFetch`, which drops the result of a fetch a cancel retired, so a
+/// late fetch never lands in a newer catalog.
+const Fetch = struct {
+    /// The runtime's `fetch_generation` when the fetch started.
+    generation: u64,
+    cancel: std.atomic.Value(bool) = .init(false),
+    /// Set as the task's last step, so the await that frees it finds it done.
+    done: std.atomic.Value(bool) = .init(false),
+    future: std.Io.Future(void) = undefined,
+    /// The next fetch on `Runtime.retired_fetches`.
+    next: ?*Fetch = null,
+
+    /// Any thread that frees a fetch may reap it.
+    const alloc = std.heap.c_allocator;
+};
+
 pub const Runtime = struct {
     const Self = @This();
 
@@ -638,12 +767,19 @@ pub const Runtime = struct {
     origins: std.ArrayList(?ModelOrigin) = .empty,
     owned_merge_sources: []OwnedMergeSource = &.{},
     mutex: std.Io.Mutex = .init,
-    thread: ?std.Thread = null,
+    /// The running fetch. Guarded by `mutex`, like the two fields below.
+    fetch: ?*Fetch = null,
+    /// Fetches a cancel stopped, which may still run. Each is freed once it
+    /// ended (`reapFetches`), and `deinit` awaits the rest.
+    retired_fetches: ?*Fetch = null,
+    /// Changes on every cancel, so `completeFetch` drops a result from a
+    /// fetch that started before it.
+    fetch_generation: u64 = 0,
     state: ModelCacheState = .idle,
-    /// A fetch is running. Only the first load for an access shows as
-    /// `.loading`; a revalidation or retry leaves the state readers see alone.
-    /// A request waits up to `failed_catalog_retry_wait_ms` for a failed
-    /// catalog's retry, and on nothing else but a first load.
+    /// A fetch is running. The first load sets `.loading`. A retry keeps
+    /// `.failed`, so a request waits only `catalog_fetch_wait_ms` for
+    /// it; `isLoading` reports the retry to the picker. A revalidation of a
+    /// ready catalog leaves the state alone.
     fetch_in_flight: bool = false,
     /// Consecutive failed fetches. A success or reset clears it.
     failure_streak: u32 = 0,
@@ -656,10 +792,12 @@ pub const Runtime = struct {
     fetched_origins: std.ArrayList(?ModelOrigin) = .empty,
     completion_pending: bool = false,
     last_attempt_ms: i64 = 0,
-    cancel_requested: std.atomic.Value(bool) = .init(false),
     requested_access: ?model_catalog.AccessMetadata = null,
     outcome: CatalogOutcome = .{},
     from_profile_settings: bool = false,
+    shows_display_names: bool = false,
+    /// The provider whose catalog this is. The menu's Ultrafast badge follows its route.
+    catalog_provider: model_provider.ProviderId = .gateway,
     menu: ModelMenu = .{},
     cache_path: ?[]u8 = null,
     cache_path_resolved: bool = false,
@@ -668,6 +806,26 @@ pub const Runtime = struct {
     cache_seeded: bool = false,
     refresh_provider: ?model_catalog.Provider = null,
     refresh_access: ?OwnedCatalogAccess = null,
+    /// Whether this credential's team has Token Pass: the answer fx saved
+    /// for the team, then the credits check, the provider that served its
+    /// requests, and Token Pass denials. It resets with the catalog, since
+    /// both belong to one credential and team, and every change is published
+    /// to `token_pass_team`. Main thread only, so the mutex does not guard
+    /// it.
+    token_pass: token_pass_mod.Tracker = .{},
+    /// Counts credential changes, so a credits reply that started for an
+    /// earlier credential does not speak for this one.
+    token_pass_epoch: u32 = 0,
+    first_frame_painted: bool = false,
+    deferred_trigger: ?LoadTrigger = null,
+    /// A `/model <name>` typed before a loaded catalog could resolve it. It
+    /// waits here for the load, so the input loop never fetches the list
+    /// (RULES.md R2.1). Owned; main thread only.
+    held_model_query: ?[]u8 = null,
+    /// Set when the catalog is reset or replaced, or the chat changes, after
+    /// the query was held: the list it waits for is not the one it named a
+    /// model of, so the query is dropped, never applied.
+    held_model_query_stale: bool = false,
 
     pub fn init(alloc: Allocator, models_path: []const u8) Self {
         return .{
@@ -677,7 +835,14 @@ pub const Runtime = struct {
     }
 
     pub fn deinit(self: *Self) void {
-        self.cancelAndJoin();
+        self.dropHeldModelQuery("shutdown");
+        self.retireFetch();
+        // The app's end, off the input loop: the fetches read through `self`.
+        while (self.retired_fetches) |fetch| {
+            self.retired_fetches = fetch.next;
+            fetch.future.await(io_mod.getIo());
+            Fetch.alloc.destroy(fetch);
+        }
         self.discardStagedLocked();
         self.menu.deinit(self.alloc);
         model_catalog.freeModelCatalog(self.alloc, &self.catalog);
@@ -726,11 +891,34 @@ pub const Runtime = struct {
         sources.* = &.{};
     }
 
-    pub fn startWarmup(
+    pub fn noteFirstFramePainted(self: *Self) ?LoadTrigger {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        self.first_frame_painted = true;
+        const trigger = self.deferred_trigger;
+        self.deferred_trigger = null;
+        return trigger;
+    }
+
+    fn startWarmup(
         self: *Self,
         provider: model_catalog.Provider,
         access: credentials.CatalogAccess,
         trigger: LoadTrigger,
+    ) void {
+        self.startWarmupWithSharedSignIn(provider, access, trigger, null);
+    }
+
+    /// Starts a warmup for `access`. With a shared sign-in, the warmup fetches
+    /// with its stored token, and after a 401 tries once more with a stored
+    /// token that replaced the rejected one before it falls back to the public
+    /// list.
+    pub fn startWarmupWithSharedSignIn(
+        self: *Self,
+        provider: model_catalog.Provider,
+        access: credentials.CatalogAccess,
+        trigger: LoadTrigger,
+        shared_sign_in: ?auth_runtime.SharedSignIn,
     ) void {
         // Browser/WASI hosts cannot spawn a background thread, including
         // refreshes triggered after seeding the menu from its disk cache.
@@ -739,19 +927,38 @@ pub const Runtime = struct {
         }
         self.ensureCachePath();
         self.rememberRefreshSource(provider, access);
-        self.from_profile_settings = provider.provider_id == .configured;
-        if (!self.beginLoad(access, provider.refresh_interval_ms, trigger)) return;
+        self.mutex.lockUncancelable(io_mod.getIo());
+        const wait_for_first_frame = provider.fetch_starts_helper and !self.first_frame_painted;
+        if (wait_for_first_frame) {
+            self.deferred_trigger = trigger;
+        }
+        self.mutex.unlock(io_mod.getIo());
+        if (wait_for_first_frame) {
+            debug_trace.logf("catalog", "model_cache_warmup_deferred reason=helper_waits_for_first_frame", .{});
+            return;
+        }
 
-        const owned_access = OwnedCatalogAccess.init(self.alloc, access) catch {
-            self.completeFetch(.{ .failed = .{
-                .access = .init(access),
-                .anonymous_fallback_used = false,
-                .failure = .{ .category = .resource_exhausted },
-            } });
+        self.from_profile_settings = provider.provider_id == .configured;
+        self.shows_display_names = provider.shows_display_names;
+        self.catalog_provider = provider.provider_id;
+        const generation = self.beginLoad(access, provider.refresh_interval_ms, trigger) orelse return;
+
+        const failed_to_copy: model_catalog.FetchResult = .{ .failed = .{
+            .access = .init(access),
+            .anonymous_fallback_used = false,
+            .failure = .{ .category = .resource_exhausted },
+        } };
+        var owned_access = OwnedCatalogAccess.init(self.alloc, access) catch {
+            self.completeFetch(generation, failed_to_copy);
             return;
         };
+        const owned_sign_in: ?OwnedSignIn = if (shared_sign_in) |value| OwnedSignIn.init(self.alloc, value) catch {
+            owned_access.deinit(self.alloc);
+            self.completeFetch(generation, failed_to_copy);
+            return;
+        } else null;
 
-        const thread = std.Thread.spawn(.{}, preloadThreadMain, .{ self, provider, owned_access }) catch {
+        const fetch = self.startFetch(generation, provider, owned_access, owned_sign_in) orelse {
             var failed_access = owned_access;
             const failure = model_catalog.FailedOutcome{
                 .access = .init(failed_access.access),
@@ -759,12 +966,34 @@ pub const Runtime = struct {
                 .failure = .{ .category = .runtime, .retryable = true },
             };
             failed_access.deinit(self.alloc);
-            self.completeFetch(.{ .failed = failure });
+            if (owned_sign_in) |value| {
+                var failed_sign_in = value;
+                failed_sign_in.deinit(self.alloc);
+            }
+            self.completeFetch(generation, .{ .failed = failure });
             return;
         };
         self.mutex.lockUncancelable(io_mod.getIo());
-        self.thread = thread;
+        self.fetch = fetch;
         self.mutex.unlock(io_mod.getIo());
+    }
+
+    /// Starts `fetchTask`, which takes the copies. Null when it could not
+    /// start; the copies are still the caller's then.
+    fn startFetch(
+        self: *Self,
+        generation: u64,
+        provider: model_catalog.Provider,
+        owned_access: OwnedCatalogAccess,
+        owned_sign_in: ?OwnedSignIn,
+    ) ?*Fetch {
+        const fetch = Fetch.alloc.create(Fetch) catch return null;
+        fetch.* = .{ .generation = generation };
+        fetch.future = io_mod.getIo().concurrent(fetchTask, .{ self, fetch, provider, owned_access, owned_sign_in }) catch {
+            Fetch.alloc.destroy(fetch);
+            return null;
+        };
+        return fetch;
     }
 
     /// Loads the catalog inline for cooperative single-threaded hosts.
@@ -776,23 +1005,27 @@ pub const Runtime = struct {
         self.ensureCachePath();
         self.rememberRefreshSource(provider, access);
         self.from_profile_settings = provider.provider_id == .configured;
-        if (!self.beginLoad(access, provider.refresh_interval_ms, .activity)) return;
+        self.shows_display_names = provider.shows_display_names;
+        self.catalog_provider = provider.provider_id;
+        const generation = self.beginLoad(access, provider.refresh_interval_ms, .activity) orelse return;
 
-        self.completeFetchMerged(model_catalog.fetchWithPublicFallback(provider, self.alloc, .{
+        var cancel: std.atomic.Value(bool) = .init(false);
+        self.completeFetchMerged(generation, &cancel, model_catalog.fetchWithPublicFallback(provider, self.alloc, .{
             .access = access,
             .endpoint = self.models_path,
-            .cancel_flag = &self.cancel_requested,
+            .cancel_flag = &cancel,
             .view = .picker,
         }));
     }
 
+    /// Returns the new fetch's generation, or null when none should start.
     fn beginLoad(
         self: *Self,
         access: credentials.CatalogAccess,
         refresh_interval_ms: ?i64,
         trigger: LoadTrigger,
-    ) bool {
-        self.finishThreadIfDone();
+    ) ?u64 {
+        self.reapFetches();
 
         const requested_access = model_catalog.AccessMetadata.init(access);
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -823,7 +1056,7 @@ pub const Runtime = struct {
             }
         }
         self.mutex.unlock(io_mod.getIo());
-        if (reused_public_catalog) return false;
+        if (reused_public_catalog) return null;
         if (access_changed) self.reset();
 
         const now = model_catalog.clockMs();
@@ -836,19 +1069,19 @@ pub const Runtime = struct {
         const retry_due = if (self.outcome.last_failure) |failed| failed.failure.retryable else false;
         const backoff_over = now < self.last_attempt_ms or now >= self.retry_not_before_ms;
         // A staged revalidation is newer than anything a fetch would start now.
-        // A fetch that finished after the join above still holds its thread;
-        // the next trigger joins it before starting another.
-        const should_load = !self.fetch_in_flight and self.staged == null and self.thread == null and backoff_over and switch (self.state) {
+        // A fetch that finished after the reap above is still held; the next
+        // trigger frees it before starting another.
+        const should_load = !self.fetch_in_flight and self.staged == null and self.fetch == null and backoff_over and switch (self.state) {
             .idle, .failed => true,
             .ready => self.cache_seeded or expired or picker_due or retry_due,
             .loading => false,
         };
         if (!should_load) {
             self.mutex.unlock(io_mod.getIo());
-            return false;
+            return null;
         }
-        // A first load blocks request resolution, and a failed catalog's retry
-        // holds it for at most `failed_catalog_retry_wait_ms`. A revalidation
+        // A first load, and a failed catalog's retry, holds request
+        // resolution for at most `catalog_fetch_wait_ms`. A revalidation
         // runs behind the state readers already see.
         const first_load = self.state == .idle;
         if (first_load) self.state = .loading;
@@ -856,19 +1089,20 @@ pub const Runtime = struct {
         self.last_attempt_ms = now;
         self.requested_access = requested_access;
         const failure_streak = self.failure_streak;
+        const generation = self.fetch_generation;
         self.mutex.unlock(io_mod.getIo());
-        self.cancel_requested.store(false, .seq_cst);
         debug_trace.logf("catalog", "model catalog load begin trigger={s} first_load={s} expired={s} failure_streak={d}", .{
             @tagName(trigger),
             boolLabel(first_load),
             boolLabel(expired),
             failure_streak,
         });
-        return true;
+        return generation;
     }
 
     pub fn reset(self: *Self) void {
-        self.cancelAndJoin();
+        self.markHeldModelQueryStale();
+        self.retireFetch();
 
         self.mutex.lockUncancelable(io_mod.getIo());
         self.discardStagedLocked();
@@ -892,7 +1126,38 @@ pub const Runtime = struct {
         self.retry_not_before_ms = 0;
         self.requested_access = null;
         self.mutex.unlock(io_mod.getIo());
-        self.cancel_requested.store(false, .seq_cst);
+        if (self.token_pass.status != .unknown) {
+            debug_trace.logf("catalog", "token pass status reset reason=credential_changed", .{});
+        }
+        self.token_pass = .{};
+        token_pass_team.clear();
+        self.token_pass_epoch +%= 1;
+    }
+
+    /// Starts this credential's status from the answer fx saved for its
+    /// team, before the credits check answers.
+    pub fn adoptSavedTokenPass(self: *Self, saved: ?token_pass_mod.Answer) void {
+        self.token_pass = token_pass_mod.Tracker.fromSaved(saved);
+        if (saved != null) debug_trace.logf("catalog", "token pass status={t} source=saved", .{self.token_pass.status});
+        token_pass_team.publishAnswer(saved, false);
+    }
+
+    /// Records what AI Gateway said about this team; `source` names how,
+    /// for the trace.
+    pub fn observeTokenPassAnswer(self: *Self, answer: token_pass_mod.Answer, source: []const u8) void {
+        // Published even when the status stays: an answer AI Gateway gives
+        // in this run outranks the catalog's marks from then on.
+        token_pass_team.publishAnswer(answer, !std.mem.eql(u8, source, token_pass_team.catalog_source));
+        const changed = switch (answer) {
+            .has_pass => self.token_pass.observeCredit(),
+            .no_pass => self.token_pass.observeNoPass(),
+        };
+        if (!changed) return;
+        debug_trace.logf("catalog", "token pass status={t} source={s}", .{ self.token_pass.status, source });
+    }
+
+    pub fn tokenPassStatus(self: *const Self) token_pass_mod.Status {
+        return self.token_pass.status;
     }
 
     pub fn resetForProviderChange(self: *Self) void {
@@ -904,6 +1169,8 @@ pub const Runtime = struct {
         self.catalog = .empty;
         self.outcome = .{};
         self.from_profile_settings = false;
+        self.shows_display_names = false;
+        self.catalog_provider = .gateway;
     }
 
     /// Installs a catalog that was completely fetched and validated before the
@@ -912,9 +1179,11 @@ pub const Runtime = struct {
         self: *Self,
         access: credentials.CatalogAccess,
         owned_catalog: *std.ArrayList(model_catalog.ModelCatalogEntry),
+        shows_display_names: bool,
+        provider_id: model_provider.ProviderId,
     ) void {
-        self.cancelAndJoin();
-        self.cancel_requested.store(false, .seq_cst);
+        self.markHeldModelQueryStale();
+        self.retireFetch();
 
         const metadata = model_catalog.AccessMetadata.init(access);
         const fallback_origin = primaryOriginFromAccess(metadata);
@@ -928,7 +1197,8 @@ pub const Runtime = struct {
         var origins: std.ArrayList(?ModelOrigin) = .empty;
         defer origins.deinit(self.alloc);
         fillOrigins(self.alloc, &origins, moved.items.len, fallback_origin) catch {};
-        _ = self.fetchMergeSourcesInto(&moved, &origins, fallback_origin, fallback_origin);
+        var cancel: std.atomic.Value(bool) = .init(false);
+        _ = self.fetchMergeSourcesInto(&moved, &origins, fallback_origin, fallback_origin, &cancel);
 
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -937,28 +1207,37 @@ pub const Runtime = struct {
         model_catalog.freeModelCatalog(self.alloc, &self.catalog);
         self.catalog = moved;
         replaceOriginsLocked(self, &origins);
+        token_pass_team.publishCatalog(self.catalog.items);
         self.outcome = .{ .loaded = .{ .access = metadata } };
         self.from_profile_settings = false;
+        self.shows_display_names = shows_display_names;
+        self.catalog_provider = provider_id;
         self.state = .ready;
         self.completion_pending = true;
         self.last_attempt_ms = model_catalog.clockMs();
         self.failure_streak = 0;
         self.retry_not_before_ms = 0;
         self.requested_access = metadata;
-        self.cancel_requested.store(false, .seq_cst);
         const entries = self.catalog.items.len;
         diagnostics.recordModelCatalogEvent(false, .load, "outcome=adopted entries={d}", .{entries});
     }
 
+    /// True while a fetch runs and no catalog is ready to show: the first load,
+    /// or a retry of a failed catalog. A revalidation of a ready catalog is not
+    /// loading, so readers keep showing the models they have.
     pub fn isLoading(self: *Self) bool {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        return self.state == .loading;
+        return switch (self.state) {
+            .loading => true,
+            .failed => self.fetch_in_flight,
+            .idle, .ready => false,
+        };
     }
 
     pub fn openMenu(self: *Self) !void {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.ensureCachePath();
         const seeded = self.seedFromCache();
         try self.buildOpenMenu();
@@ -971,7 +1250,7 @@ pub const Runtime = struct {
 
         var next: ModelMenu = .{ .active = true };
         errdefer next.deinit(self.alloc);
-        try self.refreshMenuLocked(&next);
+        try self.refreshMenuLocked(&next, "");
         self.menu.deinit(self.alloc);
         self.menu = next;
     }
@@ -981,7 +1260,8 @@ pub const Runtime = struct {
     }
 
     pub fn setMenuQuery(self: *Self, query: []const u8) void {
-        self.menu.setQuery(self.alloc, query);
+        self.menu.resetForQuery();
+        self.menu.syncCustomRow(self.alloc, query);
     }
 
     /// Points the persistent catalog cache at `path` instead of the default
@@ -1098,11 +1378,12 @@ pub const Runtime = struct {
             debug_trace.logf("catalog", "model catalog cache write failed err={s}", .{@errorName(err)});
         };
     }
-
     /// The owner's publication boundary: adopts a staged revalidation and
-    /// refreshes an open menu. Call it where no borrowed catalog id is held.
-    pub fn pollLoadTransition(self: *Self) !bool {
-        self.finishThreadIfDone();
+    /// refreshes an open menu, whose highlight stays on its model among the
+    /// models `menu_query`, the composer text, lists. Call it where no
+    /// borrowed catalog id is held.
+    pub fn pollLoadTransition(self: *Self, menu_query: []const u8) !bool {
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.staged) |staged| {
@@ -1111,13 +1392,21 @@ pub const Runtime = struct {
         }
         if (!self.completion_pending) return false;
 
-        if (self.menu.active) try self.refreshMenuLocked(&self.menu);
+        if (self.menu.active) try self.refreshMenuLocked(&self.menu, menu_query);
         self.completion_pending = false;
         return true;
     }
 
+    /// Whether a catalog has loaded, so it names each listed model's levels.
+    pub fn isReady(self: *Self) bool {
+        self.reapFetches();
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        return self.state == .ready;
+    }
+
     pub fn isFailed(self: *Self) bool {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         return self.state == .failed;
@@ -1126,7 +1415,7 @@ pub const Runtime = struct {
     /// Why the catalog is down, or null while it loads, after it loaded, or
     /// when a failed refresh kept the earlier catalog.
     pub fn downFailure(self: *Self) ?model_catalog.FailureCategory {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.state != .failed) return null;
@@ -1134,8 +1423,48 @@ pub const Runtime = struct {
         return failed.failure.category;
     }
 
+    /// Keeps `query` until the catalog load ends, in place of any query held
+    /// before it: the newest `/model <name>` wins.
+    pub fn holdModelQuery(self: *Self, query: []const u8) !void {
+        const copy = try self.alloc.dupe(u8, query);
+        self.dropHeldModelQuery("replaced");
+        self.held_model_query = copy;
+        self.held_model_query_stale = false;
+    }
+
+    /// Frees a held query, if any, and says why in the trace.
+    pub fn dropHeldModelQuery(self: *Self, reason: []const u8) void {
+        const query = self.held_model_query orelse return;
+        debug_trace.logf("catalog", "held model query dropped reason={s} bytes={d}", .{ reason, query.len });
+        self.alloc.free(query);
+        self.held_model_query = null;
+        self.held_model_query_stale = false;
+    }
+
+    /// Marks a held query as one to drop: its catalog was reset or replaced,
+    /// or its chat closed.
+    pub fn markHeldModelQueryStale(self: *Self) void {
+        if (self.held_model_query != null) self.held_model_query_stale = true;
+    }
+
+    pub fn heldModelQueryIsStale(self: *const Self) bool {
+        return self.held_model_query != null and self.held_model_query_stale;
+    }
+
+    pub fn holdsModelQuery(self: *const Self) bool {
+        return self.held_model_query != null;
+    }
+
+    /// The held query, which the caller then owns, or null.
+    pub fn takeHeldModelQuery(self: *Self) ?[]u8 {
+        const query = self.held_model_query orelse return null;
+        self.held_model_query = null;
+        self.held_model_query_stale = false;
+        return query;
+    }
+
     pub fn snapshotCachedModelIds(self: *Self, alloc: Allocator) !?std.ArrayList([]u8) {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.state != .ready or self.catalog.items.len == 0) return null;
@@ -1145,7 +1474,7 @@ pub const Runtime = struct {
 
     /// Credential origin for a cached model id, or null when unknown.
     pub fn originForModel(self: *Self, model: []const u8) ?ModelOrigin {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.state != .ready) return null;
@@ -1158,7 +1487,7 @@ pub const Runtime = struct {
     }
 
     pub fn metadataForModel(self: *Self, model: []const u8) ?model_capabilities.GatewayMetadata {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.state != .ready) return null;
@@ -1181,7 +1510,7 @@ pub const Runtime = struct {
     /// Point-in-time catalog state for the /trace report; the returned struct
     /// owns no memory and stays valid after the lock is released.
     pub fn snapshotForTrace(self: *Self) TraceSnapshot {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         const failure = self.outcome.last_failure;
@@ -1196,14 +1525,78 @@ pub const Runtime = struct {
         };
     }
 
+    /// Waits up to `bound_ms`, `launch_effort_catalog_wait_ms` for the app,
+    /// for the catalog, for a turn that checks a launch effort, and says
+    /// whether it is ready. It waits while a load is due or running; a
+    /// failed load that is not fetching again ends the wait at once.
+    pub fn waitForLaunchEffort(self: *Self, cancel_flag: *std.atomic.Value(bool), bound_ms: i64) model_capabilities.ResolveError!bool {
+        const started_ms = model_catalog.clockMs();
+        var began = false;
+        // It polls, as `resolveForRequest` does: the wait also ends on the
+        // turn's cancel flag, which nothing signals.
+        while (true) {
+            self.reapFetches();
+            self.mutex.lockUncancelable(io_mod.getIo());
+            const state = self.state;
+            const fetching = self.fetch_in_flight;
+            self.mutex.unlock(io_mod.getIo());
+            const waited_ms = model_catalog.clockMs() - started_ms;
+            const settled: ?[]const u8 = if (launchEffortWaitsLocked(state, fetching))
+                null
+            else if (state == .ready)
+                "ready"
+            else
+                "failed";
+            const too_slow: ?[]const u8 = if (waited_ms >= bound_ms) "too_slow" else null;
+            const outcome = settled orelse too_slow;
+            if (outcome) |name| {
+                debug_trace.logf("catalog", "launch effort catalog wait outcome={s} waited_ms={d}", .{ name, waited_ms });
+                return state == .ready;
+            }
+            if (!began) {
+                began = true;
+                debug_trace.logf("catalog", "launch effort catalog wait begin state={t}", .{state});
+            }
+            if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+            io_mod.sleep(std.time.ns_per_ms);
+        }
+    }
+
+    /// Whether a request's read of the catalog would wait for a fetch now
+    /// (`resolveForRequest`), so the turn can say it waits for the list.
+    pub fn fetchPending(self: *Self) bool {
+        self.reapFetches();
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        return fetchPendingLocked(self.state, self.fetch_in_flight);
+    }
+
+    fn fetchPendingLocked(state: ModelCacheState, fetch_in_flight: bool) bool {
+        return state == .loading or (state == .failed and fetch_in_flight);
+    }
+
+    /// Whether `waitForLaunchEffort` would wait for the catalog now: a load
+    /// is due or running. A request's read does not wait for a load that has
+    /// not started (`fetchPending`).
+    pub fn launchEffortWaitPending(self: *Self) bool {
+        self.reapFetches();
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        return launchEffortWaitsLocked(self.state, self.fetch_in_flight);
+    }
+
+    fn launchEffortWaitsLocked(state: ModelCacheState, fetch_in_flight: bool) bool {
+        return state == .idle or fetchPendingLocked(state, fetch_in_flight);
+    }
+
     pub fn resolveForRequest(
         self: *Self,
         model: []const u8,
         cancel_flag: *std.atomic.Value(bool),
     ) model_capabilities.ResolveError!model_capabilities.Capabilities {
-        var retry_wait_until_ms: ?i64 = null;
+        var wait_until_ms: ?i64 = null;
         while (true) {
-            self.finishThreadIfDone();
+            self.reapFetches();
             self.mutex.lockUncancelable(io_mod.getIo());
             const state = self.state;
             if (state == .ready) {
@@ -1222,50 +1615,44 @@ pub const Runtime = struct {
                 }
                 return model_capabilities.resolveCapabilities(model, metadata);
             }
-            // A request waits a moment for a failed catalog's retry, such as
-            // the one a submitted prompt starts, so a retry that lands quickly
-            // gives this request its limits. A slow retry never holds it.
-            const retry_in_flight = state == .failed and self.fetch_in_flight;
+            // A request waits a moment for a fetch in flight, the first load
+            // or a failed catalog's retry such as the one a submitted prompt
+            // starts, so a fetch that lands quickly gives this request its
+            // limits. A slow fetch, as on a slow link, never holds it longer.
+            const fetch_pending = fetchPendingLocked(state, self.fetch_in_flight);
             self.mutex.unlock(io_mod.getIo());
-            const wait_for_retry = retry_in_flight and wait: {
-                const now = model_catalog.clockMs();
-                const until = retry_wait_until_ms orelse now + failed_catalog_retry_wait_ms;
-                retry_wait_until_ms = until;
-                break :wait now < until;
-            };
-
-            switch (if (wait_for_retry) .loading else state) {
-                .loading => {
-                    if (cancel_flag.load(.seq_cst)) {
-                        debug_trace.logf(
-                            "gateway",
-                            "interactive model catalog lookup outcome=cancelled model={s}",
-                            .{model},
-                        );
-                        diagnostics.recordModelCatalogEvent(false, .lookup, "outcome=cancelled model={s}", .{model});
-                        return error.Cancelled;
-                    }
-                    io_mod.sleep(std.time.ns_per_ms);
-                },
-                .failed, .idle => {
+            if (fetch_pending) {
+                if (cancel_flag.load(.seq_cst)) {
                     debug_trace.logf(
                         "gateway",
-                        "interactive model catalog lookup outcome={s} model={s}",
-                        .{ if (state == .failed) "cache_failed" else "cache_unavailable", model },
+                        "interactive model catalog lookup outcome=cancelled model={s}",
+                        .{model},
                     );
-                    diagnostics.recordModelCatalogEvent(true, .lookup, "outcome={s} model={s}", .{
-                        if (state == .failed) "cache_failed" else "cache_unavailable",
-                        model,
-                    });
-                    return model_capabilities.capabilitiesForModel(model);
-                },
-                .ready => unreachable,
+                    diagnostics.recordModelCatalogEvent(false, .lookup, "outcome=cancelled model={s}", .{model});
+                    return error.Cancelled;
+                }
+                const now = model_catalog.clockMs();
+                const until = wait_until_ms orelse now + catalog_fetch_wait_ms;
+                wait_until_ms = until;
+                if (now < until) {
+                    io_mod.sleep(std.time.ns_per_ms);
+                    continue;
+                }
             }
+            const outcome: []const u8 = switch (state) {
+                .loading => "first_load_too_slow",
+                .failed => "cache_failed",
+                .idle => "cache_unavailable",
+                .ready => unreachable,
+            };
+            debug_trace.logf("gateway", "interactive model catalog lookup outcome={s} model={s}", .{ outcome, model });
+            diagnostics.recordModelCatalogEvent(true, .lookup, "outcome={s} model={s}", .{ outcome, model });
+            return model_capabilities.capabilitiesForModel(model);
         }
     }
 
     pub fn catalogModelCompletion(self: *Self, model: []const u8) ?[]const u8 {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.state != .ready) return null;
@@ -1277,7 +1664,7 @@ pub const Runtime = struct {
     /// Fills `out` with catalog ids that match `query`, ranked like the model
     /// menu, and returns how many it wrote. The ids borrow catalog storage.
     pub fn modelCompletions(self: *Self, query: []const u8, out: [][]const u8) usize {
-        self.finishThreadIfDone();
+        self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.state != .ready) return 0;
@@ -1295,19 +1682,44 @@ pub const Runtime = struct {
         return count;
     }
 
-    fn preloadThreadMain(
+    fn fetchTask(
         self: *Self,
+        fetch: *Fetch,
         provider: model_catalog.Provider,
         owned_access: OwnedCatalogAccess,
+        owned_sign_in: ?OwnedSignIn,
     ) void {
+        // Runs last, after the copies below are freed.
+        defer if (comptime @import("builtin").is_test) FetchesEnded.note();
+        defer fetch.done.store(true, .release);
         var access = owned_access;
         defer access.deinit(self.alloc);
+        var sign_in = owned_sign_in;
+        defer if (sign_in) |*value| value.deinit(self.alloc);
 
-        self.completeFetchMerged(model_catalog.fetchWithPublicFallback(provider, self.alloc, .{
-            .access = access.access,
+        var fetch_access = access.access;
+        var stored: ?CatalogSignIn = null;
+        defer if (stored) |*active| active.deinit();
+        if (sign_in) |value| {
+            if (fetch_access.authorizationCredential()) |current| {
+                if (fetch_access.credentialSource() == value.sign_in.source) {
+                    stored = .{ .alloc = self.alloc, .sign_in = value.sign_in };
+                    if (stored) |*active| {
+                        if (active.storedToken(current)) |token| {
+                            debug_trace.logf("catalog", "model catalog uses the stored credential reason=newer", .{});
+                            fetch_access = fetch_access.withCredential(token);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.completeFetchMerged(fetch.generation, &fetch.cancel, model_catalog.fetchWithPublicFallback(provider, self.alloc, .{
+            .access = fetch_access,
             .endpoint = self.models_path,
-            .cancel_flag = &self.cancel_requested,
+            .cancel_flag = &fetch.cancel,
             .view = .picker,
+            .renew_after_rejection = if (stored) |*active| active.hook() else null,
         }));
     }
 
@@ -1316,26 +1728,42 @@ pub const Runtime = struct {
     /// none holds catalog memory. A revalidation waits in `staged` for
     /// `pollLoadTransition`, because UI readers borrow entry ids across calls
     /// within one frame.
-    fn completeFetch(self: *Self, result: model_catalog.FetchResult) void {
+    fn completeFetch(self: *Self, generation: u64, result: model_catalog.FetchResult) void {
         var no_origins: std.ArrayList(?ModelOrigin) = .empty;
-        self.completeFetchWithOrigins(result, &no_origins, null);
+        self.completeFetchWithOrigins(generation, result, &no_origins, null);
     }
 
     /// `completeFetch` with the per-entry origins of a merged catalog, which
     /// install together with the catalog and are taken from `origins`.
     fn completeFetchWithOrigins(
         self: *Self,
+        generation: u64,
         result: model_catalog.FetchResult,
         origins: *std.ArrayList(?ModelOrigin),
         primary_failure: ?model_catalog.FailedOutcome,
     ) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
+        if (generation != self.fetch_generation) {
+            // A cancel retired this fetch: a reset, a provider change, an
+            // adopted catalog, or shutdown. The catalog it read is not the
+            // one readers now see.
+            debug_trace.logf("catalog", "model catalog dropped late fetch outcome={t}", .{std.meta.activeTag(result)});
+            switch (result) {
+                .loaded => |loaded| {
+                    var catalog = loaded.catalog;
+                    model_catalog.freeModelCatalog(self.alloc, &catalog);
+                },
+                .failed => {},
+            }
+            return;
+        }
         self.fetched_origins.deinit(self.alloc);
         self.fetched_origins = origins.*;
         origins.* = .empty;
         self.fetch_in_flight = false;
         self.completion_pending = true;
+        debug_trace.logf("catalog", "model catalog load end outcome={t} elapsed_ms={d}", .{ std.meta.activeTag(result), model_catalog.clockMs() - self.last_attempt_ms });
         switch (result) {
             .loaded => {
                 self.failure_streak = 0;
@@ -1388,6 +1816,7 @@ pub const Runtime = struct {
                     self.catalog = catalog;
                     replaceOriginsLocked(self, &self.fetched_origins);
                     self.outcome = .{ .loaded = loaded.provenance };
+                    token_pass_team.publishCatalog(self.catalog.items);
                 }
                 self.state = .ready;
                 return .{ .ready = .{
@@ -1414,16 +1843,17 @@ pub const Runtime = struct {
         origins: *std.ArrayList(?ModelOrigin),
         fallback_origin: ?ModelOrigin,
         skip_origin: ?ModelOrigin,
+        cancel_flag: *std.atomic.Value(bool),
     ) ?model_catalog.AccessMetadata {
         var first_access: ?model_catalog.AccessMetadata = null;
         fillOrigins(self.alloc, origins, catalog.items.len, fallback_origin) catch return first_access;
         for (self.owned_merge_sources) |*source| {
             if (source.origin == skip_origin) continue;
-            if (self.cancel_requested.load(.seq_cst)) return first_access;
+            if (cancel_flag.load(.seq_cst)) return first_access;
             const result = source.catalog.fetch(self.alloc, .{
                 .access = source.access.access,
                 .endpoint = self.models_path,
-                .cancel_flag = &self.cancel_requested,
+                .cancel_flag = cancel_flag,
                 .view = .picker,
             }) catch continue;
             switch (result) {
@@ -1455,7 +1885,12 @@ pub const Runtime = struct {
     /// published as loaded, keeping the primary failure as its fallback
     /// failure so the menu can still offer and switch to the catalogs that
     /// did answer.
-    fn completeFetchMerged(self: *Self, fetched: model_catalog.FetchResult) void {
+    fn completeFetchMerged(
+        self: *Self,
+        generation: u64,
+        cancel_flag: *std.atomic.Value(bool),
+        fetched: model_catalog.FetchResult,
+    ) void {
         var result = fetched;
         var origins: std.ArrayList(?ModelOrigin) = .empty;
         defer origins.deinit(self.alloc);
@@ -1466,11 +1901,11 @@ pub const Runtime = struct {
                     self.persistCatalogCache(loaded.catalog.items, loaded.provenance.access.source);
                 }
                 const fallback_origin = primaryOriginFromAccess(loaded.provenance.access);
-                _ = self.fetchMergeSourcesInto(&loaded.catalog, &origins, fallback_origin, null);
+                _ = self.fetchMergeSourcesInto(&loaded.catalog, &origins, fallback_origin, null, cancel_flag);
             },
             .failed => |failure| {
                 var catalog: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
-                const merged_access = self.fetchMergeSourcesInto(&catalog, &origins, null, null);
+                const merged_access = self.fetchMergeSourcesInto(&catalog, &origins, null, null, cancel_flag);
                 if (catalog.items.len > 0) {
                     primary_failure = failure;
                     result = .{ .loaded = .{
@@ -1486,7 +1921,7 @@ pub const Runtime = struct {
                 }
             },
         }
-        self.completeFetchWithOrigins(result, &origins, primary_failure);
+        self.completeFetchWithOrigins(generation, result, &origins, primary_failure);
     }
 
     fn discardStagedLocked(self: *Self) void {
@@ -1503,42 +1938,69 @@ pub const Runtime = struct {
         }
     }
 
-    fn cancelAndJoin(self: *Self) void {
-        self.cancel_requested.store(true, .seq_cst);
-        // The worker thread can join through `finishThreadIfDone`, so the
-        // handle changes hands only under the mutex.
+    /// Asks the running fetch to stop and returns at once, so the input loop
+    /// never waits for it (R2.1). A new generation starts, so whatever the
+    /// fetch read is dropped when it ends (`completeFetch`), and the fetch
+    /// waits on `retired_fetches` until `reapFetches` frees it.
+    fn retireFetch(self: *Self) void {
         self.mutex.lockUncancelable(io_mod.getIo());
-        const thread = self.thread;
-        self.thread = null;
-        self.mutex.unlock(io_mod.getIo());
-        if (thread) |handle| handle.join();
+        defer self.mutex.unlock(io_mod.getIo());
+        self.fetch_generation +%= 1;
+        self.fetch_in_flight = false;
+        const fetch = self.fetch orelse return;
+        self.fetch = null;
+        fetch.cancel.store(true, .seq_cst);
+        fetch.next = self.retired_fetches;
+        self.retired_fetches = fetch;
     }
 
-    fn finishThreadIfDone(self: *Self) void {
+    /// Frees each fetch that ended: the running one once it published its
+    /// result, and each retired one. Their awaits find them done. Any thread
+    /// that reads the cache may call it.
+    fn reapFetches(self: *Self) void {
+        var ended: ?*Fetch = null;
         self.mutex.lockUncancelable(io_mod.getIo());
-        const should_join = !self.fetch_in_flight and self.thread != null;
-        const thread = if (should_join) self.thread.? else null;
-        if (should_join) self.thread = null;
-        self.mutex.unlock(io_mod.getIo());
-        if (thread) |handle| {
-            handle.join();
-            self.mutex.lockUncancelable(io_mod.getIo());
+        if (self.fetch) |fetch| if (fetch.done.load(.acquire)) {
+            self.fetch = null;
+            fetch.next = ended;
+            ended = fetch;
             self.completion_pending = true;
-            self.mutex.unlock(io_mod.getIo());
+        };
+        var link = &self.retired_fetches;
+        while (link.*) |fetch| {
+            if (!fetch.done.load(.acquire)) {
+                link = &fetch.next;
+                continue;
+            }
+            link.* = fetch.next;
+            fetch.next = ended;
+            ended = fetch;
+        }
+        self.mutex.unlock(io_mod.getIo());
+        while (ended) |fetch| {
+            ended = fetch.next;
+            const finished_wait = input_loop_guard.beginFinishedWait(true);
+            fetch.future.await(io_mod.getIo());
+            finished_wait.end();
+            Fetch.alloc.destroy(fetch);
         }
     }
 
-    fn refreshMenuLocked(self: *Self, menu: *ModelMenu) !void {
+    fn refreshMenuLocked(self: *Self, menu: *ModelMenu, query: []const u8) !void {
         if (!menu.active) return;
         switch (self.state) {
             .idle, .loading => {
                 if (self.cache_seeded and self.catalog.items.len > 0) {
-                    try hydrateMenuSnapshot(
+                    try hydrateMenuSnapshotWithOrigins(
                         self.alloc,
                         menu,
+                        query,
                         self.catalog.items,
                         self.origins.items,
                         self.primaryOriginLocked(),
+                        self.token_pass.hasPass(),
+                        self.shows_display_names,
+                        self.catalog_provider,
                     );
                 } else {
                     menu.clearSnapshot(self.alloc);
@@ -1550,12 +2012,16 @@ pub const Runtime = struct {
                 // A retry runs behind the failed state; the picker shows it.
                 menu.load_state = if (self.fetch_in_flight) .loading else .failed;
             },
-            .ready => try hydrateMenuSnapshot(
+            .ready => try hydrateMenuSnapshotWithOrigins(
                 self.alloc,
                 menu,
+                query,
                 self.catalog.items,
                 self.origins.items,
                 self.primaryOriginLocked(),
+                self.token_pass.hasPass(),
+                self.shows_display_names,
+                self.catalog_provider,
             ),
         }
         menu.catalog_state = modelMenuCatalogState(self.outcome, self.from_profile_settings);
@@ -1652,12 +2118,63 @@ fn modelMenuCatalogState(outcome: CatalogOutcome, from_profile_settings: bool) M
     };
 }
 
+fn appendMenuItem(
+    alloc: Allocator,
+    items: *std.ArrayList(ModelMenuItem),
+    entry: model_catalog.ModelCatalogEntry,
+    origin: ?ModelOrigin,
+    provider: model_provider.ProviderId,
+) !void {
+    const id = try alloc.dupe(u8, entry.id);
+    errdefer alloc.free(id);
+    const name = if (entry.name) |raw_name| blk: {
+        var encoded = try text_utils.encodeTerminalSafeInline(alloc, raw_name, 512);
+        defer encoded.deinit(alloc);
+        if (encoded.bytes.len == 0) break :blk null;
+        break :blk try alloc.dupe(u8, encoded.bytes);
+    } else null;
+    errdefer if (name) |value| alloc.free(value);
+    const item: ModelMenuItem = .{
+        .id = id,
+        .name = name,
+        .provider = modelProvider(id),
+        .capabilities = model_capabilities.withUltrafastRule(
+            model_capabilities.resolveCapabilities(id, model_catalog_metadata.fromCatalogEntry(entry)),
+            provider,
+            id,
+        ),
+        .origin = origin,
+        .token_pass = entry.token_pass,
+    };
+    try items.append(alloc, item);
+}
+
+/// Fills `menu` from `catalog`, in catalog order. With `token_pass_first`,
+/// for a team that has Token Pass, the models the catalog marks as paid by
+/// its Token Pass lead the list, in catalog order. A model that Fast mode on
+/// another listed model runs gets no row; see `model_catalog.foldsIntoFastMode`.
 fn hydrateMenuSnapshot(
     alloc: Allocator,
     menu: *ModelMenu,
+    query: []const u8,
+    catalog: []const model_catalog.ModelCatalogEntry,
+    token_pass_first: bool,
+    shows_display_names: bool,
+    provider: model_provider.ProviderId,
+) !void {
+    return hydrateMenuSnapshotWithOrigins(alloc, menu, query, catalog, &.{}, null, token_pass_first, shows_display_names, provider);
+}
+
+fn hydrateMenuSnapshotWithOrigins(
+    alloc: Allocator,
+    menu: *ModelMenu,
+    query: []const u8,
     catalog: []const model_catalog.ModelCatalogEntry,
     origins: []const ?ModelOrigin,
     fallback_origin: ?ModelOrigin,
+    token_pass_first: bool,
+    shows_display_names: bool,
+    provider: model_provider.ProviderId,
 ) !void {
     var items: std.ArrayList(ModelMenuItem) = .empty;
     errdefer {
@@ -1666,24 +2183,18 @@ fn hydrateMenuSnapshot(
     }
     try items.ensureTotalCapacity(alloc, catalog.len);
 
+    if (token_pass_first) {
+        for (catalog, 0..) |entry, i| {
+            const origin = if (i < origins.len) origins[i] else fallback_origin;
+            if (entry.token_pass and !model_catalog.foldsIntoFastMode(entry, catalog)) try appendMenuItem(alloc, &items, entry, origin, provider);
+        }
+    }
     for (catalog, 0..) |entry, i| {
-        const item = item: {
-            const id = try alloc.dupe(u8, entry.id);
-            errdefer alloc.free(id);
-            break :item ModelMenuItem{
-                .id = id,
-                .provider = modelProvider(id),
-                .capabilities = model_capabilities.resolveCapabilities(
-                    id,
-                    model_catalog_metadata.fromCatalogEntry(entry),
-                ),
-                .origin = if (i < origins.len) origins[i] else fallback_origin,
-            };
-        };
-        items.append(alloc, item) catch |err| {
-            item.deinit(alloc);
-            return err;
-        };
+        if (token_pass_first and entry.token_pass) continue;
+        // Fast mode on the base model's row already selects this model.
+        if (model_catalog.foldsIntoFastMode(entry, catalog)) continue;
+        const origin = if (i < origins.len) origins[i] else fallback_origin;
+        try appendMenuItem(alloc, &items, entry, origin, provider);
     }
 
     // A revalidated catalog replaces rows under an open menu; keep the
@@ -1694,9 +2205,9 @@ fn hydrateMenuSnapshot(
     else
         .all;
     const selected_index = if (!previous_ready) 0 else selected: {
-        const previous = menu.itemAt(menu.selected_index) orelse break :selected 0;
-        if (modelMenuDisplayIndex(items.items, filter, menu.query(), previous.id)) |index| break :selected index;
-        const match_count = modelMenuFilteredItemCount(items.items, filter, menu.query());
+        const previous = menu.itemAt(query, menu.selected_index) orelse break :selected 0;
+        if (modelMenuDisplayIndex(items.items, filter, query, shows_display_names, previous.id)) |index| break :selected index;
+        const match_count = modelMenuFilteredItemCount(items.items, filter, query, shows_display_names);
         break :selected @min(menu.selected_index, match_count -| 1);
     };
     // Shift the window with the selection so its row stays put on screen.
@@ -1707,11 +2218,11 @@ fn hydrateMenuSnapshot(
 
     menu.clearSnapshot(alloc);
     menu.items = items;
+    menu.shows_display_names = shows_display_names;
     menu.load_state = .ready;
     menu.provider_index = @backingInt(filter);
     menu.selected_index = selected_index;
     menu.window_start = window_start;
-    menu.refreshCustomRow(alloc);
 }
 
 fn primaryOriginFromAccess(access: model_catalog.AccessMetadata) ?ModelOrigin {
@@ -1807,7 +2318,7 @@ fn waitForFetchToSettle(runtime: *Runtime) !void {
 /// tick crosses, so a staged revalidation lands too.
 fn waitForWarmup(runtime: *Runtime) !void {
     try waitForFetchToSettle(runtime);
-    _ = try runtime.pollLoadTransition();
+    _ = try runtime.pollLoadTransition("");
     try std.testing.expect(!runtime.isLoading());
     try std.testing.expect(!runtime.isFailed());
 }
@@ -1917,8 +2428,11 @@ const StaleCatalog = struct {
         const self: *StaleCatalog = @ptrCast(@alignCast(raw.?));
         const cancel_flag = input.cancel_flag orelse return .{ .failure = .{ .category = .runtime } };
         self.started.store(true, .seq_cst);
-        while (!cancel_flag.load(.seq_cst)) io_mod.sleep(std.time.ns_per_ms);
-        self.observed_cancel.store(true, .seq_cst);
+        // Bounded, so a load that is never cancelled fails its test instead
+        // of hanging it.
+        const deadline_ms = io_mod.awakeMilliTimestamp() + 5_000;
+        while (!cancel_flag.load(.seq_cst) and io_mod.awakeMilliTimestamp() < deadline_ms) io_mod.sleep(std.time.ns_per_ms);
+        self.observed_cancel.store(cancel_flag.load(.seq_cst), .seq_cst);
         return .{ .catalog = try testCatalog(alloc, "public/stale") };
     }
 
@@ -1948,7 +2462,6 @@ test "model cache repeated merge sources preserve in-flight warmup and changed s
     try runtime.setMergeSources(&sources);
     try std.testing.expect(stalled.observed_cancel.load(.seq_cst));
     try std.testing.expectEqual(ModelCacheState.idle, runtime.state);
-    try std.testing.expect(!runtime.cancel_requested.load(.seq_cst));
     try std.testing.expect(runtime.owned_merge_sources[0].access.access.authenticated.authority == .explicit);
     var primary = StaticCatalog{ .ids = &.{"primary/model"} };
     runtime.startWarmup(primary.provider(), .{ .public_only = .no_credential }, .activity);
@@ -1962,6 +2475,35 @@ test "model cache repeated merge sources preserve in-flight warmup and changed s
     try std.testing.expectEqualStrings("key-two", runtime.owned_merge_sources[0].access.access.authenticated.credential);
 }
 
+test "a held model query keeps the newest one and goes stale when its catalog resets" {
+    var runtime = Runtime.init(std.testing.allocator, "/v1/models");
+    defer runtime.deinit();
+    try std.testing.expect(!runtime.holdsModelQuery());
+    try runtime.holdModelQuery("carbon");
+    try runtime.holdModelQuery("neon");
+    try std.testing.expect(!runtime.heldModelQueryIsStale());
+    const taken = runtime.takeHeldModelQuery().?;
+    defer std.testing.allocator.free(taken);
+    try std.testing.expectEqualStrings("neon", taken);
+    try std.testing.expect(runtime.takeHeldModelQuery() == null);
+
+    // A provider change, a new credential, and a chat change each leave the
+    // query stale; a newer query is not.
+    try runtime.holdModelQuery("carbon");
+    runtime.resetForProviderChange();
+    try std.testing.expect(runtime.heldModelQueryIsStale());
+    try runtime.holdModelQuery("hydrogen");
+    try std.testing.expect(!runtime.heldModelQueryIsStale());
+    runtime.reset();
+    try std.testing.expect(runtime.heldModelQueryIsStale());
+    runtime.dropHeldModelQuery("model_chosen");
+    try std.testing.expect(!runtime.holdsModelQuery());
+    runtime.markHeldModelQueryStale();
+    try std.testing.expect(!runtime.heldModelQueryIsStale());
+
+    // deinit frees a query still held.
+    try runtime.holdModelQuery("hydrogen");
+}
 test "model cache expires successful catalogs only when the provider requests refresh" {
     for ([_]bool{ false, true }) |expires| {
         var runtime = Runtime.init(std.testing.allocator, "/v1/models");
@@ -1978,7 +2520,7 @@ test "model cache expires successful catalogs only when the provider requests re
         try std.testing.expectEqual(@as(usize, if (expires) 2 else 1), source.calls);
         // The refreshed catalog lands at the owner's publication boundary.
         try std.testing.expectEqualStrings("first", runtime.catalog.items[0].id);
-        _ = try runtime.pollLoadTransition();
+        _ = try runtime.pollLoadTransition("");
         try std.testing.expectEqualStrings(if (expires) "new-release" else "first", runtime.catalog.items[0].id);
     }
 }
@@ -2027,7 +2569,7 @@ test "cooperative model cache retries a ready catalog after a retryable fallback
 
     var provider = AuthChangeCatalog{ .model_id = "public/refreshed" };
     runtime.loadCooperative(provider.provider(), .{ .public_only = .no_credential });
-    try std.testing.expect(try runtime.pollLoadTransition());
+    try std.testing.expect(try runtime.pollLoadTransition(""));
 
     try std.testing.expectEqual(@as(usize, 1), provider.calls);
     try std.testing.expect(runtime.outcome.last_failure == null);
@@ -2078,6 +2620,132 @@ const GatedCatalog = struct {
     }
 };
 
+/// Tests only: counts the fetch tasks that ended, after each one's `done`.
+const FetchesEnded = struct {
+    var count: std.atomic.Value(u32) = .init(0);
+
+    fn note() void {
+        _ = count.fetchAdd(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &count.raw, std.math.maxInt(u32));
+    }
+
+    /// Returns once `target` fetches ended in all, or after 5 s.
+    fn waitFor(target: u32) !void {
+        const io = io_mod.getIo();
+        const until = io_mod.awakeMilliTimestamp() + 5_000;
+        while (true) {
+            const now = count.load(.seq_cst);
+            if (now >= target) return;
+            const left_ms = until - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) return error.TestFetchNeverEnded;
+            io.futexWaitTimeout(u32, &count.raw, now, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks again either way.
+                error.Canceled => {},
+            };
+        }
+    }
+};
+
+/// Answers only once released, however the fetch is cancelled, as an
+/// endpoint that stalls does.
+const HeldCatalog = struct {
+    model_id: []const u8,
+    calls: std.atomic.Value(usize) = .init(0),
+    released: std.atomic.Value(bool) = .init(false),
+
+    fn fetch(raw: ?*anyopaque, alloc: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+        const self: *HeldCatalog = @ptrCast(@alignCast(raw.?));
+        _ = self.calls.fetchAdd(1, .seq_cst);
+        // A failed yield only spins once more.
+        while (!self.released.load(.seq_cst)) std.Thread.yield() catch {};
+        return .{ .catalog = try testCatalog(alloc, self.model_id) };
+    }
+
+    fn provider(self: *HeldCatalog) model_catalog.Provider {
+        return .{ .context = self, .fetch_fn = fetch };
+    }
+
+    fn waitCalled(self: *HeldCatalog) void {
+        // A failed yield only spins once more.
+        while (self.calls.load(.seq_cst) == 0) std.Thread.yield() catch {};
+    }
+
+    /// Releases the fetch after `give_up_ms`, or once `stop` is set, so a
+    /// build whose cancel waits for the fetch returns, late. For a thread of
+    /// its own.
+    fn releaseLater(self: *HeldCatalog, stop: *const std.atomic.Value(bool), give_up_ms: i64) void {
+        const deadline_ms = io_mod.awakeMilliTimestamp() + give_up_ms;
+        // A failed yield only spins once more.
+        while (!stop.load(.seq_cst) and io_mod.awakeMilliTimestamp() < deadline_ms) std.Thread.yield() catch {};
+        self.released.store(true, .seq_cst);
+    }
+};
+
+test "model cache: a provider change on the input loop retires a held catalog fetch without waiting for it" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const public: credentials.CatalogAccess = .{ .public_only = .no_credential };
+    var runtime = Runtime.init(std.testing.allocator, "/v1/models");
+    defer runtime.deinit();
+    var held = HeldCatalog{ .model_id = "old" };
+    var stop = std.atomic.Value(bool).init(false);
+    const releaser = try std.Thread.spawn(.{}, HeldCatalog.releaseLater, .{ &held, &stop, 2_000 });
+    defer releaser.join();
+    defer stop.store(true, .seq_cst);
+
+    runtime.startWarmup(held.provider(), public, .activity);
+    held.waitCalled();
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    runtime.resetForProviderChange();
+    input_loop_guard.leave();
+    try std.testing.expect(!held.released.load(.seq_cst));
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(!fetchInFlight(&runtime));
+    try std.testing.expect(!runtime.isLoading());
+}
+
+test "model cache: a catalog fetch that ends after a cancel never lands in the newer catalog" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const public: credentials.CatalogAccess = .{ .public_only = .no_credential };
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    var held = HeldCatalog{ .model_id = "old" };
+    var stop = std.atomic.Value(bool).init(false);
+    const releaser = try std.Thread.spawn(.{}, HeldCatalog.releaseLater, .{ &held, &stop, 2_000 });
+    defer releaser.join();
+    defer stop.store(true, .seq_cst);
+    const ended_before = FetchesEnded.count.load(.seq_cst);
+
+    runtime.startWarmup(held.provider(), public, .activity);
+    held.waitCalled();
+    // Team preparation hands over a catalog it already fetched.
+    var newer = try testCatalog(alloc, "new");
+    defer model_catalog.freeModelCatalog(alloc, &newer);
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    runtime.adoptOwnedCatalog(public, &newer, false, .gateway);
+    input_loop_guard.leave();
+    try std.testing.expect(!held.released.load(.seq_cst));
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+
+    // The old fetch ends with its catalog; the loop frees it and keeps the
+    // newer one.
+    stop.store(true, .seq_cst);
+    try FetchesEnded.waitFor(ended_before + 1);
+    input_loop_guard.enter();
+    const loading = runtime.isLoading();
+    const transitioned = runtime.pollLoadTransition("");
+    input_loop_guard.leave();
+    try std.testing.expect(!loading);
+    _ = try transitioned;
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(runtime.retired_fetches == null);
+    try std.testing.expect(runtime.isReady());
+    try std.testing.expectEqual(@as(usize, 1), runtime.catalog.items.len);
+    try std.testing.expectEqualStrings("new", runtime.catalog.items[0].id);
+}
+
 test "model cache serves the cached catalog while it revalidates and adopts the refresh at the next poll" {
     const public: credentials.CatalogAccess = .{ .public_only = .no_credential };
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
@@ -2110,7 +2778,7 @@ test "model cache serves the cached catalog while it revalidates and adopts the 
     // Ids borrowed before the fetch finished stay valid until the owner polls.
     try std.testing.expectEqualStrings("first", completions[0]);
     try std.testing.expectEqualStrings("first", runtime.catalogModelCompletion("first").?);
-    try std.testing.expect(try runtime.pollLoadTransition());
+    try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqualStrings("second", runtime.catalogModelCompletion("second").?);
     try std.testing.expect(runtime.catalogModelCompletion("first") == null);
 }
@@ -2167,7 +2835,7 @@ test "model cache retries a failed catalog behind the failed state so requests w
     var source = GatedCatalog{ .fail = true };
     runtime.startWarmup(source.provider(), public, .activity);
     try waitForFetchToSettle(&runtime);
-    _ = try runtime.pollLoadTransition();
+    _ = try runtime.pollLoadTransition("");
     try std.testing.expect(runtime.isFailed());
 
     source.fail = false;
@@ -2176,7 +2844,7 @@ test "model cache retries a failed catalog behind the failed state so requests w
     runtime.startWarmup(source.provider(), public, .activity);
     try std.testing.expect(fetchInFlight(&runtime));
     try std.testing.expect(runtime.isFailed());
-    try std.testing.expect(!runtime.isLoading());
+    try std.testing.expect(runtime.isLoading());
 
     // A set cancel flag fails any wait at once, so the error proves the
     // request waits on the retry.
@@ -2186,7 +2854,7 @@ test "model cache retries a failed catalog behind the failed state so requests w
     var live = std.atomic.Value(bool).init(false);
     const started_ms = model_catalog.clockMs();
     const unresolved = try runtime.resolveForRequest("first", &live);
-    try std.testing.expect(model_catalog.clockMs() - started_ms >= failed_catalog_retry_wait_ms);
+    try std.testing.expect(model_catalog.clockMs() - started_ms >= catalog_fetch_wait_ms);
     try std.testing.expectEqual(@as(?u32, null), unresolved.max_output_tokens);
     try std.testing.expect(fetchInFlight(&runtime));
     try runtime.openMenu();
@@ -2194,10 +2862,109 @@ test "model cache retries a failed catalog behind the failed state so requests w
 
     source.open.store(true, .seq_cst);
     try waitForFetchToSettle(&runtime);
-    try std.testing.expect(try runtime.pollLoadTransition());
+    try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
     try std.testing.expectEqualStrings("first", runtime.catalogModelCompletion("first").?);
     try std.testing.expectEqual(@as(u32, 0), runtime.failure_streak);
+}
+
+test "a slow first catalog load holds a request only for the bound, then the catalog lands for later requests" {
+    const public: credentials.CatalogAccess = .{ .public_only = .no_credential };
+    var runtime = Runtime.init(std.testing.allocator, "/v1/models");
+    defer runtime.deinit();
+    var source = GatedCatalog{};
+    source.open.store(false, .seq_cst);
+    runtime.startWarmup(source.provider(), public, .activity);
+    try std.testing.expectEqual(ModelCacheState.loading, runtime.state);
+
+    // A set cancel flag fails any wait at once, so the error proves the
+    // request waits on the first load.
+    var cancelled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, runtime.resolveForRequest("first", &cancelled));
+    // On a slow link the first load can take longer than the turn should
+    // wait; the request goes with fx's own limits after the bound.
+    var live = std.atomic.Value(bool).init(false);
+    const started_ms = model_catalog.clockMs();
+    const unresolved = try runtime.resolveForRequest("first", &live);
+    const waited_ms = model_catalog.clockMs() - started_ms;
+    try std.testing.expect(waited_ms >= catalog_fetch_wait_ms);
+    try std.testing.expect(waited_ms < 10 * catalog_fetch_wait_ms);
+    try std.testing.expect(!unresolved.catalog_listed);
+    try std.testing.expect(fetchInFlight(&runtime));
+    try std.testing.expect(runtime.isLoading());
+
+    source.open.store(true, .seq_cst);
+    try waitForFetchToSettle(&runtime);
+    _ = try runtime.pollLoadTransition("");
+    try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
+    const resolved = try runtime.resolveForRequest("first", &live);
+    try std.testing.expect(resolved.catalog_listed);
+}
+
+test "model catalog loading follows each fetch: first load, failed retry, and background refresh" {
+    const public: credentials.CatalogAccess = .{ .public_only = .no_credential };
+    var runtime = Runtime.init(std.testing.allocator, "/v1/models");
+    defer runtime.deinit();
+    var source = GatedCatalog{ .fail = true };
+
+    // The first load is loading while it runs, then fails with no retry in flight.
+    source.open.store(false, .seq_cst);
+    runtime.startWarmup(source.provider(), public, .activity);
+    try std.testing.expectEqual(ModelCacheState.loading, runtime.state);
+    try std.testing.expect(runtime.isLoading());
+    try std.testing.expect(!runtime.isFailed());
+    source.open.store(true, .seq_cst);
+    try waitForFetchToSettle(&runtime);
+    _ = try runtime.pollLoadTransition("");
+    try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
+    try std.testing.expect(!runtime.isLoading());
+    try std.testing.expect(runtime.isFailed());
+
+    // A retry from failed keeps the failed state, so requests keep their bounded
+    // wait, and the picker shows loading while it runs. The retry fails again.
+    source.open.store(false, .seq_cst);
+    runtime.retry_not_before_ms = model_catalog.clockMs();
+    runtime.startWarmup(source.provider(), public, .activity);
+    try std.testing.expect(fetchInFlight(&runtime));
+    try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
+    try std.testing.expect(runtime.isLoading());
+    try std.testing.expect(runtime.isFailed());
+    source.open.store(true, .seq_cst);
+    try waitForFetchToSettle(&runtime);
+    _ = try runtime.pollLoadTransition("");
+    try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
+    try std.testing.expect(!runtime.isLoading());
+    try std.testing.expect(runtime.isFailed());
+    try std.testing.expectEqual(@as(u32, 2), runtime.failure_streak);
+
+    // The next retry succeeds: the catalog lands and the picker stops loading.
+    source.fail = false;
+    source.open.store(false, .seq_cst);
+    runtime.retry_not_before_ms = model_catalog.clockMs();
+    runtime.startWarmup(source.provider(), public, .activity);
+    try std.testing.expect(runtime.isLoading());
+    source.open.store(true, .seq_cst);
+    try waitForFetchToSettle(&runtime);
+    try std.testing.expect(try runtime.pollLoadTransition(""));
+    try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
+    try std.testing.expect(!runtime.isLoading());
+    try std.testing.expect(!runtime.isFailed());
+    try std.testing.expectEqualStrings("first", runtime.catalogModelCompletion("first").?);
+
+    // A background refresh of the ready catalog is not loading: the loaded models
+    // stay on screen until the refresh lands.
+    source.model_id = "second";
+    source.open.store(false, .seq_cst);
+    runtime.last_attempt_ms -= picker_revalidate_floor_ms;
+    runtime.startWarmup(source.provider(), public, .picker_open);
+    try std.testing.expect(fetchInFlight(&runtime));
+    try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
+    try std.testing.expect(!runtime.isLoading());
+    try std.testing.expectEqualStrings("first", runtime.catalogModelCompletion("first").?);
+    source.open.store(true, .seq_cst);
+    try waitForFetchToSettle(&runtime);
+    try std.testing.expect(try runtime.pollLoadTransition(""));
+    try std.testing.expectEqualStrings("second", runtime.catalogModelCompletion("second").?);
 }
 
 test "model catalog failures back off every trigger until a success or access change" {
@@ -2280,17 +3047,17 @@ test "open model menu keeps its provider tab and selection when a revalidated ca
     try runtime.openMenu();
     runtime.menu.provider_index = @backingInt(ModelProviderFilter.openai);
     runtime.menu.selected_index = 1;
-    try std.testing.expectEqualStrings("openai/b", runtime.menu.itemAt(runtime.menu.selected_index).?.id);
+    try std.testing.expectEqualStrings("openai/b", runtime.menu.itemAt("", runtime.menu.selected_index).?.id);
 
     runtime.staged = .{ .loaded = .{
         .catalog = try testCatalogIds(alloc, &.{ "xai/new", "openai/new", "openai/a", "openai/b", "anthropic/c" }),
         .provenance = .{ .access = access },
     } };
     runtime.completion_pending = true;
-    try std.testing.expect(try runtime.pollLoadTransition());
+    try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqual(ModelProviderFilter.openai, runtime.menu.providerFilter());
     try std.testing.expectEqual(@as(usize, 2), runtime.menu.selected_index);
-    try std.testing.expectEqualStrings("openai/b", runtime.menu.itemAt(runtime.menu.selected_index).?.id);
+    try std.testing.expectEqualStrings("openai/b", runtime.menu.itemAt("", runtime.menu.selected_index).?.id);
     try std.testing.expectEqual(@as(usize, 1), runtime.menu.window_start);
 
     // A removed selection and provider fall back to the same position in All.
@@ -2299,10 +3066,104 @@ test "open model menu keeps its provider tab and selection when a revalidated ca
         .provenance = .{ .access = access },
     } };
     runtime.completion_pending = true;
-    try std.testing.expect(try runtime.pollLoadTransition());
+    try std.testing.expect(try runtime.pollLoadTransition(""));
     try std.testing.expectEqual(ModelProviderFilter.all, runtime.menu.providerFilter());
-    try std.testing.expectEqualStrings("anthropic/c", runtime.menu.itemAt(runtime.menu.selected_index).?.id);
+    try std.testing.expectEqualStrings("anthropic/c", runtime.menu.itemAt("", runtime.menu.selected_index).?.id);
     try std.testing.expectEqual(@as(usize, 0), runtime.menu.window_start);
+}
+
+/// Lists `private/model` only for `accepted`, and `public/model` without a
+/// token. When `rotate_to` is set, the first authenticated fetch finds the
+/// login renewed by another fx process: the store gets that token, and the
+/// provider rejects the one sent.
+const SharedLoginCatalog = struct {
+    home: *stored_login_testing.StoredLoginHome,
+    accepted: []const u8,
+    rotate_to: ?[]const u8 = null,
+    sent: [3][32]u8 = undefined,
+    sent_len: [3]usize = .{ 0, 0, 0 },
+    calls: usize = 0,
+
+    fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+        const self: *SharedLoginCatalog = @ptrCast(@alignCast(raw.?));
+        const token = input.access.authorizationCredential() orelse "";
+        std.debug.assert(self.calls < self.sent.len and token.len <= self.sent[0].len);
+        @memcpy(self.sent[self.calls][0..token.len], token);
+        self.sent_len[self.calls] = token.len;
+        self.calls += 1;
+        if (token.len == 0) return .{ .catalog = try testCatalog(alloc, "public/model") };
+        if (self.calls == 1) if (self.rotate_to) |rotated| self.home.store(rotated, "team-a", stored_login_testing.far_future_ms) catch unreachable;
+        if (std.mem.eql(u8, token, self.accepted)) return .{ .catalog = try testCatalog(alloc, "private/model") };
+        return .{ .failure = model_catalog.failureForHttpStatus(.unauthorized) };
+    }
+
+    fn provider(self: *SharedLoginCatalog) model_catalog.Provider {
+        return .{ .context = self, .fetch_fn = fetch };
+    }
+
+    fn sentToken(self: *const SharedLoginCatalog, index: usize) []const u8 {
+        return self.sent[index][0..self.sent_len[index]];
+    }
+};
+
+test "model cache fetches with the stored token of a shared sign-in and never refreshes it" {
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    const access = credentials.catalogAccessForCredential(.fx_login, "launch-token", "team-a");
+    const sign_in: auth_runtime.SharedSignIn = .{ .source = .fx_login, .team = "team-a" };
+
+    // Another fx process refreshed the login after this one read it.
+    {
+        try home.store("other-fx-token", "team-a", stored_login_testing.far_future_ms);
+        var runtime = Runtime.init(alloc, "/v1/models");
+        defer runtime.deinit();
+        var catalog = SharedLoginCatalog{ .home = &home, .accepted = "other-fx-token" };
+        runtime.startWarmupWithSharedSignIn(catalog.provider(), access, .activity, sign_in);
+        try waitForWarmup(&runtime);
+        try std.testing.expectEqual(@as(usize, 1), catalog.calls);
+        try std.testing.expectEqualStrings("other-fx-token", catalog.sentToken(0));
+        try std.testing.expect(!runtime.outcome.loaded.?.anonymous_fallback_used);
+    }
+    // ...or between the read and the fetch: one more fetch with its token.
+    {
+        try home.store("read-token", "team-a", stored_login_testing.far_future_ms);
+        var runtime = Runtime.init(alloc, "/v1/models");
+        defer runtime.deinit();
+        var catalog = SharedLoginCatalog{ .home = &home, .accepted = "rotated-token", .rotate_to = "rotated-token" };
+        runtime.startWarmupWithSharedSignIn(catalog.provider(), access, .activity, sign_in);
+        try waitForWarmup(&runtime);
+        try std.testing.expectEqual(@as(usize, 2), catalog.calls);
+        try std.testing.expectEqualStrings("read-token", catalog.sentToken(0));
+        try std.testing.expectEqualStrings("rotated-token", catalog.sentToken(1));
+        try std.testing.expect(!runtime.outcome.loaded.?.anonymous_fallback_used);
+    }
+    // The store still holds the rejected token: the public list, with no
+    // refresh and no second authenticated fetch.
+    {
+        try home.store("revoked-token", "team-a", stored_login_testing.far_future_ms);
+        var runtime = Runtime.init(alloc, "/v1/models");
+        defer runtime.deinit();
+        var catalog = SharedLoginCatalog{ .home = &home, .accepted = "never" };
+        runtime.startWarmupWithSharedSignIn(catalog.provider(), access, .activity, sign_in);
+        try waitForWarmup(&runtime);
+        try std.testing.expectEqual(@as(usize, 2), catalog.calls);
+        try std.testing.expectEqualStrings("revoked-token", catalog.sentToken(0));
+        try std.testing.expectEqualStrings("", catalog.sentToken(1));
+        try std.testing.expect(runtime.outcome.loaded.?.anonymous_fallback_used);
+    }
+    // Another team's stored login is never sent.
+    {
+        try home.store("team-b-token", "team-b", stored_login_testing.far_future_ms);
+        var runtime = Runtime.init(alloc, "/v1/models");
+        defer runtime.deinit();
+        var catalog = SharedLoginCatalog{ .home = &home, .accepted = "launch-token" };
+        runtime.startWarmupWithSharedSignIn(catalog.provider(), access, .activity, sign_in);
+        try waitForWarmup(&runtime);
+        try std.testing.expectEqual(@as(usize, 1), catalog.calls);
+        try std.testing.expectEqualStrings("launch-token", catalog.sentToken(0));
+    }
 }
 
 test "model cache projects anonymous fallback provenance for 401 and 403" {
@@ -2506,12 +3367,16 @@ test "model cache auth change prevents a stale load from replacing the newer cat
     }
     try std.testing.expect(stale.started.load(.seq_cst));
 
+    const ended_before = FetchesEnded.count.load(.seq_cst);
     runtime.reset();
-    try std.testing.expect(stale.observed_cancel.load(.seq_cst));
 
     var current = RefreshCatalog{ .fallback_model = "private/current" };
     runtime.startWarmup(current.provider(), authenticatedCatalogAccess("current-key", "team_current"), .activity);
     try waitForWarmup(&runtime);
+    // The stale load ends after the reset returned; its catalog is dropped.
+    try FetchesEnded.waitFor(ended_before + 2);
+    _ = try runtime.pollLoadTransition("");
+    try std.testing.expect(stale.observed_cancel.load(.seq_cst));
 
     try std.testing.expectEqual(model_catalog.AccessLevel.authenticated, runtime.outcome.loaded.?.access.level);
     var snapshot = (try runtime.snapshotCachedModelIds(std.testing.allocator)).?;
@@ -2573,14 +3438,18 @@ fn runRepeatedAuthChangeCycle(iteration: usize) !void {
     }
     try std.testing.expect(stale.started.load(.seq_cst));
 
+    const ended_before = FetchesEnded.count.load(.seq_cst);
     runtime.reset();
-    try std.testing.expect(stale.observed_cancel.load(.seq_cst));
 
     const model_id = if (iteration % 2 == 0) "private/repeated-a" else "private/repeated-b";
     const team = if (iteration % 2 == 0) "team_a" else "team_b";
     var current = RefreshCatalog{ .fallback_model = model_id };
     runtime.startWarmup(current.provider(), authenticatedCatalogAccess("current-key", team), .activity);
     try waitForWarmup(&runtime);
+    // The stale load ends after the reset returned; its catalog is dropped.
+    try FetchesEnded.waitFor(ended_before + 2);
+    _ = try runtime.pollLoadTransition("");
+    try std.testing.expect(stale.observed_cancel.load(.seq_cst));
 
     try std.testing.expectEqual(@as(usize, 1), current.calls);
     try std.testing.expectEqual(model_catalog.AccessLevel.authenticated, runtime.outcome.loaded.?.access.level);
@@ -2590,7 +3459,7 @@ fn runRepeatedAuthChangeCycle(iteration: usize) !void {
     try std.testing.expectEqualStrings(model_id, snapshot.items[0]);
 }
 
-test "model cache repeated auth changes join stale loads before publication" {
+test "model cache repeated auth changes drop stale loads before publication" {
     for (0..128) |iteration| try runRepeatedAuthChangeCycle(iteration);
 }
 
@@ -2656,6 +3525,37 @@ test "model cache warmup publishes a snapshot and filtered completion" {
     if (fixture.failure()) |err| return err;
 }
 
+test "model menu shows Ultrafast only on an openai/ Gateway model" {
+    const alloc = std.testing.allocator;
+    // The catalog marks both models with the tier. Only the openai/ model on the Gateway route keeps the badge.
+    const entries = [_]model_catalog.ModelCatalogEntry{
+        .{
+            .id = @constCast("openai/gpt-6-astra"),
+            .model_type = @constCast("language"),
+            .supports_ultrafast_mode = true,
+        },
+        .{
+            .id = @constCast("partner/gpt-6-astra"),
+            .model_type = @constCast("language"),
+            .supports_ultrafast_mode = true,
+        },
+    };
+
+    var gateway_menu: ModelMenu = .{};
+    defer gateway_menu.deinit(alloc);
+    try hydrateMenuSnapshot(alloc, &gateway_menu, "", &entries, false, false, .gateway);
+    gateway_menu.active = true;
+    try std.testing.expect(gateway_menu.itemAt("", 0).?.capabilities.supports_ultrafast_mode);
+    try std.testing.expect(!gateway_menu.itemAt("", 1).?.capabilities.supports_ultrafast_mode);
+
+    // Under another provider no model on the list has the Gateway route.
+    var codex_menu: ModelMenu = .{};
+    defer codex_menu.deinit(alloc);
+    try hydrateMenuSnapshot(alloc, &codex_menu, "", &entries, false, false, .codex);
+    codex_menu.active = true;
+    try std.testing.expect(!codex_menu.itemAt("", 0).?.capabilities.supports_ultrafast_mode);
+}
+
 test "model menu owns resolved catalog state and filters without changing catalog order" {
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(alloc, "/v1/models");
@@ -2690,46 +3590,116 @@ test "model menu owns resolved catalog state and filters without changing catalo
         },
     };
     runtime.state = .ready;
-    try hydrateMenuSnapshot(alloc, &runtime.menu, &entries, &.{}, null);
+    try hydrateMenuSnapshot(alloc, &runtime.menu, "", &entries, false, false, .gateway);
     runtime.menu.active = true;
 
     try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
-    try std.testing.expectEqual(@as(usize, 4), runtime.menu.filteredItemCount());
-    try std.testing.expectEqualStrings("openai/gpt-5", runtime.menu.itemAt(0).?.id);
-    try std.testing.expectEqualStrings("private/blue-hornbill", runtime.menu.itemAt(2).?.id);
-    try std.testing.expect(runtime.menu.itemAt(0).?.capabilities.supports_reasoning);
-    try std.testing.expect(runtime.menu.itemAt(0).?.capabilities.supports_vision);
-    try std.testing.expectEqual(@as(?u32, 256_000), runtime.menu.itemAt(0).?.capabilities.context_window);
-    try std.testing.expect(runtime.menu.itemAt(1).?.capabilities.supports_fast_mode);
-    try std.testing.expect(runtime.menu.itemAt(1).?.capabilities.supports_ultrafast_mode);
-    try std.testing.expect(runtime.menu.itemAt(1).?.capabilities.supports_file_input);
-    try std.testing.expect(runtime.menu.itemAt(1).?.capabilities.supports_web_search);
+    try std.testing.expectEqual(@as(usize, 4), runtime.menu.filteredItemCount(""));
+    try std.testing.expectEqualStrings("openai/gpt-5", runtime.menu.itemAt("", 0).?.id);
+    try std.testing.expectEqualStrings("private/blue-hornbill", runtime.menu.itemAt("", 2).?.id);
+    try std.testing.expect(runtime.menu.itemAt("", 0).?.capabilities.supports_reasoning);
+    try std.testing.expect(runtime.menu.itemAt("", 0).?.capabilities.supports_vision);
+    try std.testing.expectEqual(@as(?u32, 256_000), runtime.menu.itemAt("", 0).?.capabilities.context_window);
+    try std.testing.expect(runtime.menu.itemAt("", 1).?.capabilities.supports_fast_mode);
+    // The catalog claims the tier, but the model is off the openai/ route, so the menu shows no Ultrafast badge.
+    try std.testing.expect(!runtime.menu.itemAt("", 1).?.capabilities.supports_ultrafast_mode);
+    try std.testing.expect(runtime.menu.itemAt("", 1).?.capabilities.supports_file_input);
+    try std.testing.expect(runtime.menu.itemAt("", 1).?.capabilities.supports_web_search);
 
-    runtime.menu.setQuery(alloc, "BLUE");
-    try std.testing.expectEqual(@as(usize, 2), runtime.menu.filteredItemCount());
-    try std.testing.expectEqualStrings("private/blue-hornbill", runtime.menu.itemAt(0).?.id);
-    try std.testing.expect(runtime.menu.itemAt(1).?.custom);
-    try std.testing.expectEqualStrings("BLUE", runtime.menu.itemAt(1).?.id);
+    runtime.menu.resetForQuery();
+    runtime.menu.syncCustomRow(alloc, "BLUE");
+    try std.testing.expectEqual(@as(usize, 2), runtime.menu.filteredItemCount("BLUE"));
+    try std.testing.expectEqualStrings("private/blue-hornbill", runtime.menu.itemAt("BLUE", 0).?.id);
+    try std.testing.expect(runtime.menu.itemAt("BLUE", 1).?.custom);
+    try std.testing.expectEqualStrings("BLUE", runtime.menu.itemAt("BLUE", 1).?.id);
 
-    runtime.menu.setQuery(alloc, "");
+    runtime.menu.resetForQuery();
+    runtime.menu.syncCustomRow(alloc, "");
     try std.testing.expect(runtime.menu.moveProvider(1));
     try std.testing.expectEqual(ModelProviderFilter.anthropic, runtime.menu.providerFilter());
-    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount());
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount(""));
     try std.testing.expect(runtime.menu.moveProvider(-1));
     try std.testing.expectEqual(ModelProviderFilter.all, runtime.menu.providerFilter());
 
     runtime.menu.provider_index = @backingInt(ModelProviderFilter.others);
-    try std.testing.expectEqual(@as(usize, 2), runtime.menu.filteredItemCount());
-    try std.testing.expectEqualStrings("private/blue-hornbill", runtime.menu.itemAt(0).?.id);
-    try std.testing.expectEqualStrings("standalone", runtime.menu.itemAt(1).?.id);
+    try std.testing.expectEqual(@as(usize, 2), runtime.menu.filteredItemCount(""));
+    try std.testing.expectEqualStrings("private/blue-hornbill", runtime.menu.itemAt("", 0).?.id);
+    try std.testing.expectEqualStrings("standalone", runtime.menu.itemAt("", 1).?.id);
     runtime.menu.provider_index = @backingInt(ModelProviderFilter.all);
 
-    try std.testing.expect(runtime.menu.moveVisibleItems(-1, 2));
+    try std.testing.expect(runtime.menu.moveVisibleItems("", -1, 2));
     try std.testing.expectEqual(@as(usize, 3), runtime.menu.selected_index);
     try std.testing.expectEqual(@as(usize, 2), runtime.menu.window_start);
-    const selected = (try runtime.menu.selectedItemAlloc(alloc)).?;
+    const selected = (try runtime.menu.selectedItemAlloc(alloc, "")).?;
     defer alloc.free(selected.id);
     try std.testing.expectEqualStrings("standalone", selected.id);
+}
+
+test "model menu leaves out a fast variant that Fast mode on a listed model runs" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+
+    const entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("anthropic/claude-opus-5"), .model_type = @constCast("language"), .supports_fast_mode = true },
+        .{
+            .id = @constCast("anthropic/claude-opus-5-fast"),
+            .model_type = @constCast("language"),
+            .fast_variant_of = @constCast("anthropic/claude-opus-5"),
+        },
+        .{ .id = @constCast("provider/plain"), .model_type = @constCast("language") },
+        .{
+            .id = @constCast("provider/plain-fast"),
+            .model_type = @constCast("language"),
+            .fast_variant_of = @constCast("provider/plain"),
+        },
+    };
+    runtime.state = .ready;
+    try hydrateMenuSnapshot(alloc, &runtime.menu, "", &entries, false, false, .gateway);
+    runtime.menu.active = true;
+
+    // `provider/plain` has no Fast mode, so its variant is the only way to run fast.
+    try std.testing.expectEqual(@as(usize, 3), runtime.menu.filteredItemCount(""));
+    try std.testing.expectEqualStrings("anthropic/claude-opus-5", runtime.menu.itemAt("", 0).?.id);
+    try std.testing.expectEqualStrings("provider/plain", runtime.menu.itemAt("", 1).?.id);
+    try std.testing.expectEqualStrings("provider/plain-fast", runtime.menu.itemAt("", 2).?.id);
+
+    // A session that names the left-out model still finds it in the catalog.
+    try std.testing.expect(findCatalogModel(&entries, "anthropic/claude-opus-5-fast") != null);
+
+    // For a team with Token Pass, a variant the catalog marks as Token Pass
+    // stays out too, while its base keeps the Fast mode row.
+    var marked = entries;
+    marked[1].token_pass = true;
+    try hydrateMenuSnapshot(alloc, &runtime.menu, "", &marked, true, false, .gateway);
+    try std.testing.expectEqual(@as(usize, 3), runtime.menu.filteredItemCount(""));
+    for (runtime.menu.items.items) |item| {
+        try std.testing.expect(!std.mem.eql(u8, item.id, "anthropic/claude-opus-5-fast"));
+    }
+}
+
+test "model menu leads with the models the catalog marks as Token Pass, for a team with Token Pass" {
+    const alloc = std.testing.allocator;
+    const entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("openai/gpt-6-sol"), .model_type = @constCast("language") },
+        .{ .id = @constCast("acme/new-pass-model"), .model_type = @constCast("language"), .token_pass = true },
+        .{ .id = @constCast("deepseek/deepseek-v4.1-flash"), .model_type = @constCast("language") },
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    var menu: ModelMenu = .{};
+    defer menu.deinit(alloc);
+
+    // The marks, not a list in fx, pick the models, in catalog order.
+    try hydrateMenuSnapshot(alloc, &menu, "", &entries, true, false, .gateway);
+    const led = [_][]const u8{ "acme/new-pass-model", "zai/glm-5.3", "openai/gpt-6-sol", "deepseek/deepseek-v4.1-flash" };
+    for (led, menu.items.items) |id, item| {
+        try std.testing.expectEqualStrings(id, item.id);
+        try std.testing.expectEqual(std.mem.eql(u8, id, "acme/new-pass-model") or std.mem.eql(u8, id, "zai/glm-5.3"), item.token_pass);
+    }
+
+    // Without Token Pass the catalog order stands.
+    try hydrateMenuSnapshot(alloc, &menu, "", &entries, false, false, .gateway);
+    for (entries, menu.items.items) |entry, item| try std.testing.expectEqualStrings(entry.id, item.id);
 }
 
 test "model menu ranks fuzzy matches below verbatim ones and keeps the selection" {
@@ -2742,35 +3712,56 @@ test "model menu ranks fuzzy matches below verbatim ones and keeps the selection
     };
     var menu: ModelMenu = .{};
     defer menu.deinit(alloc);
-    try hydrateMenuSnapshot(alloc, &menu, &entries, &.{}, null);
+    try hydrateMenuSnapshot(alloc, &menu, "", &entries, false, false, .gateway);
     menu.active = true;
 
-    menu.setQuery(alloc, "gpt5");
-    try std.testing.expectEqual(@as(usize, 4), menu.filteredItemCount());
-    try std.testing.expectEqualStrings("acme/gpt5-lite", menu.itemAt(0).?.id);
-    try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt(1).?.id);
-    try std.testing.expectEqualStrings("openai/gpt-4.5-preview", menu.itemAt(2).?.id);
-    try std.testing.expect(menu.itemAt(3).?.custom);
-    try std.testing.expect(menu.itemAt(4) == null);
+    menu.resetForQuery();
+    menu.syncCustomRow(alloc, "gpt5");
+    try std.testing.expectEqual(@as(usize, 4), menu.filteredItemCount("gpt5"));
+    try std.testing.expectEqualStrings("acme/gpt5-lite", menu.itemAt("gpt5", 0).?.id);
+    try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt("gpt5", 1).?.id);
+    try std.testing.expectEqualStrings("openai/gpt-4.5-preview", menu.itemAt("gpt5", 2).?.id);
+    try std.testing.expect(menu.itemAt("gpt5", 3).?.custom);
+    try std.testing.expect(menu.itemAt("gpt5", 4) == null);
 
     menu.provider_index = @backingInt(ModelProviderFilter.openai);
-    try std.testing.expectEqual(@as(usize, 3), menu.filteredItemCount());
-    try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt(0).?.id);
-    try std.testing.expectEqualStrings("openai/gpt-4.5-preview", menu.itemAt(1).?.id);
-    try std.testing.expect(menu.itemAt(2).?.custom);
+    try std.testing.expectEqual(@as(usize, 3), menu.filteredItemCount("gpt5"));
+    try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt("gpt5", 0).?.id);
+    try std.testing.expectEqualStrings("openai/gpt-4.5-preview", menu.itemAt("gpt5", 1).?.id);
+    try std.testing.expect(menu.itemAt("gpt5", 2).?.custom);
     menu.provider_index = @backingInt(ModelProviderFilter.all);
 
-    try std.testing.expect(menu.moveVisibleItems(1, 3));
-    try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt(menu.selected_index).?.id);
+    try std.testing.expect(menu.moveVisibleItems("gpt5", 1, 3));
+    try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt("gpt5", menu.selected_index).?.id);
 
     // A revalidated catalog that adds a better match keeps the cursor on the
     // same model even though its row moves down.
     const revalidated = [_]model_catalog.ModelCatalogEntry{
         .{ .id = @constCast("acme/gpt5-pro"), .model_type = @constCast("language") },
     } ++ entries;
-    try hydrateMenuSnapshot(alloc, &menu, &revalidated, &.{}, null);
+    try hydrateMenuSnapshot(alloc, &menu, "gpt5", &revalidated, false, false, .gateway);
     try std.testing.expectEqual(@as(usize, 2), menu.selected_index);
-    try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt(menu.selected_index).?.id);
+    try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt("gpt5", menu.selected_index).?.id);
+}
+
+test "a model menu move starts from the rows a short terminal draws" {
+    const alloc = std.testing.allocator;
+    const ids = [_][]const u8{ "acme/m0", "acme/m1", "acme/m2", "acme/m3", "acme/m4", "acme/m5", "acme/m6", "acme/m7", "acme/m8", "acme/m9" };
+    var entries: [ids.len]model_catalog.ModelCatalogEntry = undefined;
+    for (&entries, ids) |*entry, id| entry.* = .{ .id = @constCast(id), .model_type = @constCast("language") };
+    var menu: ModelMenu = .{};
+    defer menu.deinit(alloc);
+    try hydrateMenuSnapshot(alloc, &menu, "", &entries, false, false, .gateway);
+    menu.active = true;
+    try std.testing.expectEqual(@as(usize, ids.len), menu.filteredItemCount(""));
+
+    // Opened on the fifth model with six rows, the window starts at 0; three
+    // rows draw it from the third. Up stays inside the drawn rows.
+    menu.selected_index = 4;
+    menu.window_start = 0;
+    try std.testing.expect(menu.moveVisibleItems("", -1, 3));
+    try std.testing.expectEqual(@as(usize, 3), menu.selected_index);
+    try std.testing.expectEqual(@as(usize, 2), menu.window_start);
 }
 
 test "a model's own name ranks it above longer ids that contain it" {
@@ -2783,17 +3774,19 @@ test "a model's own name ranks it above longer ids that contain it" {
     };
     var menu: ModelMenu = .{};
     defer menu.deinit(alloc);
-    try hydrateMenuSnapshot(alloc, &menu, &entries, &.{}, null);
+    try hydrateMenuSnapshot(alloc, &menu, "", &entries, false, false, .gateway);
     menu.active = true;
 
-    menu.setQuery(alloc, "GPT-4o");
-    try std.testing.expectEqual(@as(usize, 4), menu.filteredItemCount());
-    try std.testing.expectEqualStrings("openai/gpt-4o", menu.itemAt(0).?.id);
-    try std.testing.expectEqualStrings("openai/gpt-4o-mini", menu.itemAt(1).?.id);
-    try std.testing.expectEqualStrings("azure/gpt-4o-mini-tts", menu.itemAt(2).?.id);
+    menu.resetForQuery();
+    menu.syncCustomRow(alloc, "GPT-4o");
+    try std.testing.expectEqual(@as(usize, 4), menu.filteredItemCount("GPT-4o"));
+    try std.testing.expectEqualStrings("openai/gpt-4o", menu.itemAt("GPT-4o", 0).?.id);
+    try std.testing.expectEqualStrings("openai/gpt-4o-mini", menu.itemAt("GPT-4o", 1).?.id);
+    try std.testing.expectEqualStrings("azure/gpt-4o-mini-tts", menu.itemAt("GPT-4o", 2).?.id);
 
-    menu.setQuery(alloc, "stand");
-    try std.testing.expectEqualStrings("standalone", menu.itemAt(0).?.id);
+    menu.resetForQuery();
+    menu.syncCustomRow(alloc, "stand");
+    try std.testing.expectEqualStrings("standalone", menu.itemAt("stand", 0).?.id);
     try std.testing.expectEqual(@as(?fuzzy_match.Match, .{ .tier = .prefix, .field = 0 }), modelIdMatch("stand", "standalone"));
     try std.testing.expectEqual(@as(?fuzzy_match.Match, .{ .tier = .exact, .field = 1 }), modelIdMatch("gpt-4o", "openai/gpt-4o"));
     try std.testing.expectEqual(@as(?fuzzy_match.Match, .{ .tier = .substring, .field = 0 }), modelIdMatch("ai/gpt", "openai/gpt-4o"));
@@ -2840,7 +3833,7 @@ test "model menu provider navigation skips absent and redundant filters" {
     };
     var mixed: ModelMenu = .{};
     defer mixed.deinit(alloc);
-    try hydrateMenuSnapshot(alloc, &mixed, &mixed_entries, &.{}, null);
+    try hydrateMenuSnapshot(alloc, &mixed, "", &mixed_entries, false, false, .gateway);
     mixed.active = true;
 
     try std.testing.expect(mixed.moveProvider(1));
@@ -2856,7 +3849,7 @@ test "model menu provider navigation skips absent and redundant filters" {
     };
     var codex: ModelMenu = .{};
     defer codex.deinit(alloc);
-    try hydrateMenuSnapshot(alloc, &codex, &codex_entries, &.{}, null);
+    try hydrateMenuSnapshot(alloc, &codex, "", &codex_entries, false, false, .gateway);
     codex.active = true;
 
     try std.testing.expect(!codex.moveProvider(1));
@@ -2880,19 +3873,21 @@ test "merged menus tag origins filter by route and flag cross-provider picks" {
 
     const origins = [_]?ModelOrigin{ .ai_gateway_api_key, .grok_subscription };
     runtime.menu.active = true;
-    try hydrateMenuSnapshot(alloc, &runtime.menu, entries.items, &origins, null);
+    try hydrateMenuSnapshotWithOrigins(alloc, &runtime.menu, "", entries.items, &origins, null, false, false, .gateway);
 
-    try std.testing.expectEqual(@as(?ModelOrigin, .ai_gateway_api_key), runtime.menu.itemAt(0).?.origin);
-    try std.testing.expectEqual(@as(?ModelOrigin, .grok_subscription), runtime.menu.itemAt(1).?.origin);
+    try std.testing.expectEqual(@as(?ModelOrigin, .ai_gateway_api_key), runtime.menu.itemAt("", 0).?.origin);
+    try std.testing.expectEqual(@as(?ModelOrigin, .grok_subscription), runtime.menu.itemAt("", 1).?.origin);
 
     // Querying by route label finds the Grok-served row plus the typed row.
-    runtime.menu.setQuery(alloc, "grok");
-    try std.testing.expectEqual(@as(usize, 2), runtime.menu.filteredItemCount());
-    try std.testing.expectEqualStrings("meta/llama-4", runtime.menu.itemAt(0).?.id);
-    try std.testing.expect(runtime.menu.itemAt(1).?.custom);
-    runtime.menu.setQuery(alloc, "");
+    runtime.menu.resetForQuery();
+    runtime.menu.syncCustomRow(alloc, "grok");
+    try std.testing.expectEqual(@as(usize, 2), runtime.menu.filteredItemCount("grok"));
+    try std.testing.expectEqualStrings("meta/llama-4", runtime.menu.itemAt("grok", 0).?.id);
+    try std.testing.expect(runtime.menu.itemAt("grok", 1).?.custom);
+    runtime.menu.resetForQuery();
+    runtime.menu.syncCustomRow(alloc, "");
 
-    const selected = (try runtime.menu.selectedItemAlloc(alloc)).?;
+    const selected = (try runtime.menu.selectedItemAlloc(alloc, "")).?;
     defer alloc.free(selected.id);
     try std.testing.expectEqualStrings("openai/gpt-5", selected.id);
     try std.testing.expectEqual(ModelOrigin.ai_gateway_api_key, selected.origin.?);
@@ -2911,14 +3906,14 @@ test "model menu snapshot construction cleans every allocation failure" {
 
     var probe = std.testing.FailingAllocator.init(backing, .{});
     var menu: ModelMenu = .{};
-    try hydrateMenuSnapshot(probe.allocator(), &menu, &entries, &.{}, null);
+    try hydrateMenuSnapshot(probe.allocator(), &menu, "", &entries, false, false, .gateway);
     menu.deinit(probe.allocator());
     try std.testing.expectEqual(probe.allocated_bytes, probe.freed_bytes);
 
     for (0..probe.alloc_index) |fail_index| {
         var failing = std.testing.FailingAllocator.init(backing, .{ .fail_index = fail_index });
         var failed_menu: ModelMenu = .{};
-        if (hydrateMenuSnapshot(failing.allocator(), &failed_menu, &entries, &.{}, null)) {
+        if (hydrateMenuSnapshot(failing.allocator(), &failed_menu, "", &entries, false, false, .gateway)) {
             failed_menu.deinit(failing.allocator());
         } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
         try std.testing.expect(failing.has_induced_failure);
@@ -2949,7 +3944,7 @@ test "model cache completion hydrates an open menu and reports once" {
     var changed = false;
     var remaining_ms: u64 = 5000;
     while (!changed and remaining_ms > 0) : (remaining_ms -= 1) {
-        changed = try runtime.pollLoadTransition();
+        changed = try runtime.pollLoadTransition("");
         if (!changed) io_mod.sleep(std.time.ns_per_ms);
     }
     try std.testing.expect(changed);
@@ -2959,7 +3954,7 @@ test "model cache completion hydrates an open menu and reports once" {
     try std.testing.expect(!runtime.menu.catalog_state.private_models_hidden);
     try std.testing.expect(runtime.menu.catalog_state.failure == null);
     try std.testing.expectEqual(@as(usize, 4), runtime.menu.items.items.len);
-    try std.testing.expect(!(try runtime.pollLoadTransition()));
+    try std.testing.expect(!(try runtime.pollLoadTransition("")));
 
     runtime.reset();
     try std.testing.expect(!runtime.menu.active);
@@ -3118,27 +4113,27 @@ test "model menu Enter accepts typed ids and rejects invalid input" {
     var entries = try testCatalog(alloc, "listed/model");
     defer model_catalog.freeModelCatalog(alloc, &entries);
     runtime.menu.active = true;
-    try hydrateMenuSnapshot(alloc, &runtime.menu, entries.items, &.{}, null);
+    try hydrateMenuSnapshot(alloc, &runtime.menu, "", entries.items, false, false, .gateway);
 
-    runtime.menu.setQuery(alloc, "listed/model");
+    runtime.setMenuQuery("listed/model");
     {
-        const selected = (try runtime.menu.enterSelectionAlloc(alloc)).?;
+        const selected = (try runtime.menu.enterSelectionAlloc(alloc, "listed/model")).?;
         defer alloc.free(selected.id);
         try std.testing.expectEqualStrings("listed/model", selected.id);
     }
 
-    runtime.menu.setQuery(alloc, "brand/new-model");
+    runtime.setMenuQuery("brand/new-model");
     {
-        const selected = (try runtime.menu.enterSelectionAlloc(alloc)).?;
+        const selected = (try runtime.menu.enterSelectionAlloc(alloc, "brand/new-model")).?;
         defer alloc.free(selected.id);
         try std.testing.expectEqualStrings("brand/new-model", selected.id);
         try std.testing.expect(selected.origin == null);
     }
 
-    runtime.menu.setQuery(alloc, "bad id");
-    try std.testing.expect((try runtime.menu.enterSelectionAlloc(alloc)) == null);
-    runtime.menu.setQuery(alloc, "bad\tid");
-    try std.testing.expect((try runtime.menu.enterSelectionAlloc(alloc)) == null);
+    runtime.setMenuQuery("bad id");
+    try std.testing.expect((try runtime.menu.enterSelectionAlloc(alloc, "bad id")) == null);
+    runtime.setMenuQuery("bad\tid");
+    try std.testing.expect((try runtime.menu.enterSelectionAlloc(alloc, "bad\tid")) == null);
 
     const oversized = @as([257]u8, @splat('a'));
     try std.testing.expect(!validTypedModelId(&oversized));
@@ -3146,9 +4141,9 @@ test "model menu Enter accepts typed ids and rejects invalid input" {
 
     // Typed selection works while the catalog load has failed.
     runtime.menu.load_state = .failed;
-    runtime.menu.setQuery(alloc, "typed/while-failed");
+    runtime.setMenuQuery("typed/while-failed");
     {
-        const selected = (try runtime.menu.enterSelectionAlloc(alloc)).?;
+        const selected = (try runtime.menu.enterSelectionAlloc(alloc, "typed/while-failed")).?;
         defer alloc.free(selected.id);
         try std.testing.expectEqualStrings("typed/while-failed", selected.id);
     }
@@ -3161,10 +4156,10 @@ test "model menu Enter prefers the highlighted row over the typed query" {
     var entries = try testCatalog(alloc, "stealth/space-bunny-alpha");
     defer model_catalog.freeModelCatalog(alloc, &entries);
     runtime.menu.active = true;
-    try hydrateMenuSnapshot(alloc, &runtime.menu, entries.items, &.{}, null);
+    try hydrateMenuSnapshot(alloc, &runtime.menu, "", entries.items, false, false, .gateway);
 
-    runtime.menu.setQuery(alloc, "bunn");
-    const selected = (try runtime.menu.enterSelectionAlloc(alloc)).?;
+    runtime.setMenuQuery("bunn");
+    const selected = (try runtime.menu.enterSelectionAlloc(alloc, "bunn")).?;
     defer alloc.free(selected.id);
     try std.testing.expectEqualStrings("stealth/space-bunny-alpha", selected.id);
 }
@@ -3176,29 +4171,29 @@ test "model menu offers a Use query row for non-exact typed ids" {
     var entries = try testCatalog(alloc, "listed/model");
     defer model_catalog.freeModelCatalog(alloc, &entries);
     runtime.menu.active = true;
-    try hydrateMenuSnapshot(alloc, &runtime.menu, entries.items, &.{}, null);
+    try hydrateMenuSnapshot(alloc, &runtime.menu, "", entries.items, false, false, .gateway);
 
-    runtime.menu.setQuery(alloc, "listed/model");
-    try std.testing.expect(!modelMenuCustomRowVisible(runtime.menu.items.items, .all, runtime.menu.query()));
-    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount());
+    runtime.setMenuQuery("listed/model");
+    try std.testing.expect(!modelMenuCustomRowVisible(runtime.menu.items.items, .all, "listed/model"));
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount("listed/model"));
 
-    runtime.menu.setQuery(alloc, "brand/new-model");
-    try std.testing.expect(modelMenuCustomRowVisible(runtime.menu.items.items, .all, runtime.menu.query()));
-    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount());
-    const custom = runtime.menu.itemAt(0).?;
+    runtime.setMenuQuery("brand/new-model");
+    try std.testing.expect(modelMenuCustomRowVisible(runtime.menu.items.items, .all, "brand/new-model"));
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount("brand/new-model"));
+    const custom = runtime.menu.itemAt("brand/new-model", 0).?;
     try std.testing.expect(custom.custom);
     try std.testing.expectEqualStrings("brand/new-model", custom.id);
 
-    runtime.menu.setQuery(alloc, "bad id");
-    try std.testing.expect(!modelMenuCustomRowVisible(runtime.menu.items.items, .all, runtime.menu.query()));
-    try std.testing.expectEqual(@as(usize, 0), runtime.menu.filteredItemCount());
+    runtime.setMenuQuery("bad id");
+    try std.testing.expect(!modelMenuCustomRowVisible(runtime.menu.items.items, .all, "bad id"));
+    try std.testing.expectEqual(@as(usize, 0), runtime.menu.filteredItemCount("bad id"));
 
     // The row stays available for explicit selection while the load failed.
     runtime.menu.load_state = .failed;
-    runtime.menu.setQuery(alloc, "typed/while-failed");
-    try std.testing.expect(modelMenuCustomRowVisible(runtime.menu.items.items, .all, runtime.menu.query()));
-    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount());
-    const explicit = (try runtime.menu.selectedItemAlloc(alloc)).?;
+    runtime.setMenuQuery("typed/while-failed");
+    try std.testing.expect(modelMenuCustomRowVisible(runtime.menu.items.items, .all, "typed/while-failed"));
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount("typed/while-failed"));
+    const explicit = (try runtime.menu.selectedItemAlloc(alloc, "typed/while-failed")).?;
     defer alloc.free(explicit.id);
     try std.testing.expectEqualStrings("typed/while-failed", explicit.id);
 }
@@ -3242,7 +4237,7 @@ test "model catalog cache round-trips ids source and timestamp with the entry ca
     var index: usize = 0;
     while (index < model_catalog.max_catalog_models + 1) : (index += 1) {
         var buf: [32]u8 = undefined;
-        const raw = try std.fmt.bufPrint(&buf, "vendor/model-{d}", .{index});
+        const raw = try std.mem.print(&buf, "vendor/model-{d}", .{index});
         const id = try alloc.dupe(u8, raw);
         errdefer alloc.free(id);
         const model_type = try alloc.dupe(u8, "language");
@@ -3336,7 +4331,7 @@ test "model catalog cache loads when the network result is a failure" {
     // cached items on screen with no failure flash.
     try waitForWarmup(&runtime);
     try std.testing.expectEqual(@as(usize, 2), failing.calls);
-    _ = try runtime.pollLoadTransition();
+    _ = try runtime.pollLoadTransition("");
     try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
     try std.testing.expectEqual(@as(usize, 2), runtime.menu.items.items.len);
     try std.testing.expect(runtime.menu.catalog_state.failure == null);
@@ -3370,6 +4365,54 @@ test "model cache publishes merged catalogs when the primary route fails" {
     try std.testing.expect(!runtime.cache_seeded);
 }
 
+test "a launch effort's catalog wait ends when the catalog is ready, failed, or too slow, or the turn is cancelled" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+
+    runtime.state = .ready;
+    try std.testing.expect(try runtime.waitForLaunchEffort(&cancel_flag, launch_effort_catalog_wait_ms));
+    // A failed load that is not fetching again ends the wait at once, and the
+    // launch effort stands.
+    runtime.state = .failed;
+    try std.testing.expect(!try runtime.waitForLaunchEffort(&cancel_flag, launch_effort_catalog_wait_ms));
+    // A failed load that fetches again, a load still running, and one not
+    // started yet hold the turn only for the bound.
+    runtime.fetch_in_flight = true;
+    try std.testing.expect(!try runtime.waitForLaunchEffort(&cancel_flag, 0));
+    runtime.fetch_in_flight = false;
+    for ([_]ModelCacheState{ .loading, .idle }) |state| {
+        runtime.state = state;
+        try std.testing.expect(!try runtime.waitForLaunchEffort(&cancel_flag, 0));
+    }
+    // The turn's cancel ends a wait the bound has not ended.
+    runtime.state = .loading;
+    cancel_flag.store(true, .seq_cst);
+    try std.testing.expectError(error.Cancelled, runtime.waitForLaunchEffort(&cancel_flag, launch_effort_catalog_wait_ms));
+    runtime.state = .idle;
+}
+
+test "a launch effort's catalog wait shows for every state it waits in, an idle catalog's included, and a request's only for a load that runs" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    const cases = [_]struct { state: ModelCacheState, fetching: bool, launch_effort: bool, request: bool }{
+        .{ .state = .idle, .fetching = false, .launch_effort = true, .request = false },
+        .{ .state = .loading, .fetching = true, .launch_effort = true, .request = true },
+        .{ .state = .failed, .fetching = true, .launch_effort = true, .request = true },
+        .{ .state = .failed, .fetching = false, .launch_effort = false, .request = false },
+        .{ .state = .ready, .fetching = false, .launch_effort = false, .request = false },
+    };
+    for (cases) |case| {
+        runtime.state = case.state;
+        runtime.fetch_in_flight = case.fetching;
+        try std.testing.expectEqual(case.launch_effort, runtime.launchEffortWaitPending());
+        try std.testing.expectEqual(case.request, runtime.fetchPending());
+    }
+    runtime.state = .idle;
+    runtime.fetch_in_flight = false;
+}
 test "model cache request resolution records lookup misses for the trace report" {
     const alloc = std.testing.allocator;
     diagnostics.resetForTest();
@@ -3398,4 +4441,114 @@ test "model cache request resolution records lookup misses for the trace report"
     try std.testing.expect(events[2].failed);
     try std.testing.expectEqualStrings("outcome=cache_failed model=zai/glm-5.2", events[1].detail());
     try std.testing.expectEqualStrings("outcome=cache_unavailable model=zai/glm-5.2", events[2].detail());
+}
+
+test "model menu keeps sanitized display name while selecting raw model id" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+    errdefer model_catalog.freeModelCatalog(alloc, &entries);
+    try entries.append(alloc, .{
+        .id = try alloc.dupe(u8, "gemini-4-hydrogen"),
+        .name = try alloc.dupe(u8, "Gemini 4 Hydrogen"),
+        .model_type = try alloc.dupe(u8, "language"),
+    });
+    try entries.append(alloc, .{
+        .id = try alloc.dupe(u8, "gemini-3.5-flash-lite"),
+        .name = try alloc.dupe(u8, "Gemini\x1b[31m 3.5 Flash-Lite"),
+        .model_type = try alloc.dupe(u8, "language"),
+    });
+
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.gemini_api_key, "AIza-key", null), &entries, true, .google);
+    try runtime.openMenu();
+
+    try std.testing.expect(runtime.menu.shows_display_names);
+    try std.testing.expectEqual(@as(usize, 2), runtime.menu.filteredItemCount(""));
+    try std.testing.expectEqualStrings("Gemini 4 Hydrogen", runtime.menu.itemAt("", 0).?.displayName(true));
+    try std.testing.expect(std.mem.findScalar(u8, runtime.menu.itemAt("", 1).?.displayName(true), '\x1b') == null);
+
+    runtime.menu.resetForQuery();
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount("Hydrogen"));
+    const selected = (try runtime.menu.selectedModelAlloc(alloc, "Hydrogen")).?;
+    defer alloc.free(selected);
+    try std.testing.expectEqualStrings("gemini-4-hydrogen", selected);
+}
+
+test "model menu shows no Ultrafast badge for a catalog entry adopted under a non-Gateway provider" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+    errdefer model_catalog.freeModelCatalog(alloc, &entries);
+    try entries.append(alloc, .{
+        .id = try alloc.dupe(u8, "openai/gpt-6-astra"),
+        .model_type = try alloc.dupe(u8, "language"),
+        .supports_ultrafast_mode = true,
+    });
+
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.gemini_api_key, "AIza-key", null), &entries, false, .google);
+    try runtime.openMenu();
+
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount(""));
+    try std.testing.expect(!runtime.menu.itemAt("", 0).?.capabilities.supports_ultrafast_mode);
+}
+
+test "model menu hides catalog display names and searches only ids when shows_display_names is false" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+    errdefer model_catalog.freeModelCatalog(alloc, &entries);
+    try entries.append(alloc, .{
+        .id = try alloc.dupe(u8, "openai/gpt-6-astra"),
+        .name = try alloc.dupe(u8, "Astra Flagship"),
+        .model_type = try alloc.dupe(u8, "language"),
+    });
+
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.ai_gateway_api_key, "gw-key", null), &entries, false, .gateway);
+    try runtime.openMenu();
+
+    try std.testing.expect(!runtime.menu.shows_display_names);
+    try std.testing.expectEqualStrings("openai/gpt-6-astra", runtime.menu.itemAt("", 0).?.displayName(false));
+
+    runtime.menu.resetForQuery();
+    try std.testing.expectEqual(@as(usize, 0), runtime.menu.filteredItemCount("Flagship"));
+
+    runtime.menu.resetForQuery();
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount("gpt-6"));
+}
+
+test "model cache defers helper-backed warmup until first frame and runs non-helper warmups immediately" {
+    const alloc = std.testing.allocator;
+    const access: credentials.CatalogAccess = .{ .public_only = .no_credential };
+
+    // A provider that starts a helper waits for noteFirstFramePainted, then runs once.
+    {
+        var runtime = Runtime.init(alloc, "/v1/models");
+        defer runtime.deinit();
+        var source = AuthChangeCatalog{ .model_id = "helper/m1" };
+        var provider = source.provider();
+        provider.fetch_starts_helper = true;
+
+        runtime.startWarmupWithSharedSignIn(provider, access, .activity, null);
+        try std.testing.expectEqual(@as(usize, 0), source.calls);
+        try std.testing.expectEqual(@as(?LoadTrigger, .activity), runtime.noteFirstFramePainted());
+        try std.testing.expectEqual(@as(?LoadTrigger, null), runtime.noteFirstFramePainted());
+
+        runtime.startWarmupWithSharedSignIn(provider, access, .activity, null);
+        try waitForWarmup(&runtime);
+        try std.testing.expectEqual(@as(usize, 1), source.calls);
+    }
+
+    // A provider without fetch_starts_helper starts warming up before the first frame.
+    {
+        var runtime = Runtime.init(alloc, "/v1/models");
+        defer runtime.deinit();
+        var source = AuthChangeCatalog{ .model_id = "plain/m1" };
+        runtime.startWarmupWithSharedSignIn(source.provider(), access, .activity, null);
+        try waitForWarmup(&runtime);
+        try std.testing.expectEqual(@as(usize, 1), source.calls);
+        try std.testing.expectEqual(@as(?LoadTrigger, null), runtime.noteFirstFramePainted());
+    }
 }

@@ -5,21 +5,74 @@ import json
 import os
 import pathlib
 import re
-import shutil
+import shlex
 import stat
 import sys
+import tempfile
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from scripts.pgso.model import (
     ArtifactEvidence,
     PgsoError,
-    sha256_file,
+    checked_is_dir,
+    checked_is_file,
+    copy_file,
+    is_scenario_name,
+    make_folder,
+    move_file,
+    matching_names,
+    path_error,
+    present,
+    raw_profiles,
+    read_sha256,
+    read_size,
+    read_start,
+    read_text,
+    remove_file,
+    remove_left_file,
+    resolved,
     size_gate,
+    text_lines,
+    write_text,
 )
-from scripts.pgso.runner import hermetic_environment, run_checked
-from scripts.pgso.toolchain import DEFAULT_TARGET, Toolchain
+from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
+
+# LLVM drops part of a function's profile when the function has no return path,
+# such as a loop that only exits by returning an error. It warns and goes on, so
+# profile use allows exactly this warning; any other stderr still stops the build.
+_RETURN_PATH_WARNING = re.compile(
+    r"warning: \S+: Profile in (\S+) partially ignored, possibly due to the lack of a return path\."
+)
+# A few such functions cost little; many would mean the profile no longer fits
+# the code, so past this the build stops instead of quietly getting worse.
+MAX_RETURN_PATH_WARNINGS = 4
+
+
+def check_profile_use_stderr(stderr: str) -> None:
+    unexpected = [
+        line.strip()
+        for line in stderr.splitlines()
+        if line.strip() and _RETURN_PATH_WARNING.fullmatch(line.strip()) is None
+    ]
+    if unexpected:
+        raise PgsoError(f"profile use wrote unexpected stderr: {unexpected[0]}")
+    functions = sorted({
+        match.group(1)
+        for line in stderr.splitlines()
+        if (match := _RETURN_PATH_WARNING.fullmatch(line.strip())) is not None
+    })
+    if len(functions) > MAX_RETURN_PATH_WARNINGS:
+        raise PgsoError(
+            f"{len(functions)} functions lost part of their profile (limit {MAX_RETURN_PATH_WARNINGS}): "
+            + ", ".join(functions)
+        )
+    for line in stderr.splitlines():
+        if line.strip():
+            emit_progress(f"profile use: {line.strip()}")
+from scripts.pgso.toolchain import DEFAULT_TARGET, IR_MERGE_SIMILAR_SCRIPT, Toolchain
+from scripts.zig_imports import display
 
 
 # Zig 0.17 emits array bitcasts as per-element loops that the optimizer later
@@ -65,11 +118,11 @@ IR_OUTLINER_FLAGS = (
 # nothing reaches them (`ir_size.py dropped-outputs`). Each round marks the
 # callers of such functions `nooutline` and outlines again from the same
 # input; a function still found after this many rounds fails the build.
-IR_OUTLINER_ROUNDS = 4
+IR_OUTLINER_ROUNDS = 8
 
 # The platform adds the symbols that stay external (`public_api_flags`).
 OUTLINE_CLEANUP_FLAGS = (
-    "-passes=internalize,constmerge,globaldce,mergefunc,verify",
+    "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
 )
 
 # Zig writes raw bitcode. LLVM's own writer, which the IR size passes use,
@@ -122,6 +175,7 @@ class ArtifactSpec:
     optimize: str = "ReleaseSafe"
     update_channel: str = "stable"
     selector: str = "fx"
+    test_filters: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         # Platform modules import this one, so load the registry here.
@@ -139,6 +193,11 @@ class ArtifactSpec:
             )
         if self.selector not in ARTIFACT_LAYOUTS:
             raise PgsoError(f"unsupported pipeline artifact: {self.selector}")
+        if self.test_filters:
+            if self.selector != "unit_tests":
+                raise PgsoError("test filters apply only to unit_tests")
+            if any(not item.strip() for item in self.test_filters):
+                raise PgsoError("test filters must not be empty")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -190,8 +249,12 @@ class PipelinePaths:
         *,
         selector: str = "fx",
     ) -> "PipelinePaths":
-        root = root.resolve()
-        if not root.is_dir():
+        root = resolved(root, "pipeline output directory")
+        try:
+            found = checked_is_dir(root)
+        except OSError as error:
+            raise PgsoError(f"could not read pipeline output directory: {path_error(root, error)}") from error
+        if not found:
             raise PgsoError(f"pipeline output directory does not exist: {root}")
         return cls._initialize(root, selector=selector, require_empty=False)
 
@@ -206,11 +269,7 @@ class PipelinePaths:
         if selector not in ARTIFACT_LAYOUTS:
             raise PgsoError(f"unsupported pipeline artifact: {selector}")
         _, binary_name, bitcode_name = ARTIFACT_LAYOUTS[selector]
-        root = root.resolve()
-        if require_empty and root.exists() and any(root.iterdir()):
-            raise PgsoError(f"pipeline output directory is not empty: {root}")
-        root.mkdir(parents=True, exist_ok=True)
-
+        root = resolved(root, "pipeline output directory")
         control_prefix = root / "control"
         ir_prefix = root / "ir"
         instrumented = root / "instrumented"
@@ -225,22 +284,36 @@ class PipelinePaths:
         ir_cache = cache / "ir"
         global_cache = cache / "global"
         logs = root / "logs"
-        for directory in (
-            control_prefix,
-            ir_prefix,
-            ir_prefix / "pgso",
-            instrumented,
-            compiler_runtime,
-            raw_profiles,
-            candidate,
-            candidate_profiles,
-            runtime_home,
-            control_cache,
-            ir_cache,
-            global_cache,
-            logs,
-        ):
-            directory.mkdir(parents=True, exist_ok=True)
+        try:
+            # exists() is False on Python 3.14 for a path it cannot check.
+            found = require_empty and present(root)
+        except OSError as error:
+            raise PgsoError(f"could not read pipeline output directory: {path_error(root, error)}") from error
+        try:
+            if found and any(root.iterdir()):
+                raise PgsoError(f"pipeline output directory is not empty: {root}")
+            for directory in (
+                root,
+                control_prefix,
+                ir_prefix,
+                ir_prefix / "pgso",
+                instrumented,
+                compiler_runtime,
+                raw_profiles,
+                candidate,
+                candidate_profiles,
+                runtime_home,
+                control_cache,
+                ir_cache,
+                global_cache,
+                logs,
+            ):
+                directory.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            # A folder of the caller's output that cannot be listed or made,
+            # such as a seed's candidate folder without write permission, is
+            # an error that names the output and the folder that failed.
+            raise PgsoError(f"could not prepare pipeline output directory: {path_error(root, error)}") from error
 
         return cls(
             selector=selector,
@@ -285,6 +358,16 @@ class PipelinePaths:
         """The startup functions in first-use order, for the candidate link."""
         return self.logs / "startup-order.txt"
 
+    @property
+    def startup_exempt(self) -> pathlib.Path:
+        """The exempted cold startup functions, marked `optsize` before profile use."""
+        return self.logs / "startup-exempt.txt"
+
+    @property
+    def no_merge_functions(self) -> pathlib.Path:
+        """Benchmark and startup functions excluded from `merge-similar-cold`."""
+        return self.logs / "no-merge-functions.txt"
+
 
 @dataclasses.dataclass(frozen=True)
 class CandidateEvidence:
@@ -296,8 +379,10 @@ class CandidateEvidence:
 
 
 # LLVM IR names, for ordering the outlined helpers after their callers.
+# LLVM's AsmWriter prints quoted identifiers via printEscapedString: `\\` for a
+# literal backslash and `\XX` for `"` (`\22`) and non-printable/non-ASCII bytes.
 _LLVM_FUNCTION_NAME = re.compile(
-    r'@("(?:[^"\\]|\\[0-9a-fA-F]{2})*"|[A-Za-z$._][A-Za-z$._0-9]*)\('
+    r'@("(?:[^"\\]|\\\\|\\[0-9a-fA-F]{2})*"|[-A-Za-z$._][-A-Za-z$._0-9]*)\('
 )
 
 
@@ -314,8 +399,17 @@ def _decode_llvm_identifier(value: str) -> str:
     index = 0
     while index < len(raw):
         if raw[index] == "\\":
-            decoded.append(int(raw[index + 1:index + 3], 16))
-            index += 3
+            if index + 1 < len(raw) and raw[index + 1] == "\\":
+                decoded.append(0x5C)
+                index += 2
+            elif index + 2 < len(raw):
+                try:
+                    decoded.append(int(raw[index + 1 : index + 3], 16))
+                except ValueError as error:
+                    raise PgsoError("invalid escape in LLVM function name") from error
+                index += 3
+            else:
+                raise PgsoError("invalid escape in LLVM function name")
         else:
             decoded.extend(raw[index].encode())
             index += 1
@@ -325,8 +419,44 @@ def _decode_llvm_identifier(value: str) -> str:
         raise PgsoError("invalid UTF-8 in LLVM function name") from error
 
 
+def _find_llvm_function_at(line: str) -> int:
+    index = 0
+    length = len(line)
+    while index < length:
+        character = line[index]
+        if character == '"':
+            index += 1
+            while index < length and line[index] != '"':
+                if line[index] == "\\":
+                    index += 2
+                else:
+                    index += 1
+            if index >= length:
+                raise PgsoError("invalid LLVM function definition")
+            index += 1
+        elif character == "@":
+            return index
+        else:
+            index += 1
+    raise PgsoError("invalid LLVM function definition")
+
+
+def parse_llvm_function_name(line: str) -> str:
+    at_index = _find_llvm_function_at(line)
+    match = _LLVM_FUNCTION_NAME.match(line, at_index)
+    if match is None:
+        raise PgsoError("invalid LLVM function definition")
+    return _decode_llvm_identifier(match.group(1))
+
+
 def _require_nonempty_file(path: pathlib.Path, label: str) -> None:
-    if not path.is_file() or path.stat().st_size == 0:
+    # A file in a folder without search permission, or one stat() fails on,
+    # is an error that names it, not a traceback or a missing file.
+    try:
+        missing = not checked_is_file(path) or path.stat().st_size == 0
+    except OSError as error:
+        raise PgsoError(f"could not read {label}: {display(str(path))}: {error.strerror or error}") from error
+    if missing:
         raise PgsoError(f"{label} is missing or empty: {path}")
 
 
@@ -365,6 +495,7 @@ def zig_build_argv(
             f"-Dtarget={spec.target}",
             f"-Doptimize={spec.optimize}",
             f"-Dupdate-channel={spec.update_channel}",
+            *(f"-Dtest-filter={item}" for item in spec.test_filters),
             "--prefix",
             str(prefix),
             "--cache-dir",
@@ -402,6 +533,30 @@ def ir_size_argv(
     )
 
 
+def merge_similar_cold_argv(
+    toolchain: Toolchain,
+    source: pathlib.Path,
+    output: pathlib.Path,
+    *,
+    exclude_functions: pathlib.Path | None = None,
+) -> tuple[str, ...]:
+    script = getattr(toolchain, "ir_merge_similar", IR_MERGE_SIMILAR_SCRIPT)
+    exclude_args = (
+        ("--exclude-functions", str(exclude_functions))
+        if exclude_functions is not None
+        else ()
+    )
+    return (
+        sys.executable,
+        str(script),
+        "--libllvm",
+        str(toolchain.libllvm),
+        *exclude_args,
+        str(source),
+        str(output),
+    )
+
+
 def instrumentation_argv(
     toolchain: Toolchain,
     paths: PipelinePaths,
@@ -422,6 +577,7 @@ def profile_use_argv(
     profile_path: pathlib.Path | None = None,
     output: pathlib.Path | None = None,
     *,
+    input_bitcode: pathlib.Path | None = None,
     production_flags: bool = False,
 ) -> tuple[str, ...]:
     # A benchmark trained on its own workload uses the higher cold cutoff, so
@@ -434,7 +590,7 @@ def profile_use_argv(
         str(toolchain.opt),
         *flags,
         f"-profile-file={profile}",
-        str(paths.bitcode),
+        str(input_bitcode or paths.bitcode),
         "-o",
         str(output or paths.profile_use_base_bitcode),
     )
@@ -527,6 +683,39 @@ def build_control(
     return paths.control_binary
 
 
+# Zig 0.17.1 writes `-femit-llvm-bc` after LLVM has optimized the module, but
+# PGSO instruments and optimizes the module Zig generated, which is what 0.17.0
+# wrote there. Only `--verbose-llvm-bc=PATH` still writes that module, and
+# `zig build` can't pass it to one step, so `pgso-ir` runs with `--verbose` and
+# the compile it printed runs again with the flag. With no binary to emit, that
+# compile stops before LLVM's passes.
+_VERBOSE_COMMAND = "info(verbose): "
+
+
+def unoptimized_bitcode_argv(build_output: str, bitcode: pathlib.Path) -> tuple[str, ...]:
+    """The compile `zig build pgso-ir --verbose` printed, changed to write the
+    module Zig generated to `bitcode` and nothing else."""
+    compiles = [
+        line.split(_VERBOSE_COMMAND, 1)[1]
+        for line in build_output.splitlines()
+        if _VERBOSE_COMMAND in line and " -femit-llvm-bc" in line
+    ]
+    if len(compiles) != 1:
+        raise PgsoError(f"pgso-ir must print one compile that emits LLVM bitcode, found {len(compiles)}")
+    argv = shlex.split(compiles[0])
+    if argv.count("-femit-llvm-bc") != 1 or argv.count("--listen=-") != 1:
+        raise PgsoError(f"unexpected pgso-ir compile: {compiles[0]}")
+    kept = [
+        argument
+        for argument in argv
+        if argument not in ("-femit-llvm-bc", "--listen=-", "-fno-emit-bin")
+        and not argument.startswith("-femit-bin")
+    ]
+    # Without `--listen=-`, `zig test` would run the tests it built.
+    no_exec = ("--test-no-exec",) if kept[1:2] == ["test"] else ()
+    return (*kept, *no_exec, "-fno-emit-bin", f"--verbose-llvm-bc={bitcode}")
+
+
 def emit_bitcode(
     toolchain: Toolchain,
     spec: ArtifactSpec,
@@ -534,46 +723,148 @@ def emit_bitcode(
     *,
     expected_sha256: str | None = None,
 ) -> str:
-    run_checked(
-        zig_build_argv(toolchain, spec, paths, emit_ir=True),
+    build = run_checked(
+        (*zig_build_argv(toolchain, spec, paths, emit_ir=True), "--verbose"),
         cwd=spec.repo_root,
         env=zig_build_env(paths),
         timeout_s=ZIG_BUILD_TIMEOUT_S,
         log_path=paths.logs / "emit-bitcode.json",
     )
+    if build.stdout_truncated or build.stderr_truncated:
+        raise PgsoError("pgso-ir output was truncated before its compile command")
+    compile_argv = unoptimized_bitcode_argv(build.stdout + "\n" + build.stderr, paths.bitcode)
+    # A compile is not byte-identical to the one before it: the path of the
+    # builtin.zig Zig generates, which the debug info records, changes on
+    # every fresh compile. A later emit in the same run must match the first,
+    # so the module is kept under the hash of the optimized one `pgso-ir`
+    # installed, which a `zig build` cache hit installs again unchanged.
+    _require_nonempty_file(paths.bitcode, "pgso-ir bitcode")
+    kept = paths.ir_cache / "pgso-unoptimized" / f"{read_sha256(paths.bitcode, 'pgso-ir bitcode')}.bc"
+    # `pgso-ir` installed the optimized module here; it must not survive.
+    remove_file(paths.bitcode, "pgso-ir bitcode")
+    try:
+        # is_file() is False on Python 3.14 for a module it cannot check,
+        # which would compile again and keep that compile instead.
+        kept_found = checked_is_file(kept)
+    except OSError as error:
+        raise PgsoError(f"could not read kept unoptimized bitcode: {path_error(kept, error)}") from error
+    if kept_found:
+        copy_file(kept, paths.bitcode, "kept unoptimized bitcode", "unoptimized bitcode")
+    else:
+        run_checked(
+            compile_argv,
+            cwd=spec.repo_root,
+            env=zig_build_env(paths),
+            timeout_s=ZIG_BUILD_TIMEOUT_S,
+            log_path=paths.logs / "emit-unoptimized-bitcode.json",
+        )
     _require_nonempty_file(paths.bitcode, "ReleaseSafe LLVM bitcode")
-    _require_bitcode_header(paths.bitcode)
+    # Zig's own writer never wraps; LLVM's wraps Darwin bitcode.
+    if read_start(paths.bitcode, 4, "ReleaseSafe LLVM bitcode") != BITCODE_MAGICS[0]:
+        raise PgsoError(f"ReleaseSafe LLVM bitcode was not written by Zig: {paths.bitcode}")
+    if not kept_found:
+        make_folder(kept.parent, "unoptimized bitcode cache")
+        staged = kept.with_name(kept.name + ".staged")
+        made = False
+        try:
+            copy_file(paths.bitcode, staged, "unoptimized bitcode", "kept unoptimized bitcode")
+            made = True
+            move_file(staged, kept, "kept unoptimized bitcode")
+        except PgsoError as error:
+            # A copy that failed was removed by copy_file, or named in its
+            # error as a partial copy that stays, so it is reported once. A
+            # whole copy whose move failed is removed here.
+            if made:
+                remove_left_file(staged, "staged unoptimized bitcode", error, made=True)
+            raise
+        except BaseException as error:
+            # Ctrl+C during or right after the copy: no copy is left behind.
+            remove_left_file(staged, "staged unoptimized bitcode", error, made=made)
+            raise
     # Every job derives instrumentation and profile use from this file, so
     # the helper attributes are part of the recorded bitcode identity.
     staged = paths.bitcode.with_name(paths.bitcode.name + ".staged")
-    run_checked(
-        ir_size_argv(toolchain, "outline-helpers", paths.bitcode, staged),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=300,
-        log_path=paths.logs / "outline-helpers.json",
-        require_empty_stderr=True,
-    )
-    _require_nonempty_file(staged, "outlined-helper bitcode")
-    _require_bitcode_header(staged)
-    os.replace(staged, paths.bitcode)
-    digest = sha256_file(paths.bitcode)
+    made = False
+    try:
+        run_checked(
+            ir_size_argv(toolchain, "outline-helpers", paths.bitcode, staged),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "outline-helpers.json",
+            require_empty_stderr=True,
+        )
+        made = True
+        _require_nonempty_file(staged, "outlined-helper bitcode")
+        _require_bitcode_header(staged)
+        move_file(staged, paths.bitcode, "ReleaseSafe LLVM bitcode")
+    except BaseException as error:
+        # Also on Ctrl+C: no outlined-helper bitcode is left behind.
+        remove_left_file(staged, "outlined-helper bitcode", error, made=made)
+        raise
+    digest = read_sha256(paths.bitcode, "ReleaseSafe LLVM bitcode")
     if expected_sha256 is not None:
         validate_bitcode_hash(paths.bitcode, expected_sha256)
     return digest
 
 
+def _removed(path: pathlib.Path) -> bool:
+    """Removes `path` if it is there. False when it is left."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
+
+
 def _require_bitcode_header(path: pathlib.Path) -> None:
-    with path.open("rb") as stream:
-        if stream.read(4) not in BITCODE_MAGICS:
-            raise PgsoError(f"invalid LLVM bitcode header: {path}")
+    if read_start(path, 4, "LLVM bitcode") not in BITCODE_MAGICS:
+        raise PgsoError(f"invalid LLVM bitcode header: {path}")
 
 
-def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None:
+def _check_size_pass_not_skipped(
+    pass_name: str,
+    stdout: str,
+    *,
+    selector: str,
+    allowed_reasons: Sequence[str] = (),
+) -> None:
+    """Fail loudly for the shipped `fx` artifact when a whole-module size pass
+    skips unexpectedly; for non-`fx` artifacts (unit tests, benchmarks), warn
+    and continue while keeping the skip in the pass summary log."""
+    try:
+        summary = json.loads(stdout)
+    except json.JSONDecodeError as error:
+        raise PgsoError(f"{pass_name} printed no JSON: {stdout!r}") from error
+    if not isinstance(summary, dict):
+        raise PgsoError(f"{pass_name} printed a non-object JSON summary: {stdout!r}")
+    skipped = summary.get("skipped")
+    if skipped is None or skipped in allowed_reasons:
+        return
+    details = []
+    if summary.get("function"):
+        details.append(f"in {summary['function']}")
+    if summary.get("user_kind"):
+        details.append(f"user={summary['user_kind']}")
+    suffix = f" ({', '.join(details)})" if details else ""
+    if selector == "fx":
+        raise PgsoError(f"{pass_name} skipped: {skipped}{suffix}")
+    emit_progress(f"warning: {selector}: {pass_name} skipped: {skipped}{suffix}")
+
+
+def rewrite_sparse_constants(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    *,
+    no_merge_functions: pathlib.Path | None = None,
+    cold_rodata_exclude_functions: pathlib.Path | None = None,
+    exclude_cold_scheduling_functions: pathlib.Path | None = None,
+) -> None:
     """Replace copies of mostly undefined constants with their defined stores,
     pack the constants that are still referenced into one blob, move
-    mostly empty writable globals to zero-fill, and read error names
-    through one function over a compact table."""
+    mostly empty writable globals to zero-fill, read error names through one
+    function over a compact table, and for `fx` and `unit_tests` lower cold
+    constant-length memory intrinsics to `nobuiltin` libc calls."""
     rewritten = paths.profile_use_bitcode.with_name(
         paths.profile_use_bitcode.name + ".sparse"
     )
@@ -609,8 +900,8 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
         require_empty_stderr=True,
     )
     _require_nonempty_file(overlaid, "overlaid-constant bitcode")
-    rewritten.unlink()
-    run_checked(
+    remove_file(rewritten, "intermediate bitcode")
+    zero_fill_result = run_checked(
         ir_size_argv(toolchain, "zero-fill-globals", overlaid, zero_filled),
         cwd=paths.root,
         env=os.environ.copy(),
@@ -619,8 +910,14 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
         require_empty_stderr=True,
     )
     _require_nonempty_file(zero_filled, "zero-filled bitcode")
-    overlaid.unlink()
-    run_checked(
+    _check_size_pass_not_skipped(
+        "zero-fill-globals",
+        zero_fill_result.stdout,
+        selector=paths.selector,
+        allowed_reasons=() if paths.selector == "fx" else ("no main",),
+    )
+    remove_file(overlaid, "intermediate bitcode")
+    compact_result = run_checked(
         ir_size_argv(toolchain, "compact-error-names", zero_filled, compacted),
         cwd=paths.root,
         env=os.environ.copy(),
@@ -629,12 +926,177 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
         require_empty_stderr=True,
     )
     _require_nonempty_file(compacted, "compacted-error-name bitcode")
-    zero_filled.unlink()
+    _check_size_pass_not_skipped(
+        "compact-error-names",
+        compact_result.stdout,
+        selector=paths.selector,
+        allowed_reasons=("no error name table",),
+    )
+    remove_file(zero_filled, "intermediate bitcode")
+    cleanup_input = compacted
+    if paths.selector in ("fx", "unit_tests"):
+        tail_merged = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".tail-merged"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "tail-merge-strings", compacted, tail_merged),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "tail-merge-strings.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(tail_merged, "tail-merged-strings bitcode")
+        remove_file(compacted, "intermediate bitcode")
+        memops = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".memops"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "cold-memops", tail_merged, memops),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "cold-memops.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(memops, "cold-memops bitcode")
+        remove_file(tail_merged, "intermediate bitcode")
+        cleanup_input = memops
+    if paths.selector in ("fx", "unit_tests"):
+        merged_similar = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".merged-similar"
+        )
+        exclude_path: pathlib.Path | None = None
+        if no_merge_functions is not None:
+            try:
+                if not checked_is_file(no_merge_functions):
+                    raise PgsoError(f"no-merge function list is missing: {display(str(no_merge_functions))}")
+                listed = no_merge_functions.read_text(encoding="utf-8", errors="surrogateescape")
+            except OSError as error:
+                # The same rule as the opt-size list in apply_profile: a list
+                # that cannot be read, or one in a folder without search
+                # permission (`checked_is_file`), is an error that names it.
+                raise PgsoError(
+                    f"could not read no-merge function list: {display(str(no_merge_functions))}: {error.strerror or error}"
+                ) from error
+            if listed.strip():
+                exclude_path = no_merge_functions
+        run_checked(
+            merge_similar_cold_argv(
+                toolchain,
+                cleanup_input,
+                merged_similar,
+                exclude_functions=exclude_path,
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "merge-similar-cold.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(merged_similar, "merge-similar-cold bitcode")
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = merged_similar
+        compressed_rodata = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".cold-rodata"
+        )
+        cold_exclude_path: pathlib.Path | None = exclude_path
+        if cold_rodata_exclude_functions is not None:
+            try:
+                # checked_is_file: on 3.14 is_file() says False for a file in
+                # a folder that cannot be searched, and the list was missing.
+                if not checked_is_file(cold_rodata_exclude_functions):
+                    raise PgsoError(
+                        f"cold-rodata exclude list is missing: {display(str(cold_rodata_exclude_functions))}"
+                    )
+                cold_listed = cold_rodata_exclude_functions.read_text(
+                    encoding="utf-8", errors="surrogateescape"
+                )
+            except OSError as error:
+                raise PgsoError(
+                    f"could not read cold-rodata exclude list: "
+                    f"{display(str(cold_rodata_exclude_functions))}: {error.strerror or error}"
+                ) from error
+            if not cold_listed.strip():
+                raise PgsoError(
+                    f"cold-rodata exclude list is empty: {display(str(cold_rodata_exclude_functions))}"
+                )
+            cold_exclude_path = cold_rodata_exclude_functions
+        cold_rodata_options = (
+            ("--exclude-functions", str(cold_exclude_path))
+            if cold_exclude_path is not None
+            else ()
+        )
+        cold_rodata_result = run_checked(
+            ir_size_argv(
+                toolchain,
+                "compress-cold-rodata",
+                cleanup_input,
+                compressed_rodata,
+                options=cold_rodata_options,
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "compress-cold-rodata.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(compressed_rodata, "compress-cold-rodata bitcode")
+        _check_size_pass_not_skipped(
+            "compress-cold-rodata",
+            cold_rodata_result.stdout,
+            selector=paths.selector,
+            allowed_reasons=(),
+        )
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = compressed_rodata
+        ptr_overlaid = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".ptr-overlaid"
+        )
+        run_checked(
+            ir_size_argv(toolchain, "overlay-pointer-constants", cleanup_input, ptr_overlaid),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "overlay-pointer-constants.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(ptr_overlaid, "pointer-overlaid bitcode")
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = ptr_overlaid
+    if toolchain.target == "aarch64-linux" and paths.selector in ("fx", "unit_tests"):
+        cold_sched = paths.profile_use_bitcode.with_name(
+            paths.profile_use_bitcode.name + ".cold-sched"
+        )
+        sched_options: tuple[str, ...] = ()
+        if exclude_cold_scheduling_functions is not None:
+            _require_nonempty_file(
+                exclude_cold_scheduling_functions,
+                "cold-arm64-scheduling exclude function list",
+            )
+            sched_options = ("--exclude-functions", str(exclude_cold_scheduling_functions))
+        run_checked(
+            ir_size_argv(
+                toolchain,
+                "cold-arm64-scheduling",
+                cleanup_input,
+                cold_sched,
+                sched_options,
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / "cold-arm64-scheduling.json",
+            require_empty_stderr=True,
+        )
+        _require_nonempty_file(cold_sched, "cold-arm64-scheduling bitcode")
+        remove_file(cleanup_input, "intermediate bitcode")
+        cleanup_input = cold_sched
     run_checked(
         (
             str(toolchain.opt),
             *SPARSE_CLEANUP_FLAGS,
-            str(compacted),
+            str(cleanup_input),
             "-o",
             str(paths.profile_use_bitcode),
         ),
@@ -645,11 +1107,11 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
         require_empty_stderr=True,
     )
     _require_nonempty_file(paths.profile_use_bitcode, "profile-use bitcode")
-    compacted.unlink()
+    remove_file(cleanup_input, "intermediate bitcode")
 
 
 def validate_bitcode_hash(path: pathlib.Path, expected_sha256: str) -> None:
-    actual_sha256 = sha256_file(path)
+    actual_sha256 = read_sha256(path, "bitcode")
     if actual_sha256 != expected_sha256:
         raise PgsoError(
             "bitcode identity mismatch: "
@@ -686,7 +1148,7 @@ def validate_archive_unchanged(
     archive: pathlib.Path,
     expected_sha256: str,
 ) -> None:
-    actual_sha256 = sha256_file(archive)
+    actual_sha256 = read_sha256(archive, "compiler runtime archive")
     if actual_sha256 != expected_sha256:
         raise PgsoError(
             "compiler runtime archive changed during extraction: "
@@ -729,13 +1191,17 @@ def _extract_compiler_runtime(
     log_stem: str = "compiler-runtime",
 ) -> pathlib.Path:
     directory = paths.compiler_runtime if destination is None else destination
-    directory.mkdir(parents=True, exist_ok=True)
-    if any(directory.iterdir()):
+    make_folder(directory, "compiler runtime extraction directory")
+    try:
+        occupied = any(directory.iterdir())
+    except OSError as error:
+        raise PgsoError(f"could not read compiler runtime extraction directory: {path_error(directory, error)}") from error
+    if occupied:
         raise PgsoError(
             f"compiler runtime extraction directory is not empty: "
             f"{directory}"
         )
-    archive_sha256 = sha256_file(archive)
+    archive_sha256 = read_sha256(archive, "compiler runtime archive")
     listed = run_checked(
         (str(toolchain.llvm_ar), "t", str(archive)),
         cwd=directory,
@@ -778,10 +1244,10 @@ def collect_instrumented_profile(
     training_name: str,
     timeout_s: float = 60,
 ) -> tuple[pathlib.Path, ...]:
-    if re.fullmatch(r"[a-z0-9][a-z0-9-]*", training_name) is None:
+    if not is_scenario_name(training_name):
         raise PgsoError(f"invalid instrumented training name: {training_name}")
     _require_nonempty_file(paths.instrumented_binary, "instrumented executable")
-    before = set(paths.raw_profiles.glob("*.profraw"))
+    before = raw_profiles(paths.raw_profiles)
     environment = _runtime_environment(paths)
     environment["LLVM_PROFILE_FILE"] = str(paths.raw_profile_pattern)
     run_checked(
@@ -792,7 +1258,7 @@ def collect_instrumented_profile(
         log_path=paths.logs / f"instrumented-{training_name}.json",
         require_empty_stderr=True,
     )
-    generated = tuple(sorted(set(paths.raw_profiles.glob("*.profraw")) - before))
+    generated = tuple(sorted(raw_profiles(paths.raw_profiles) - before))
     if len(generated) != 1:
         raise PgsoError(
             f"instrumented {training_name} must create one raw profile; "
@@ -860,13 +1326,19 @@ def merge_profile_batch(
     for raw_profile in raw_profiles:
         _require_nonempty_file(raw_profile, "raw profile")
     inputs: list[pathlib.Path] = []
-    if merged_profile.exists():
+    try:
+        # exists() is False on Python 3.14 for a path it cannot check, which
+        # would merge without the profiles merged so far.
+        accumulated = present(merged_profile)
+    except OSError as error:
+        raise PgsoError(f"could not read merged profile accumulator: {path_error(merged_profile, error)}") from error
+    if accumulated:
         _require_nonempty_file(merged_profile, "merged profile accumulator")
         inputs.append(merged_profile)
     inputs.extend(raw_profiles)
     _merge_profiles(toolchain, inputs, merged_profile, log_path)
     for raw_profile in raw_profiles:
-        raw_profile.unlink()
+        remove_file(raw_profile, "raw profile")
     return len(raw_profiles)
 
 
@@ -876,24 +1348,33 @@ def _merge_profiles(
     output: pathlib.Path,
     log_path: pathlib.Path,
 ) -> None:
-    output.parent.mkdir(parents=True, exist_ok=True)
+    make_folder(output.parent, "merged profile folder")
     temporary = output.with_name(f".{output.name}.{uuid.uuid4().hex}.tmp")
-    run_checked(
-        (
-            str(toolchain.llvm_profdata),
-            "merge",
-            "-o",
-            str(temporary),
-            *(str(path) for path in inputs),
-        ),
-        cwd=output.parent,
-        env=os.environ.copy(),
-        timeout_s=300,
-        log_path=log_path,
-        require_empty_stderr=True,
-    )
-    _require_nonempty_file(temporary, "temporary merged profile")
-    os.replace(temporary, output)
+    made = False
+    try:
+        run_checked(
+            (
+                str(toolchain.llvm_profdata),
+                "merge",
+                "-o",
+                str(temporary),
+                *(str(path) for path in inputs),
+            ),
+            cwd=output.parent,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=log_path,
+            require_empty_stderr=True,
+        )
+        # llvm-profdata ended well, so the profile is there, even when its
+        # folder can no longer be searched.
+        made = True
+        _require_nonempty_file(temporary, "temporary merged profile")
+        move_file(temporary, output, "merged profile")
+    except BaseException as error:
+        # Also on Ctrl+C: llvm-profdata may have made the temporary profile.
+        remove_left_file(temporary, "merged profile", error, made=made)
+        raise
 
 
 def keep_startup_profile(
@@ -909,7 +1390,12 @@ def keep_startup_profile(
     """
     if not raw_profiles:
         raise PgsoError("startup scenario produced no raw profile")
-    if output.exists():
+    try:
+        # exists() is False on Python 3.14 for a path it cannot check.
+        kept = present(output)
+    except OSError as error:
+        raise PgsoError(f"could not read startup profile: {path_error(output, error)}") from error
+    if kept:
         raise PgsoError(f"startup profile already exists: {output}")
     for raw_profile in raw_profiles:
         _require_nonempty_file(raw_profile, "raw profile")
@@ -1009,19 +1495,19 @@ def exempt_cold_startup_functions(
     shown = paths.logs / "startup-functions.txt"
     profdata("show", "--all-functions", "--counts", str(startup_profile), "-o", str(shown),
              log_name="startup-functions.json")
-    startup = executed_functions(shown.read_text(encoding="utf-8"))
+    startup = executed_functions(read_text(shown, "startup function listing"))
     if not startup:
         raise PgsoError("startup profiles executed no functions")
 
     probe = paths.candidate / f"{paths.binary_name}.startup-probe.bc"
-    run_checked(
+    probe_result = run_checked(
         profile_use_argv(toolchain, paths, paths.merged_profile, output=probe),
         cwd=paths.root,
         env=os.environ.copy(),
         timeout_s=900,
         log_path=paths.logs / "startup-probe-profile-use.json",
-        require_empty_stderr=True,
     )
+    check_profile_use_stderr(probe_result.stderr)
     _require_bitcode_header(probe)
     attributes_path = paths.logs / "startup-probe-attributes.json"
     run_checked(
@@ -1032,7 +1518,11 @@ def exempt_cold_startup_functions(
         log_path=paths.logs / "startup-probe-minsize.json",
         require_empty_stderr=True,
     )
-    attributes = json.loads(attributes_path.read_text(encoding="utf-8"))
+    attributes = json.loads(read_text(attributes_path, "startup probe attributes"))
+    if not isinstance(attributes, dict):
+        raise PgsoError(
+            f"minsize-functions wrote a non-object JSON summary: {attributes!r}"
+        )
     defined = set(attributes["defined"])
     cold = set(attributes["minsize"])
     benchmark_functions: set[str] = set()
@@ -1041,46 +1531,471 @@ def exempt_cold_startup_functions(
         listing = paths.logs / f"startup-benchmark-functions-{index}.txt"
         profdata("show", "--all-functions", "--counts", str(benchmark_profile), "-o", str(listing),
                  log_name=f"startup-benchmark-functions-{index}.json")
-        benchmark_functions |= executed_functions(listing.read_text(encoding="utf-8"))
+        benchmark_functions |= executed_functions(read_text(listing, "benchmark function listing"))
     exempt = (startup & cold) - benchmark_functions
 
     text_profile = paths.logs / "production.proftext"
     profdata("merge", "--text", str(paths.merged_profile), "-o", str(text_profile),
              log_name="production-to-text.json")
-    filtered, removed = remove_profile_records(text_profile.read_text(encoding="utf-8"), exempt)
+    filtered, removed = remove_profile_records(read_text(text_profile, "production text profile"), exempt)
     if removed != exempt:
         raise PgsoError(
             f"cold startup functions without a profile record: {sorted(exempt - removed)[:8]}"
         )
     filtered_text = paths.logs / "production-startup-exempt.proftext"
-    filtered_text.write_text(filtered, encoding="utf-8")
+    write_text(filtered_text, filtered, "startup-exempt text profile")
     original = paths.profiles / "merged-before-startup-exemption.profdata"
-    shutil.copy2(paths.merged_profile, original)
+    copy_file(paths.merged_profile, original, "merged profile", "profile before startup exemption")
     _merge_profiles(toolchain, (filtered_text,), paths.merged_profile, paths.logs / "production-startup-exempt.json")
 
     startup_order = paths.logs / "startup-profile.order"
     profdata("order", str(startup_profile), "-o", str(startup_order), log_name="startup-profile-order.json")
     first_use = [
         line.strip()
-        for line in startup_order.read_text(encoding="utf-8").splitlines()
+        for line in read_text(startup_order, "startup profile order").splitlines()
         if line.strip() and not line.startswith("#")
     ]
     order = first_use + sorted(startup - set(first_use))
-    paths.startup_order.write_text("".join(f"{name}\n" for name in order), encoding="utf-8")
+    write_text(paths.startup_order, "".join(f"{name}\n" for name in order), "startup order")
+    write_text(paths.startup_exempt, "".join(f"{name}\n" for name in sorted(exempt)), "startup exemption list")
     return {
         "scenarios": list(scenarios),
-        "startup_profile_sha256": sha256_file(startup_profile),
+        "startup_profile_sha256": read_sha256(startup_profile, "startup profile"),
         "startup_functions": len(startup),
         "exempt_functions": len(exempt),
         "kept_for_benchmarks": len(startup & cold & benchmark_functions),
         "kept_hot_functions": len((startup & defined) - cold),
         "not_defined_functions": len(startup - defined),
         "records_removed": len(removed),
-        "profile_before_sha256": sha256_file(original),
-        "profile_sha256": sha256_file(paths.merged_profile),
+        "profile_before_sha256": read_sha256(original, "profile before startup exemption"),
+        "profile_sha256": read_sha256(paths.merged_profile, "merged profile"),
         "startup_order_functions": len(order),
-        "startup_order_sha256": sha256_file(paths.startup_order),
+        "startup_order_sha256": read_sha256(paths.startup_order, "startup order"),
+        "startup_exempt_sha256": read_sha256(paths.startup_exempt, "startup exemption list"),
     }
+
+
+def collect_no_merge_functions(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    *,
+    benchmark_profiles: Sequence[pathlib.Path] = (),
+    startup_scenarios: Sequence[str] = (),
+) -> pathlib.Path | None:
+    """Write every function executed by a benchmark or startup profile to
+    `paths.no_merge_functions` so `merge-similar-cold` leaves them untouched."""
+    profiles: list[tuple[str, pathlib.Path]] = []
+    for index, profile in enumerate(benchmark_profiles):
+        _require_nonempty_file(profile, "benchmark training profile")
+        profiles.append((f"benchmark-{index}", profile))
+    for name in startup_scenarios:
+        profile = paths.startup_profiles / f"{name}.profdata"
+        _require_nonempty_file(profile, "startup profile")
+        profiles.append((f"startup-{name}", profile))
+    if not profiles:
+        return None
+    excluded: set[str] = set()
+    for tag, profile in profiles:
+        listing = paths.logs / f"no-merge-{tag}.txt"
+        run_checked(
+            (
+                str(toolchain.llvm_profdata),
+                "show",
+                "--all-functions",
+                "--counts",
+                str(profile),
+                "-o",
+                str(listing),
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=300,
+            log_path=paths.logs / f"no-merge-{tag}.json",
+            require_empty_stderr=True,
+        )
+        excluded |= executed_functions(read_text(listing, "no-merge function listing", errors="surrogateescape"))
+    if not excluded:
+        if paths.selector == "fx":
+            raise PgsoError("benchmark and startup profiles executed no functions")
+        return None
+    write_text(
+        paths.no_merge_functions,
+        "".join(f"{name}\n" for name in sorted(excluded)),
+        "no-merge function list",
+        errors="surrogateescape",
+    )
+    return paths.no_merge_functions
+
+
+_COLD_RODATA_CLI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("completion-zsh", ("completion", "zsh")),
+    ("mcp-help", ("mcp", "--help")),
+    ("config-help", ("config", "--help")),
+)
+
+_COLD_RODATA_POPULATED_CLI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("sessions-populated-json", ("sessions", "--json")),
+    ("sessions-populated-text", ("sessions",)),
+    ("status-populated-json", ("status", "--json")),
+    ("status-populated-text", ("status",)),
+    ("config-populated-json", ("config", "--json")),
+    ("mcp-list-populated-json", ("mcp", "list", "--json")),
+    ("mcp-list-populated-text", ("mcp", "list")),
+)
+
+_COLD_RODATA_TUI_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("tui-first-frame", ()),
+    ("tui-debug-record", ("FX_DEBUG_RECORD=1",)),
+)
+
+
+def _prepare_populated_probe_home(
+    paths: PipelinePaths,
+    *,
+    session_fixture_script: pathlib.Path,
+    root_dir: pathlib.Path,
+    base_root: pathlib.Path,
+    base_env: Mapping[str, str],
+) -> tuple[pathlib.Path, pathlib.Path, dict[str, str]]:
+    """Create a hermetic populated user profile (projected sessions,
+    settings.json with model/workspace overrides, mcp.json with stdio + http
+    entries, workspace .fx.json, and a skill) for cold-rodata exclusion probes."""
+    pop_home = base_root / "populated-home"
+    pop_ws = base_root / "populated-workspace"
+    make_folder(pop_home, "cold-rodata populated home")
+    make_folder(pop_ws, "cold-rodata populated workspace")
+    run_checked(
+        (
+            sys.executable,
+            str(session_fixture_script),
+            "--home",
+            str(pop_home),
+            "--workspace",
+            str(pop_ws),
+            "--sessions",
+            "4",
+            "--log-size",
+            "4096",
+        ),
+        cwd=root_dir,
+        env=dict(base_env),
+        timeout_s=30,
+        log_path=paths.logs / "cold-rodata-probe-populated-fixture.json",
+    )
+    pop_fx_dir = pop_home / ".fx"
+    make_folder(pop_fx_dir, "cold-rodata populated profile folder")
+    resolved_ws = str(resolved(pop_ws, "cold-rodata populated workspace"))
+    write_text(
+        pop_fx_dir / "settings.json",
+        json.dumps(
+            {
+                "effort": "high",
+                "model": "anthropic/claude-opus-4.7",
+                "permission_mode": "auto",
+                "workspaces": {
+                    resolved_ws: {
+                        "effort": "medium",
+                        "model": "openai/gpt-5.4",
+                    }
+                },
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        "cold-rodata populated settings",
+    )
+    write_text(
+        pop_fx_dir / "mcp.json",
+        json.dumps(
+            {
+                "mcpServers": {
+                    "sample-http": {
+                        "type": "http",
+                        "url": "http://127.0.0.1:9/mcp",
+                    },
+                    "sample-stdio": {
+                        "args": ["--flag"],
+                        "command": "/usr/bin/true",
+                        "env": {"DEMO": "1"},
+                    },
+                }
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        "cold-rodata populated MCP config",
+    )
+    write_text(
+        pop_ws / ".fx.json",
+        json.dumps({"max_agent_steps": 40}, sort_keys=True) + "\n",
+        "cold-rodata populated project config",
+    )
+    skill_dir = pop_fx_dir / "skills" / "sample-skill"
+    make_folder(skill_dir, "cold-rodata populated skill folder")
+    write_text(
+        skill_dir / "SKILL.md",
+        "---\nname: sample-skill\ndescription: Sample skill\n---\n# Sample\n",
+        "cold-rodata populated skill",
+    )
+    populated_env = hermetic_environment(pop_home)
+    populated_env.update(
+        {
+            "FX_HOME": str(pop_fx_dir),
+            "FX_SOUND": "0",
+            "FX_AUTO_UPGRADE": "0",
+            "FX_TEST_SKIP_ONBOARDING": "1",
+            "NO_COLOR": "1",
+        }
+    )
+    return pop_home, pop_ws, populated_env
+
+
+def _probe_input_is_file(path: pathlib.Path, what: str) -> bool:
+    """checked_is_file(path); a path that is there and cannot be checked,
+    such as one in a folder that cannot be searched, is PgsoError `could not
+    read <what>: <path>: ...`, not a missing file."""
+    try:
+        return checked_is_file(path)
+    except OSError as error:
+        raise PgsoError(f"could not read {what}: {path_error(path, error)}") from error
+
+
+def _probe_profile_paths(probe_dir: pathlib.Path, tag: str) -> list[pathlib.Path]:
+    """The raw profiles of the cold-rodata probe `tag` in `probe_dir`, in name
+    order (matching_names). Path.glob gives no names for a folder it cannot
+    list; such a folder is PgsoError `could not read cold-rodata probe
+    profile folder: ...`."""
+    try:
+        names = matching_names(probe_dir, f"{tag}-*.profraw")
+    except OSError as error:
+        raise PgsoError(f"could not read cold-rodata probe profile folder: {path_error(probe_dir, error)}") from error
+    return [probe_dir / name for name in sorted(names)]
+
+
+def _remove_stale_probe_profiles(probe_dir: pathlib.Path, tag: str) -> None:
+    """Removes the raw profiles that an earlier run of the probe `tag` left in
+    `probe_dir`. A folder that cannot be listed is a named error before the
+    probe runs: with Path.glob the old profiles stayed, and the probe ran for
+    up to a minute before its profiles could not be read."""
+    for stale in _probe_profile_paths(probe_dir, tag):
+        remove_file(stale, "stale cold-rodata probe profile", missing_ok=True)
+
+
+def _probe_profiles(probe_dir: pathlib.Path, tag: str) -> list[pathlib.Path]:
+    """The non-empty raw profiles that the cold-rodata probe `tag` wrote in
+    `probe_dir`, in name order. Path.glob gives no names for a folder it
+    cannot list, and on 3.14 is_file() says False in a folder that cannot be
+    searched, so the probe looked as if it wrote nothing; each is a named
+    error now."""
+    paths = _probe_profile_paths(probe_dir, tag)
+    return [path for path in paths if _probe_input_is_file(path, "cold-rodata probe profile") and read_size(path, "cold-rodata probe profile") > 0]
+
+
+def collect_cold_rodata_exclude_functions(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    *,
+    no_merge_functions: pathlib.Path | None = None,
+    instrumented_binary: pathlib.Path | None = None,
+    repo_root: pathlib.Path | None = None,
+) -> pathlib.Path | None:
+    """Build the function exclusion list for `compress-cold-rodata`: every
+    function in `no_merge_functions` (benchmarks + 4 direct startup scenarios)
+    plus the functions executed by bare TUI first-frame launches (normal and
+    `FX_DEBUG_RECORD=1`) and the three short cold CLI commands
+    (`completion zsh`, `mcp --help`, `config --help`) on THIS build's
+    instrumented binary."""
+    excluded: set[str] = set()
+    if no_merge_functions is not None:
+        try:
+            # checked_is_file: on 3.14 is_file() says False for a file in a
+            # folder that cannot be searched, and the list was missing.
+            if not checked_is_file(no_merge_functions):
+                raise PgsoError(
+                    f"no-merge function list is missing: {display(str(no_merge_functions))}"
+                )
+            excluded |= {
+                line.strip()
+                for line in no_merge_functions.read_text(
+                    encoding="utf-8", errors="surrogateescape"
+                ).splitlines()
+                if line.strip()
+            }
+        except OSError as error:
+            raise PgsoError(
+                f"could not read no-merge function list: "
+                f"{display(str(no_merge_functions))}: {error.strerror or error}"
+            ) from error
+    if paths.selector != "fx":
+        return no_merge_functions
+    if instrumented_binary is None or not _probe_input_is_file(instrumented_binary, "instrumented binary"):
+        raise PgsoError(
+            "cold-rodata exclusion probes require an instrumented binary for fx"
+        )
+    root_dir = repo_root or pathlib.Path(__file__).resolve().parents[2]
+    first_frame_script = root_dir / "benchmarks" / "first_frame.py"
+    if not _probe_input_is_file(first_frame_script, "cold-rodata TUI probe script"):
+        raise PgsoError(
+            f"cold-rodata TUI probe script is missing: {display(str(first_frame_script))}"
+        )
+    session_fixture_script = root_dir / "benchmarks" / "session_list_fixture.py"
+    if not _probe_input_is_file(session_fixture_script, "cold-rodata session fixture script"):
+        raise PgsoError(
+            f"cold-rodata session fixture script is missing: {display(str(session_fixture_script))}"
+        )
+    probe_dir = paths.profiles / "cold-rodata-probes"
+    make_folder(probe_dir, "cold-rodata probe profile folder")
+    raw_files: list[pathlib.Path] = []
+    with tempfile.TemporaryDirectory(prefix="fx-pgso-rodata-probe-") as tmp_home:
+        tmp_root = pathlib.Path(tmp_home)
+        base_env = hermetic_environment(tmp_root)
+        base_env.update(
+            {
+                "FX_SOUND": "0",
+                "FX_AUTO_UPGRADE": "0",
+                "FX_TEST_SKIP_ONBOARDING": "1",
+                "NO_COLOR": "1",
+            }
+        )
+        for tag, argv in _COLD_RODATA_CLI_PROBES:
+            _remove_stale_probe_profiles(probe_dir, tag)
+            pattern = probe_dir / f"{tag}-%m-%p-%c.profraw"
+            run_checked(
+                (str(instrumented_binary), *argv),
+                cwd=paths.root,
+                env={**base_env, "LLVM_PROFILE_FILE": str(pattern)},
+                timeout_s=30,
+                log_path=paths.logs / f"cold-rodata-probe-{tag}.json",
+            )
+            produced = _probe_profiles(probe_dir, tag)
+            if not produced:
+                raise PgsoError(
+                    f"cold-rodata probe '{tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
+                )
+            raw_files.extend(produced)
+        _pop_home, pop_ws, populated_env = _prepare_populated_probe_home(
+            paths,
+            session_fixture_script=session_fixture_script,
+            root_dir=root_dir,
+            base_root=tmp_root,
+            base_env=base_env,
+        )
+        for tag, argv in _COLD_RODATA_POPULATED_CLI_PROBES:
+            _remove_stale_probe_profiles(probe_dir, tag)
+            pattern = probe_dir / f"{tag}-%m-%p-%c.profraw"
+            run_checked(
+                (str(instrumented_binary), *argv),
+                cwd=pop_ws,
+                env={**populated_env, "LLVM_PROFILE_FILE": str(pattern)},
+                timeout_s=30,
+                log_path=paths.logs / f"cold-rodata-probe-{tag}.json",
+            )
+            produced = _probe_profiles(probe_dir, tag)
+            if not produced:
+                raise PgsoError(
+                    f"cold-rodata probe '{tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
+                )
+            raw_files.extend(produced)
+        for tui_tag, extra_env in _COLD_RODATA_TUI_PROBES:
+            _remove_stale_probe_profiles(probe_dir, tui_tag)
+            tui_pattern = probe_dir / f"{tui_tag}-%m-%p-%c.profraw"
+            tui_argv: list[str] = [
+                sys.executable,
+                str(first_frame_script),
+                "--isolated-home",
+                "--runs",
+                "1",
+                "--warmup",
+                "0",
+                "--window",
+                "0.5",
+                "--binary",
+                str(instrumented_binary),
+                "--env",
+                f"LLVM_PROFILE_FILE={tui_pattern}",
+                "--env",
+                "FX_SOUND=0",
+                "--env",
+                "FX_TEST_SKIP_ONBOARDING=1",
+            ]
+            for entry in extra_env:
+                tui_argv.extend(("--env", entry))
+            run_checked(
+                tuple(tui_argv),
+                cwd=root_dir,
+                env=base_env,
+                timeout_s=60,
+                log_path=paths.logs / f"cold-rodata-probe-{tui_tag}.json",
+            )
+            tui_produced = _probe_profiles(probe_dir, tui_tag)
+            if not tui_produced:
+                raise PgsoError(
+                    f"cold-rodata probe '{tui_tag}' wrote no non-empty raw profile in {display(str(probe_dir))}"
+                )
+            raw_files.extend(tui_produced)
+    merged_probe = probe_dir / "probes.profdata"
+    run_checked(
+        (
+            str(toolchain.llvm_profdata),
+            "merge",
+            "-output",
+            str(merged_probe),
+            *(str(p) for p in raw_files),
+        ),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=120,
+        log_path=paths.logs / "cold-rodata-probes-merge.json",
+        require_empty_stderr=True,
+    )
+    listing = paths.logs / "cold-rodata-probes.txt"
+    run_checked(
+        (
+            str(toolchain.llvm_profdata),
+            "show",
+            "--all-functions",
+            "--counts",
+            str(merged_probe),
+            "-o",
+            str(listing),
+        ),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=120,
+        log_path=paths.logs / "cold-rodata-probes-show.json",
+        require_empty_stderr=True,
+    )
+    probe_functions = executed_functions(
+        read_text(listing, "cold-rodata probe function listing", errors="surrogateescape")
+    )
+    added = probe_functions - excluded
+    if not added:
+        raise PgsoError(
+            "cold-rodata probes added no new functions beyond no-merge-functions.txt "
+            f"(probe executed {len(probe_functions)}, base had {len(excluded)})"
+        )
+    base_count = len(excluded)
+    excluded |= added
+    summary = {
+        "base_functions": base_count,
+        "probe_functions": len(probe_functions),
+        "added_functions": len(added),
+        "total_excluded": len(excluded),
+        "raw_profiles": len(raw_files),
+    }
+    write_text(
+        paths.logs / "cold-rodata-probes-summary.json",
+        json.dumps(summary, sort_keys=True) + "\n",
+        "cold-rodata probe summary",
+    )
+    output = paths.logs / "cold-rodata-exclude.txt"
+    write_text(
+        output,
+        "".join(f"{name}\n" for name in sorted(excluded)),
+        "cold-rodata exclude list",
+        errors="surrogateescape",
+    )
+    return output
 
 
 def _defined_external_symbols(
@@ -1127,32 +2042,100 @@ def apply_profile(
     expected_bitcode_sha256: str,
     *,
     profile_path: pathlib.Path | None = None,
+    opt_size_functions: pathlib.Path | None = None,
     no_outline_functions: pathlib.Path | None = None,
+    no_merge_functions: pathlib.Path | None = None,
+    cold_rodata_exclude_functions: pathlib.Path | None = None,
     production_flags: bool = False,
+    stderr_check: Callable[[str], None] | None = None,
 ) -> pathlib.Path:
     """Apply the profile, then outline and clean up the result.
 
+    The functions listed in `opt_size_functions`, one per line, are marked
+    `optsize` (never `minsize`) before profile use so exempted cold startup
+    functions compile for size at `-Os` without `minsize` or `cold-memops`.
     The functions listed in `no_outline_functions`, one per line, are marked
-    `nooutline` first, so neither outliner moves their code into shared
-    helpers placed elsewhere. `production_flags` gives a benchmark the
-    production profile-use flags.
+    `nooutline` before outlining, so neither outliner moves their code into
+    shared helpers placed elsewhere. `production_flags` gives a benchmark the
+    production profile-use flags. `stderr_check` judges what profile use
+    wrote to stderr, `check_profile_use_stderr` when it is None; only
+    scripts/pgso/stale.py, which applies an older commit's profile, passes
+    another rule.
     """
     validate_bitcode_hash(paths.bitcode, expected_bitcode_sha256)
     profile = profile_path or paths.merged_profile
     _require_nonempty_file(profile, "merged profile")
-    run_checked(
-        profile_use_argv(
-            toolchain,
-            paths,
-            profile,
-            production_flags=production_flags,
-        ),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=900,
-        log_path=paths.logs / "profile-use.json",
-        require_empty_stderr=True,
-    )
+    profile_use_input: pathlib.Path | None = None
+    staged_opt_size: pathlib.Path | None = None
+    listed = ""
+    if opt_size_functions is not None:
+        try:
+            if not checked_is_file(opt_size_functions):
+                raise PgsoError(f"opt-size function list is missing: {display(str(opt_size_functions))}")
+            listed = opt_size_functions.read_text(encoding="utf-8")
+        except UnicodeDecodeError as error:
+            # The same rule as ir_size.py's opt-size: a list that is not UTF-8
+            # is an error that names the file, not a traceback. display()
+            # escapes a line feed in the path too, so the error stays one line.
+            raise PgsoError(
+                f"opt-size function list is not UTF-8: {display(str(opt_size_functions))}: {error}"
+            ) from error
+        except OSError as error:
+            # A list that cannot be read, such as one without read permission
+            # or in a folder without search permission (`checked_is_file`),
+            # is an error that names the file too.
+            raise PgsoError(
+                f"could not read opt-size function list: {display(str(opt_size_functions))}: {error.strerror or error}"
+            ) from error
+    # The opt-size run that writes the staged module is inside the cleanup
+    # too, so a failed run, a bad header, or Ctrl+C there leaves no module.
+    opt_size_made = False
+    try:
+        if listed.strip():
+            staged_opt_size = paths.candidate / f"{paths.binary_name}.opt-size.bc"
+            run_checked(
+                ir_size_argv(
+                    toolchain,
+                    "opt-size",
+                    paths.bitcode,
+                    staged_opt_size,
+                    ("--functions", str(opt_size_functions)),
+                ),
+                cwd=paths.root,
+                env=os.environ.copy(),
+                timeout_s=900,
+                log_path=paths.logs / "opt-size.json",
+                require_empty_stderr=True,
+            )
+            # ir_size ended well, so the module is there, even when its
+            # folder can no longer be searched.
+            opt_size_made = True
+            _require_bitcode_header(staged_opt_size)
+            profile_use_input = staged_opt_size
+        profile_use = run_checked(
+            profile_use_argv(
+                toolchain,
+                paths,
+                profile,
+                input_bitcode=profile_use_input,
+                production_flags=production_flags,
+            ),
+            cwd=paths.root,
+            env=os.environ.copy(),
+            timeout_s=900,
+            log_path=paths.logs / "profile-use.json",
+        )
+        (stderr_check or check_profile_use_stderr)(profile_use.stderr)
+    except BaseException as error:
+        # The first error stays the one raised; a staged module left behind
+        # is noted on it, when ir_size made it or it is still to be seen. A
+        # module never made gets no note: in a folder that cannot be
+        # searched its removal fails too.
+        if staged_opt_size is not None and not _removed(staged_opt_size) and (opt_size_made or os.path.lexists(staged_opt_size)):
+            error.add_note(f"the staged opt-size bitcode {display(str(staged_opt_size))} could not be removed")
+        raise
+    if staged_opt_size is not None:
+        remove_file(staged_opt_size, "staged opt-size bitcode", missing_ok=True)
     _require_nonempty_file(
         paths.profile_use_base_bitcode,
         "whole-program profile-use bitcode",
@@ -1162,22 +2145,29 @@ def apply_profile(
         marked = paths.profile_use_base_bitcode.with_name(
             paths.profile_use_base_bitcode.name + ".no-outline.bc"
         )
-        run_checked(
-            ir_size_argv(
-                toolchain,
-                "no-outline",
-                paths.profile_use_base_bitcode,
-                marked,
-                ("--functions", str(no_outline_functions)),
-            ),
-            cwd=paths.root,
-            env=os.environ.copy(),
-            timeout_s=900,
-            log_path=paths.logs / "no-outline.json",
-            require_empty_stderr=True,
-        )
-        _require_bitcode_header(marked)
-        os.replace(marked, paths.profile_use_base_bitcode)
+        made = False
+        try:
+            run_checked(
+                ir_size_argv(
+                    toolchain,
+                    "no-outline",
+                    paths.profile_use_base_bitcode,
+                    marked,
+                    ("--functions", str(no_outline_functions)),
+                ),
+                cwd=paths.root,
+                env=os.environ.copy(),
+                timeout_s=900,
+                log_path=paths.logs / "no-outline.json",
+                require_empty_stderr=True,
+            )
+            made = True
+            _require_bitcode_header(marked)
+            move_file(marked, paths.profile_use_base_bitcode, "profile-use base bitcode")
+        except BaseException as error:
+            # Also on Ctrl+C: no no-outline bitcode is left behind.
+            remove_left_file(marked, "no-outline bitcode", error, made=made)
+            raise
     if paths.selector != "fx":
         _outline_without_folded_constants(
             toolchain,
@@ -1186,7 +2176,11 @@ def apply_profile(
             paths.profile_use_bitcode,
             "profile-use",
         )
-        rewrite_sparse_constants(toolchain, paths)
+        rewrite_sparse_constants(
+            toolchain,
+            paths,
+            exclude_cold_scheduling_functions=no_outline_functions,
+        )
         return paths.profile_use_bitcode
 
     original_symbols = _defined_external_symbols(
@@ -1210,7 +2204,13 @@ def apply_profile(
         require_empty_stderr=True,
     )
     _require_nonempty_file(paths.profile_use_bitcode, "profile-use bitcode")
-    rewrite_sparse_constants(toolchain, paths)
+    rewrite_sparse_constants(
+        toolchain,
+        paths,
+        no_merge_functions=no_merge_functions,
+        cold_rodata_exclude_functions=cold_rodata_exclude_functions,
+        exclude_cold_scheduling_functions=no_outline_functions,
+    )
     outlined_symbols = _defined_external_symbols(
         toolchain,
         paths.profile_use_bitcode,
@@ -1224,13 +2224,12 @@ def apply_profile(
     return paths.profile_use_bitcode
 
 
-def _outline_without_folded_constants(
+def _rewrite_outliner_input(
     toolchain: Toolchain,
     paths: PipelinePaths,
     source: pathlib.Path,
-    output: pathlib.Path,
     name: str,
-) -> None:
+) -> pathlib.Path:
     expanded = source.with_name(source.name + ".expanded.bc")
     run_checked(
         ir_size_argv(toolchain, "expand-constant-exprs", source, expanded),
@@ -1261,7 +2260,17 @@ def _outline_without_folded_constants(
         require_empty_stderr=True,
     )
     _require_bitcode_header(widened)
-    _outline_excluding_dropped_outputs(toolchain, paths, widened, output, name)
+    return widened
+
+
+def _outline_and_check(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    source: pathlib.Path,
+    output: pathlib.Path,
+    name: str,
+) -> None:
+    _outline_excluding_dropped_outputs(toolchain, paths, source, output, name)
     run_checked(
         ir_size_argv(toolchain, "check-outlined", output, None),
         cwd=paths.root,
@@ -1270,6 +2279,17 @@ def _outline_without_folded_constants(
         log_path=paths.logs / f"check-outlined-{name}.json",
         require_empty_stderr=True,
     )
+
+
+def _outline_without_folded_constants(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    source: pathlib.Path,
+    output: pathlib.Path,
+    name: str,
+) -> None:
+    widened = _rewrite_outliner_input(toolchain, paths, source, name)
+    _outline_and_check(toolchain, paths, widened, output, name)
 
 
 def _outline_excluding_dropped_outputs(
@@ -1330,7 +2350,7 @@ def _outline_excluding_dropped_outputs(
         if not summary["instances"] or not added or number == IR_OUTLINER_ROUNDS:
             break
         excluded.extend(added)
-        excluded_list.write_text("".join(f"{caller}\n" for caller in excluded), encoding="utf-8")
+        write_text(excluded_list, "".join(f"{caller}\n" for caller in excluded), "outline exclusion list")
         run_checked(
             ir_size_argv(toolchain, "no-outline", source, marked, ("--functions", str(excluded_list))),
             cwd=paths.root,
@@ -1341,9 +2361,10 @@ def _outline_excluding_dropped_outputs(
         )
         _require_bitcode_header(marked)
         candidate = marked
-    (paths.logs / f"outline-rounds-{name}.json").write_text(
+    write_text(
+        paths.logs / f"outline-rounds-{name}.json",
         json.dumps({"rounds": rounds, "excluded": excluded}, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
+        "outline rounds record",
     )
 
 
@@ -1353,19 +2374,20 @@ def verify_release_safe_ir(ir_path: pathlib.Path) -> None:
             r"llvm\.[su](?:add|sub|mul)\.with\.overflow"
         ),
         "integer overflow panic": re.compile(r"integer overflow"),
-        "bounds panic": re.compile(r"index out of bounds: index "),
-        "error-unwrapping panic": re.compile(r"attempt to unwrap error: "),
+        # Release builds panic through crash_panic.SimplePanic, whose messages
+        # are whole string constants; FullPanic formats a value after a colon.
+        "bounds panic": re.compile(r'index out of bounds(?:: index |\\00")'),
+        "error-unwrapping panic": re.compile(r'attempt to unwrap error(?:: |\\00")'),
         "null-unwrapping panic": re.compile(r"attempt to use null value"),
         "unreachable panic": re.compile(r"reached unreachable code"),
     }
     found: set[str] = set()
-    with ir_path.open("r", encoding="utf-8", errors="replace") as stream:
-        for line in stream:
-            for label, pattern in required.items():
-                if label not in found and pattern.search(line):
-                    found.add(label)
-            if len(found) == len(required):
-                return
+    for line in text_lines(ir_path, "ReleaseSafe check IR", errors="replace"):
+        for label, pattern in required.items():
+            if label not in found and pattern.search(line):
+                found.add(label)
+        if len(found) == len(required):
+            return
     missing = ", ".join(label for label in required if label not in found)
     raise PgsoError(f"ReleaseSafe evidence missing: {missing}")
 
@@ -1416,7 +2438,7 @@ def link_candidate(
 
 def validate_candidate_size(candidate: pathlib.Path, ceiling_mib: float) -> ArtifactEvidence:
     _require_nonempty_file(candidate, "candidate executable")
-    return size_gate(candidate.stat().st_size, ceiling_mib)
+    return size_gate(read_size(candidate, "candidate executable"), ceiling_mib)
 
 
 def reject_profile_outputs(
@@ -1440,7 +2462,9 @@ def verify_candidate(
         paths.candidate_binary, toolchain.platform.SIZE_CEILING_MIB
     )
 
-    before = set(paths.candidate_profiles.glob("*.profraw"))
+    # A folder that cannot be listed is an error, not one with no profiles:
+    # reject_profile_outputs would pass without seeing a profile there.
+    before = raw_profiles(paths.candidate_profiles, "candidate profile folder")
     environment = _runtime_environment(paths)
     environment["LLVM_PROFILE_FILE"] = str(
         paths.candidate_profiles / "candidate-%p.profraw"
@@ -1465,12 +2489,12 @@ def verify_candidate(
     )
     if not version_result.stdout.strip():
         raise PgsoError("candidate version output is empty")
-    after = set(paths.candidate_profiles.glob("*.profraw"))
+    after = raw_profiles(paths.candidate_profiles, "candidate profile folder")
     reject_profile_outputs(before, after)
 
     return CandidateEvidence(
         artifact=artifact,
-        sha256=sha256_file(paths.candidate_binary),
+        sha256=read_sha256(paths.candidate_binary, "candidate executable"),
         metadata=metadata,
         version_output=version_result.stdout.strip(),
     )

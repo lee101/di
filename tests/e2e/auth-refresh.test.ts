@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
@@ -9,17 +9,83 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { generateKeyPairSync } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runFx } from "../evals/eval-helpers";
+import { fxChildEnv, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   TITLE_GENERATION_MARKER,
   fakeGatewayFinalText,
   fakeResponsesTitleDefault,
-  startFakeGateway,
+  startDynamicFakeGateway as startSharedDynamicFakeGateway,
+  startFakeGateway as startSharedFakeGateway,
 } from "./tmux-helpers";
-import { savedSessionIds } from "./saved-sessions";
+import {
+  bearer,
+  rotateFxLogin,
+  signInFxLoginToTeam,
+  startFakeIssuer as startSharedFakeIssuer,
+  storedFxLoginToken,
+  unauthorized,
+  writeFxLogin as writeSharedFxLogin,
+} from "./fx-login-fakes";
+import { endedLogLines, savedSessionIds } from "./saved-sessions";
+import { endPending, untilStopped } from "./fixtures/held-replies";
+import {
+  authPath,
+  barrier,
+  refreshTokenFor,
+  savedGeneration,
+  seededRandom,
+  sharedAskAnswer,
+  sharedRefresh,
+  spawnSharedAsk,
+  startSharedLoginWorld as startSharedLoginWorldOnce,
+  type SharedHoldResult,
+  type SharedLoginWorld,
+  type SharedProvider,
+} from "./shared-login-fakes";
+import { bunSpawnFx } from "./fx-spawn";
+
+// What a test here starts or makes is stopped or removed after the test, also
+// when the test throws before its own try reaches its finally or times out,
+// as Bun runs afterEach then too (RULES.md R3.9): each fake server, each temp
+// home, and each stalled listener. A test
+// that cleans up itself still does; stopping or removing twice does nothing.
+// Every cleanup runs, newest first, also when one throws; the first error is
+// thrown after the last, and the list is empty for the next test.
+const afterTest: Array<() => void> = [];
+function runAfterTest(): void {
+  let failed = false;
+  let firstError: unknown;
+  for (const cleanup of afterTest.splice(0).reverse()) {
+    try {
+      cleanup();
+    } catch (error) {
+      if (!failed) firstError = error;
+      failed = true;
+    }
+  }
+  if (failed) throw firstError;
+}
+afterEach(runAfterTest);
+
+function tempHome(prefix: string): string {
+  const home = mkdtempSync(join(tmpdir(), prefix));
+  afterTest.push(() => rmSync(home, { recursive: true, force: true }));
+  return home;
+}
+
+function stopAfterTest<T extends { stop(): void }>(started: T): T {
+  afterTest.push(() => started.stop());
+  return started;
+}
+
+const startFakeGateway = (...args: Parameters<typeof startSharedFakeGateway>) => stopAfterTest(startSharedFakeGateway(...args));
+const startDynamicFakeGateway = (...args: Parameters<typeof startSharedDynamicFakeGateway>) => stopAfterTest(startSharedDynamicFakeGateway(...args));
+const startSharedLoginWorld = (...args: Parameters<typeof startSharedLoginWorldOnce>) => stopAfterTest(startSharedLoginWorldOnce(...args));
+const startFakeIssuer = (...args: Parameters<typeof startSharedFakeIssuer>) => stopAfterTest(startSharedFakeIssuer(...args));
 
 const TIMEOUT = 30_000;
 const EXPIRED_REFRESH_TOKEN = "expired-refresh-token";
@@ -67,10 +133,12 @@ function startFakeOAuth(
     body: string;
     authorization: string | null;
   }> = [];
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const url = new URL(request.url);
       const body = await request.text();
       requests.push({
@@ -109,13 +177,19 @@ function startFakeOAuth(
         return Response.json({ revoked: true });
       }
       return new Response("not found", { status: 404 });
-    },
+    })(), "fake OAuth issuer stopped"),
   });
+  afterTest.push(() => { server.stop(true); endPending(pending); });
   return {
     issuerUrl: `http://127.0.0.1:${server.port}${issuerPath}`,
+    // How many replies are still out: held by a test, or not sent yet.
+    heldReplyCount() {
+      return pending.size;
+    },
     requests,
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
 }
@@ -134,7 +208,7 @@ async function waitForFileText(path: string, text: string): Promise<void> {
 test(
   "a second fx waits for another's slow login refresh and uses its login",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-slow-holder-e2e-"));
+    const home = tempHome("fx-auth-refresh-slow-holder-e2e-");
     let markRefreshStarted = () => {};
     const refreshStarted = new Promise<void>((resolve) => {
       markRefreshStarted = resolve;
@@ -196,30 +270,57 @@ function subscriptionAccessToken(provider: Subscription, signature: string): str
   return `header.${payload}.${signature}`;
 }
 
-function writeExpiredSubscriptionLogin(home: string, provider: Subscription, accessToken: string): void {
+function subscriptionAuthPath(home: string, provider: Subscription): string {
+  return join(home, ".fx", provider === "codex" ? "chatgpt-auth.json" : "grok-auth.json");
+}
+
+/** `expiresAtMs` is JSON text, so it can hold an i64 that a JS number can't. */
+function writeExpiredSubscriptionLogin(
+  home: string,
+  provider: Subscription,
+  accessToken: string,
+  expiresAtMs: number | string = String(Date.now() - 60_000),
+): void {
   const fxDir = join(home, ".fx");
   mkdirSync(fxDir, { recursive: true, mode: 0o700 });
   chmodSync(fxDir, 0o700);
-  const authPath = join(fxDir, provider === "codex" ? "chatgpt-auth.json" : "grok-auth.json");
-  writeFileSync(authPath, JSON.stringify({
+  const authPath = subscriptionAuthPath(home, provider);
+  const login = JSON.stringify({
     version: 1,
     access_token: accessToken,
     refresh_token: `${provider}-refresh`,
-    expires_at_ms: Date.now() - 60_000,
+    expires_at_ms: 0,
     account_id: SUBSCRIPTION_ACCOUNT,
-  }) + "\n", { mode: 0o600 });
+  }).replace('"expires_at_ms":0', `"expires_at_ms":${expiresAtMs}`);
+  writeFileSync(authPath, login + "\n", { mode: 0o600 });
   chmodSync(authPath, 0o600);
 }
 
-/** Codex's or Grok's sign-in and model endpoints, answering refreshes after `beforeTokenResponse`. */
-function startFakeSubscription(provider: Subscription, refreshedAccessToken: string, beforeTokenResponse: () => Promise<void>) {
+/**
+ * Codex's or Grok's sign-in and model endpoints, answering refreshes after
+ * `beforeTokenResponse`. `respond`, when given, answers model requests in
+ * place of the default reply, and `tokenReply`, when given, is the body of
+ * the refresh reply, sent with `tokenStatus`. A 3xx reply points back at the
+ * token endpoint, so an fx that followed it would ask again.
+ */
+function startFakeSubscription(
+  provider: Subscription,
+  refreshedAccessToken: string,
+  beforeTokenResponse: () => Promise<void>,
+  respond?: (request: Request) => Response,
+  tokenReply?: string,
+  tokenStatus = 200,
+) {
   const tokenRequests: string[] = [];
+  const userinfoRequests: string[] = [];
   /** Each model request's headers. */
   const modelRequests: string[] = [];
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const path = new URL(request.url).pathname;
       if (path === "/models") {
         return Response.json(provider === "codex"
@@ -232,19 +333,29 @@ function startFakeSubscription(provider: Subscription, refreshedAccessToken: str
       if (path === "/token") {
         tokenRequests.push(path);
         await beforeTokenResponse();
+        if (tokenReply) {
+          const headers: Record<string, string> = { "content-type": "application/json" };
+          if (tokenStatus >= 300 && tokenStatus < 400) headers.location = "/token";
+          return new Response(tokenReply, { status: tokenStatus, headers });
+        }
         return Response.json({ access_token: refreshedAccessToken, refresh_token: `${provider}-refresh-next`, expires_in: 3600 });
       }
-      if (path === "/userinfo") return Response.json({ sub: SUBSCRIPTION_ACCOUNT });
+      if (path === "/userinfo") {
+        userinfoRequests.push(path);
+        return Response.json({ sub: SUBSCRIPTION_ACCOUNT });
+      }
       const body = await request.text();
       if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
       modelRequests.push(JSON.stringify([...request.headers.entries()]));
+      if (respond) return respond(request);
       return new Response(
         `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "SUBSCRIPTION_ASK_DONE" })}\n\n` +
           'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":4,"output_tokens":2}}}\n\n',
         { headers: { "content-type": "text/event-stream" } },
       );
-    },
+    })(), "fake subscription server stopped"),
   });
+  afterTest.push(() => { server.stop(true); endPending(pending); });
   const base = `http://127.0.0.1:${server.port}`;
   const env: Record<string, string> = provider === "codex"
     ? {
@@ -263,7 +374,20 @@ function startFakeSubscription(provider: Subscription, refreshedAccessToken: str
       FX_TEST_GROK_TOKEN_URL: `${base}/token`,
       FX_TEST_GROK_USERINFO_URL: `${base}/userinfo`,
     };
-  return { tokenRequests, modelRequests, env, stop() { server.stop(true); } };
+  return {
+    tokenRequests,
+    userinfoRequests,
+    modelRequests,
+    env,
+    // How many replies are still out: held by a test, or not sent yet.
+    heldReplyCount() {
+      return pending.size;
+    },
+    stop() {
+      server.stop(true);
+      endPending(pending);
+    },
+  };
 }
 
 // The Codex and Grok subscriptions refresh under a lock of their own, and a
@@ -272,7 +396,7 @@ for (const provider of ["codex", "grok"] as const) {
   test(
     `a second fx waits for another's slow ${provider} login refresh and uses its login`,
     async () => {
-      const home = mkdtempSync(join(tmpdir(), `fx-auth-refresh-slow-${provider}-e2e-`));
+      const home = tempHome(`fx-auth-refresh-slow-${provider}-e2e-`);
       let markRefreshStarted = () => {};
       const refreshStarted = new Promise<void>((resolve) => {
         markRefreshStarted = resolve;
@@ -322,10 +446,227 @@ for (const provider of ["codex", "grok"] as const) {
   );
 }
 
+// A Codex or Grok subscription's title request rejected with 401 is sent once
+// more with the login another fx process stored, as an fx login's is, and
+// never refreshes the subscription itself
+// (tests/tla/session_title/SessionTitle.tla TitleGivesUpOnlyWhenUnrecoverable).
+for (const provider of ["codex", "grok"] as const) {
+  test(
+    `a ${provider} title the subscription rejects is sent once more with the login another fx stored`,
+    async () => {
+      const home = tempHome(`fx-auth-refresh-title-${provider}-e2e-`);
+      const stale = subscriptionAccessToken(provider, "stale");
+      const fresh = subscriptionAccessToken(provider, "fresh");
+      const titleAuthorizations: string[] = [];
+      let tokenRequests = 0;
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const path = new URL(request.url).pathname;
+          if (path === "/models") {
+            return Response.json(provider === "codex"
+              ? { models: [{ slug: "gpt-5.4-mini", visibility: "list", supported_in_api: true, supported_reasoning_levels: [{ effort: "low" }], additional_speed_tiers: [], input_modalities: ["text"], context_window: 128000 }] }
+              : { data: [{ id: "grok-4.20", model: "grok-4.20", api_backend: "responses", context_window: 1_000_000, supports_reasoning_effort: false, reasoning_efforts: [] }] });
+          }
+          if (path === "/modalities") {
+            return Response.json({ models: [{ id: "grok-4.20", input_modalities: ["text"], output_modalities: ["text"] }] });
+          }
+          if (path === "/token") {
+            tokenRequests += 1;
+            return Response.json({ access_token: fresh, refresh_token: `${provider}-refresh-next`, expires_in: 3600 });
+          }
+          if (path === "/userinfo") return Response.json({ sub: SUBSCRIPTION_ACCOUNT });
+          const body = await request.text();
+          const authorization = request.headers.get("authorization") ?? "";
+          const text = (delta: string) => new Response(
+            `data: ${JSON.stringify({ type: "response.output_text.delta", delta })}\n\n` +
+              'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":4,"output_tokens":2}}}\n\n',
+            { headers: { "content-type": "text/event-stream" } },
+          );
+          if (body.includes(TITLE_GENERATION_MARKER)) {
+            titleAuthorizations.push(authorization);
+            if (authorization.includes(stale)) {
+              // Another fx refreshed the subscription after this one read it.
+              writeExpiredSubscriptionLogin(home, provider, fresh, Date.now() + 60 * 60 * 1000);
+              return Response.json({ error: { message: "token expired" } }, { status: 401 });
+            }
+            return text("Renderer Loop Refactor");
+          }
+          return text("SUBSCRIPTION_ASK_DONE");
+        },
+      });
+      afterTest.push(() => server.stop(true));
+      const base = `http://127.0.0.1:${server.port}`;
+      writeExpiredSubscriptionLogin(home, provider, stale, Date.now() + 60 * 60 * 1000);
+      // Unused: keeps fx away from the real gateway.
+      const gateway = startFakeGateway([]);
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        ...(provider === "codex"
+          ? {
+            FX_PROVIDER: "codex",
+            FX_MODEL: "gpt-5.4-mini",
+            FX_TEST_OPENAI_CODEX_RESPONSES_URL: `${base}/responses`,
+            FX_TEST_OPENAI_CODEX_MODELS_URL: `${base}/models`,
+            FX_TEST_CHATGPT_TOKEN_URL: `${base}/token`,
+          }
+          : {
+            FX_PROVIDER: "grok",
+            FX_MODEL: "grok-4.20",
+            FX_TEST_XAI_GROK_RESPONSES_URL: `${base}/responses`,
+            FX_TEST_XAI_GROK_MODELS_URL: `${base}/models`,
+            FX_TEST_XAI_GROK_MODALITIES_URL: `${base}/modalities`,
+            FX_TEST_GROK_TOKEN_URL: `${base}/token`,
+            FX_TEST_GROK_USERINFO_URL: `${base}/userinfo`,
+          }),
+      };
+      try {
+        const result = await runFx(["ask", "refactor the renderer loop to fix the crash"], { env, timeoutMs: TIMEOUT });
+        expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+        expect(result.stdout).toContain("SUBSCRIPTION_ASK_DONE");
+        expect(titleAuthorizations).toHaveLength(2);
+        expect(titleAuthorizations[0]).toContain(stale);
+        expect(titleAuthorizations[1]).toContain(fresh);
+        expect(tokenRequests).toBe(0);
+        const titles = savedSessionIds(home).flatMap((id) =>
+          (endedLogLines(home, id) as any[]).filter((line) => line.kind === "set" && line.key === "title").map((line) => line.value)
+        );
+        expect(titles.at(-1)).toBe("Renderer Loop Refactor");
+      } finally {
+        gateway.stop();
+        server.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+}
+
+// A provider's error can quote the token it refused, and fx shows the error,
+// so the token must not come with it.
+for (const provider of ["codex", "grok"] as const) {
+  test(
+    `a ${provider} error that quotes the token fx sent shows without the token`,
+    async () => {
+      const home = tempHome(`fx-auth-error-mask-${provider}-e2e-`);
+      const stale = subscriptionAccessToken(provider, "stale");
+      const fresh = subscriptionAccessToken(provider, "fresh");
+      const fake = startFakeSubscription(provider, fresh, async () => {}, (request) => {
+        const token = (request.headers.get("authorization") ?? "").replace(/^Bearer /, "");
+        return Response.json({ error: { message: `token ${token} is not allowed here` } }, { status: 400 });
+      });
+      writeExpiredSubscriptionLogin(home, provider, stale);
+      // Unused: keeps fx away from the real gateway.
+      const gateway = startFakeGateway([]);
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        ...fake.env,
+      };
+
+      try {
+        const result = await runFx(["ask", "--json", "--no-save", "hello"], { env, timeoutMs: TIMEOUT });
+        const output = `${result.stdout}\n${result.stderr}`;
+        expect(result.code, output).not.toBe(0);
+        // fx sent the refreshed token, and the provider quoted it back.
+        expect(fake.modelRequests.some((headers) => headers.includes(fresh))).toBe(true);
+        expect(output).toContain("is not allowed here");
+        expect(output).not.toContain(fresh);
+      } finally {
+        gateway.stop();
+        fake.stop();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+}
+
+// A reply's error event can quote the token too, and fx cuts its detail to
+// 253 bytes, then "...". A cut inside the token must show none of its bytes,
+// as the mask of a whole token shows none.
+for (const provider of ["codex", "grok"] as const) {
+  test(
+    `a ${provider} error event that quotes the token fx sent across the detail's cut shows none of its bytes`,
+    async () => {
+      const home = tempHome(`fx-auth-error-cut-${provider}-e2e-`);
+      const stale = subscriptionAccessToken(provider, "stale");
+      const fresh = subscriptionAccessToken(provider, "fresh-cut-0123456789");
+      // The detail reads `invalid_api_key: <message>`. The token starts at
+      // byte 236 of it, so the cut keeps the token's first 17 bytes.
+      const detailPrefix = "invalid_api_key: ";
+      const tokenStart = 236;
+      const kept = 253 - tokenStart;
+      const fake = startFakeSubscription(provider, fresh, async () => {}, (request) => {
+        const token = (request.headers.get("authorization") ?? "").replace(/^Bearer /, "");
+        const message = `${"x".repeat(tokenStart - detailPrefix.length - 1)} ${token} ${"y".repeat(40)}`;
+        const event = { type: "error", code: "invalid_api_key", message, sequence_number: 0 };
+        return new Response(`event: error\ndata: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } });
+      });
+      writeExpiredSubscriptionLogin(home, provider, stale);
+      // Unused: keeps fx away from the real gateway.
+      const gateway = startFakeGateway([]);
+      const tracePath = join(home, "trace.log");
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "agent,core,gateway,stream",
+        ...fake.env,
+      };
+
+      try {
+        const result = await runFx(["ask", "--json", "--no-save", "hello"], { env, timeoutMs: TIMEOUT });
+        const output = `${result.stdout}\n${result.stderr}`;
+        expect(result.code, output).toBe(1);
+        // fx sent the refreshed token, and the provider quoted it back.
+        expect(fake.modelRequests.some((headers) => headers.includes(fresh))).toBe(true);
+        const notices = JSON.parse(result.stdout).notices.map((notice: { text: string }) => notice.text).join("\n");
+        const routeFailure = readFileSync(tracePath, "utf8").split("\n").find((line) => line.includes("event=route_failure")) ?? "";
+        // The cut shows the token's first bytes as asterisks, as a whole token's mask shows them.
+        const cutToken = ` ${"*".repeat(kept)}...`;
+        expect(notices, output).toContain(cutToken);
+        expect(result.stderr).toContain(cutToken);
+        // The trace keeps the detail's first 240 bytes, 4 of them the token's.
+        expect(routeFailure).toContain(`detail=${detailPrefix}x`);
+        expect(routeFailure).toContain(`x ${"*".repeat(240 - tokenStart)}`);
+        for (const place of [result.stdout, result.stderr, routeFailure]) expect(place).not.toContain(fresh.slice(0, 8));
+      } finally {
+        gateway.stop();
+        fake.stop();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+}
+
 test(
   "logout cannot be undone by an in-flight login refresh",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-logout-race-e2e-"));
+    const home = tempHome("fx-auth-refresh-logout-race-e2e-");
     const contentionPath = join(home, ".fx", "auth-lock-contention");
     let releaseRefresh = () => {};
     const refreshMayFinish = new Promise<void>((resolve) => {
@@ -416,7 +757,7 @@ test(
 test(
   "fx ask refreshes an expired login then forces one refresh and retry after 401",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-e2e-"));
+    const home = tempHome("fx-auth-refresh-e2e-");
     const oauth = startFakeOAuth(
       [EXPIRED_REFRESH_TOKEN, RETRY_REFRESH_TOKEN],
       "",
@@ -496,9 +837,103 @@ test(
 );
 
 test(
+  "fx ask replays a rejected request with the login another fx already renewed, without refreshing",
+  async () => {
+    const home = tempHome("fx-auth-renewed-elsewhere-");
+    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    writeSharedFxLogin(home, issuer.issuerUrl, "launch-token");
+    let mainRequests = 0;
+    // Another fx renews the shared login after this one read it, so the
+    // gateway rejects the copy this one sends first.
+    const gateway = startDynamicFakeGateway(() => {
+      mainRequests += 1;
+      if (mainRequests > 1) return fakeGatewayFinalText("RENEWED_ELSEWHERE_RESPONSE");
+      rotateFxLogin(home, "other-fx-token");
+      return unauthorized();
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "exercise the shared login"], {
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+        },
+        timeoutMs: TIMEOUT,
+      });
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(JSON.parse(result.stdout).output).toContain("RENEWED_ELSEWHERE_RESPONSE");
+      expect(gateway.requests.map((request) => bearer(request.headers))).toEqual(["launch-token", "other-fx-token"]);
+      expect(issuer.refreshes).toHaveLength(0);
+      expect(storedFxLoginToken(home)).toBe("other-fx-token");
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+test(
+  "fx ask does not refresh the login another fx signed in to another team when its request is rejected",
+  async () => {
+    const home = tempHome("fx-auth-other-team-");
+    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    writeSharedFxLogin(home, issuer.issuerUrl, "launch-token");
+    let mainRequests = 0;
+    // Another fx signs the shared login in to another team, and the gateway
+    // rejects the token this one sends.
+    const gateway = startDynamicFakeGateway(() => {
+      mainRequests += 1;
+      if (mainRequests === 1) signInFxLoginToTeam(home, "other-team-token", "team_other");
+      return unauthorized();
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "exercise the shared login"], {
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+        },
+        timeoutMs: TIMEOUT,
+      });
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).not.toBe(0);
+      expect(gateway.requests.map((request) => bearer(request.headers))).toEqual(["launch-token"]);
+      expect(issuer.refreshes).toHaveLength(0);
+      expect(storedFxLoginToken(home)).toBe("other-team-token");
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+test(
   "status and doctor report an expired login instead of refreshing it",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-expired-report-e2e-"));
+    const home = tempHome("fx-auth-expired-report-e2e-");
     const oauth = startFakeOAuth([EXPIRED_REFRESH_TOKEN]);
     writeFxLogin(home, oauth.issuerUrl);
     const authPath = join(home, ".fx", "auth.json");
@@ -524,7 +959,7 @@ test(
       expect(statusJson.auth_expired).toBe(true);
       expect(statusJson.auth_refreshable).toBe(true);
 
-      const doctor = await runFx(["doctor", "--json"], { env, timeoutMs: TIMEOUT });
+      const doctor = await runFx(["doctor", "auth", "--json"], { env, timeoutMs: TIMEOUT });
       expect(doctor.code).toBe(0);
       const doctorJson = JSON.parse(doctor.stdout);
       expect(doctorJson.auth).toBe("di login");
@@ -551,7 +986,7 @@ test(
 test(
   "fx ask keeps a failed API key selected when login also exists",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-source-failure-e2e-"));
+    const home = tempHome("fx-auth-source-failure-e2e-");
     const tracePath = join(home, "trace.log");
     writeFileSync(tracePath, "");
     writeFxLogin(home);
@@ -622,7 +1057,7 @@ test(
 test(
   "saved API-key 401 keeps the rejected prompt as a new session, which resume last opens",
   async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-auth-empty-session-e2e-")));
+    const root = realpathSync(tempHome("fx-auth-empty-session-e2e-"));
     const home = join(root, "home");
     const workspace = join(root, "workspace");
     mkdirSync(home);
@@ -730,7 +1165,7 @@ test(
 test(
   "OAuth sessions keep using their saved issuer when configuration changes",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-saved-issuer-e2e-"));
+    const home = tempHome("fx-auth-saved-issuer-e2e-");
     const issuerA = startFakeOAuth([ISSUER_A_ACCESS_TOKEN]);
     const issuerB = startFakeOAuth(["issuer-b-access-token"]);
     const gateway = startFakeGateway([]);
@@ -820,7 +1255,7 @@ test(
 test(
   "invalid saved OAuth issuers receive no access or refresh token",
   async () => {
-    const home = mkdtempSync(join(tmpdir(), "fx-auth-invalid-issuer-e2e-"));
+    const home = tempHome("fx-auth-invalid-issuer-e2e-");
     const invalidIssuer = startFakeOAuth([], "/tenant");
     writeFxLogin(
       home,
@@ -854,3 +1289,1309 @@ test(
   },
   TIMEOUT,
 );
+
+// fx processes that share one saved fx login (tests/e2e/shared-login-fakes.ts).
+// The fake issuer rotates the refresh token on every refresh and the gateway
+// then takes only the newest access token, so one process's refresh leaves
+// the others holding a token the gateway rejects. A 401 rotates the login
+// only when the saved token is the one the gateway rejected, or is past its
+// refresh deadline; otherwise fx retries with the login another process
+// saved (`tests/tla/auth/SharedLoginRefresh.tla` NoRedundantRotation).
+
+const SHARED_TIMEOUT = 60_000;
+
+type SharedHold = (label: string, attempt: number) => Promise<SharedHoldResult> | SharedHoldResult;
+
+async function inSharedLogin(
+  name: string,
+  issuer: Parameters<typeof startSharedLoginWorld>[0]["issuer"],
+  run: (world: SharedLoginWorld, hooks: { hold?: SharedHold }) => Promise<void>,
+  provider: SharedProvider = "fx",
+): Promise<void> {
+  const home = tempHome(`fx-shared-login-${name}-`);
+  const hooks: { hold?: SharedHold } = {};
+  let world: SharedLoginWorld | undefined;
+  try {
+    world = startSharedLoginWorld({ home, provider, issuer, hold: (label, attempt) => hooks.hold?.(label, attempt) });
+    await run(world, hooks);
+  } finally {
+    world?.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+function described(result: { code: number | null; stdout: string; stderr: string }): string {
+  return `exit ${result.code}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`;
+}
+
+/** The token generations each process sent, or that the gateway accepted. */
+function tokensBy(world: SharedLoginWorld, kind: "send" | "accepted"): Record<string, number[]> {
+  const by: Record<string, number[]> = {};
+  for (const e of world.events) {
+    if (kind === "send" && e.event === "send") (by[e.data.p] ??= []).push(e.data.tok);
+    if (kind === "accepted" && e.event === "answer" && e.data.ok) (by[e.data.p] ??= []).push(e.data.tok);
+  }
+  return by;
+}
+
+async function waitUntil(what: string, condition: () => boolean, timeoutMs = 20_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await Bun.sleep(10);
+  }
+}
+
+/**
+ * `count` processes holding generation 0, which the gateway no longer takes,
+ * all get their 401 at once. Each must exit 0 on generation 1, the one
+ * refresh between them.
+ */
+async function expectOneSharedRefresh(
+  name: string,
+  count: number,
+  opts: { issuerDelayMs?: () => number; answerDelayMs?: () => number; provider?: SharedProvider } = {},
+): Promise<void> {
+  const provider = opts.provider ?? "fx";
+  const allSent = barrier(count);
+  await inSharedLogin(
+    name,
+    { beforeAnswer: async () => { if (opts.issuerDelayMs) await Bun.sleep(opts.issuerDelayMs()); } },
+    async (world, hooks) => {
+      hooks.hold = async (_label, attempt) => {
+        if (attempt !== 0) return;
+        await allSent();
+        if (opts.answerDelayMs) await Bun.sleep(opts.answerDelayMs());
+      };
+      world.revoke(0);
+      const labels = Array.from({ length: count }, (_, i) => `p${i + 1}`);
+      const asks = labels.map((label) => spawnSharedAsk(world, label));
+      const results = await Promise.all(asks.map((ask) => ask.done));
+      for (const [i, result] of results.entries()) {
+        expect(result.code, described(result)).toBe(0);
+        expect(JSON.parse(result.stdout).output).toContain(sharedAskAnswer(labels[i]!));
+      }
+      expect(world.tokenRequests).toEqual([refreshTokenFor(provider, 0)]);
+      expect(tokensBy(world, "accepted")).toEqual(Object.fromEntries(labels.map((label) => [label, [1]])));
+      expect(savedGeneration(world.home, provider)).toBe(1);
+    },
+    provider,
+  );
+}
+
+test(
+  "two fx processes that get a 401 together share one refresh of their login",
+  () => expectOneSharedRefresh("together", 2),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "an fx whose token another fx replaced uses the login another fx saved after a 401",
+  () =>
+    inSharedLogin("replaced", {}, async (world, hooks) => {
+      hooks.hold = (_label, attempt) => {
+        if (attempt === 0) world.replaceOutside();
+      };
+      const result = await spawnSharedAsk(world, "p1").done;
+      expect(result.code, described(result)).toBe(0);
+      expect(world.tokenRequests).toEqual([]);
+      expect(tokensBy(world, "send")).toEqual({ p1: [0, 1] });
+      expect(tokensBy(world, "accepted")).toEqual({ p1: [1] });
+      expect(savedGeneration(world.home)).toBe(1);
+    }),
+  SHARED_TIMEOUT,
+);
+
+// The saved login's refresh deadline is a minute before expires_at_ms
+// (src/core/auth/oauth_session.zig expiry_skew_ms). These two put it half a
+// minute to either side of now instead of waiting for it.
+test(
+  "a 401 rotates a login another fx saved once it is past its refresh deadline",
+  () =>
+    inSharedLogin("past-deadline", {}, async (world, hooks) => {
+      hooks.hold = (_label, attempt) => {
+        if (attempt === 0) world.replaceOutside(Date.now() + 30_000);
+      };
+      const result = await spawnSharedAsk(world, "p1").done;
+      expect(result.code, described(result)).toBe(0);
+      expect(world.tokenRequests).toEqual([sharedRefresh(1)]);
+      expect(tokensBy(world, "accepted")).toEqual({ p1: [2] });
+      expect(savedGeneration(world.home)).toBe(2);
+    }),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "a 401 uses a login another fx saved just before its refresh deadline",
+  () =>
+    inSharedLogin("before-deadline", {}, async (world, hooks) => {
+      hooks.hold = (_label, attempt) => {
+        if (attempt === 0) world.replaceOutside(Date.now() + 90_000);
+      };
+      const result = await spawnSharedAsk(world, "p1").done;
+      expect(result.code, described(result)).toBe(0);
+      expect(world.tokenRequests).toEqual([]);
+      expect(tokensBy(world, "accepted")).toEqual({ p1: [1] });
+    }),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "a saved login the gateway rejects too ends the ask without another refresh or retry",
+  () =>
+    inSharedLogin("both-rejected", {}, async (world, hooks) => {
+      hooks.hold = (_label, attempt) => {
+        if (attempt !== 0) return;
+        world.replaceOutside();
+        world.revoke(1);
+      };
+      const result = await spawnSharedAsk(world, "p1").done;
+      expect(result.code, described(result)).not.toBe(0);
+      expect(world.tokenRequests).toEqual([]);
+      expect(tokensBy(world, "send")).toEqual({ p1: [0, 1] });
+      expect(tokensBy(world, "accepted")).toEqual({});
+      expect(savedGeneration(world.home)).toBe(1);
+    }),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "a 401 after the saved login was signed out refreshes nothing and asks to sign in",
+  () =>
+    inSharedLogin("signed-out", {}, async (world, hooks) => {
+      hooks.hold = (_label, attempt) => {
+        if (attempt !== 0) return;
+        // Signing out elsewhere deletes the saved login and its tokens stop working.
+        world.removeSaved();
+        world.revoke(0);
+      };
+      const result = await spawnSharedAsk(world, "p1").done;
+      expect(result.code, described(result)).not.toBe(0);
+      expect(world.tokenRequests).toEqual([]);
+      expect(tokensBy(world, "send")).toEqual({ p1: [0] });
+      expect(existsSync(authPath(world.home))).toBe(false);
+    }),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "a refused refresh of the rejected login retires it",
+  () =>
+    inSharedLogin("refused", { refuseAll: true }, async (world) => {
+      world.revoke(0);
+      const result = await spawnSharedAsk(world, "p1").done;
+      expect(result.code, described(result)).not.toBe(0);
+      expect(world.tokenRequests).toEqual([sharedRefresh(0)]);
+      expect(existsSync(authPath(world.home))).toBe(false);
+    }),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "a second fx waits for a slow refresh another fx started and uses its login",
+  () => expectOneSharedRefresh("slow-issuer", 2, { issuerDelayMs: () => 2_000 }),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "when the first refresh fails, the next fx holding the rejected login refreshes it",
+  () =>
+    inSharedLogin("issuer-500", { failWith: (index) => (index === 0 ? 500 : null) }, async (world, hooks) => {
+      const bothSent = barrier(2);
+      hooks.hold = async (_label, attempt) => {
+        if (attempt === 0) await bothSent();
+      };
+      world.revoke(0);
+      const results = await Promise.all(["p1", "p2"].map((label) => spawnSharedAsk(world, label).done));
+      expect(results.filter((result) => result.code === 0), results.map(described).join("\n")).toHaveLength(1);
+      expect(world.tokenRequests).toEqual([sharedRefresh(0), sharedRefresh(0)]);
+      expect(savedGeneration(world.home)).toBe(1);
+    }),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "an fx killed after it saved a refreshed login leaves it to the next fx, which refreshes nothing",
+  () =>
+    inSharedLogin("killed-after-save", {}, async (world, hooks) => {
+      const bothSent = barrier(2);
+      let markKilled = () => {};
+      const killed = new Promise<void>((resolve) => {
+        markKilled = resolve;
+      });
+      hooks.hold = async (label, attempt) => {
+        if (attempt === 0) {
+          await bothSent();
+          if (label === "p2") await killed;
+        } else if (label === "p1") {
+          // p1's retry, sent after it saved the refreshed login, never gets an answer.
+          await killed;
+          return "drop";
+        }
+      };
+      world.revoke(0);
+      const p1 = spawnSharedAsk(world, "p1");
+      const p2 = spawnSharedAsk(world, "p2");
+      await waitUntil("p1's retry", () => world.events.some((e) => e.event === "send" && e.data.p === "p1" && e.data.tok === 1));
+      expect(savedGeneration(world.home)).toBe(1);
+      p1.kill();
+      world.noteKill("p1");
+      await p1.done;
+      markKilled();
+      const result = await p2.done;
+      expect(result.code, described(result)).toBe(0);
+      expect(world.tokenRequests).toEqual([sharedRefresh(0)]);
+      expect(tokensBy(world, "accepted")).toEqual({ p2: [1] });
+      expect(savedGeneration(world.home)).toBe(1);
+    }),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "an fx killed while its refresh is in flight leaves the saved login whole for the next fx",
+  async () => {
+    let markKilled = () => {};
+    const killed = new Promise<void>((resolve) => {
+      markKilled = resolve;
+    });
+    await inSharedLogin(
+      "killed-mid-refresh",
+      { reuseGrace: true, beforeAnswer: async (index) => { if (index === 0) await killed; } },
+      async (world, hooks) => {
+        const bothSent = barrier(2);
+        hooks.hold = async (label, attempt) => {
+          if (attempt !== 0) return;
+          await bothSent();
+          if (label === "p2") await killed;
+        };
+        world.revoke(0);
+        const p1 = spawnSharedAsk(world, "p1");
+        const p2 = spawnSharedAsk(world, "p2");
+        await waitUntil("p1's refresh", () => world.tokenRequests.length === 1);
+        p1.kill();
+        world.noteKill("p1");
+        await p1.done;
+        expect(savedGeneration(world.home)).toBe(0);
+        markKilled();
+        const result = await p2.done;
+        expect(result.code, described(result)).toBe(0);
+        expect(world.tokenRequests).toEqual([sharedRefresh(0), sharedRefresh(0)]);
+        expect(tokensBy(world, "accepted")).toEqual({ p2: [2] });
+        expect(savedGeneration(world.home)).toBe(2);
+      },
+    );
+  },
+  SHARED_TIMEOUT,
+);
+
+// FX_AUTH_REFRESH_RACE_ROUNDS and FX_AUTH_REFRESH_RACE_SEED replay a run; the
+// seed is printed so a failing interleaving can be run again.
+test(
+  "fx processes that get a 401 together share one refresh however their requests interleave",
+  async () => {
+    const rounds = Number(process.env.FX_AUTH_REFRESH_RACE_ROUNDS ?? "3");
+    const seed = Number(process.env.FX_AUTH_REFRESH_RACE_SEED ?? String(Date.now() % 2_147_483_647));
+    console.log(`shared login race: seed=${seed} rounds=${rounds}`);
+    const random = seededRandom(seed);
+    for (let round = 0; round < rounds; round += 1) {
+      await expectOneSharedRefresh(`race-${round}`, 3, {
+        answerDelayMs: () => Math.floor(random() * 80),
+        issuerDelayMs: () => Math.floor(random() * 150),
+      });
+    }
+  },
+  SHARED_TIMEOUT * 4,
+);
+
+// FX_AUTH_REFRESH_STRESS sets how many processes share the login.
+test(
+  "many fx processes that get a 401 together share one refresh of their login",
+  async () => {
+    const count = Number(process.env.FX_AUTH_REFRESH_STRESS ?? "8");
+    const started = Date.now();
+    await expectOneSharedRefresh(`stress-${count}`, count);
+    console.log(`shared login stress: ${count} processes in ${Date.now() - started} ms`);
+  },
+  SHARED_TIMEOUT * 4,
+);
+
+// The same rules for a Codex or Grok subscription login, which fx refreshes
+// at OpenAI or xAI under its own lock.
+for (const provider of ["codex", "grok"] as const) {
+  test(
+    `two fx processes on one ${provider} login that get a 401 together share one refresh`,
+    () => expectOneSharedRefresh(`${provider}-together`, 2, { provider }),
+    SHARED_TIMEOUT,
+  );
+
+  test(
+    `a ${provider} fx whose token another fx replaced uses the subscription login another fx saved after a 401`,
+    () =>
+      inSharedLogin(`${provider}-replaced`, {}, async (world, hooks) => {
+        hooks.hold = (_label, attempt) => {
+          if (attempt === 0) world.replaceOutside();
+        };
+        const result = await spawnSharedAsk(world, "p1").done;
+        expect(result.code, described(result)).toBe(0);
+        expect(world.tokenRequests).toEqual([]);
+        expect(tokensBy(world, "send")).toEqual({ p1: [0, 1] });
+        expect(tokensBy(world, "accepted")).toEqual({ p1: [1] });
+        expect(savedGeneration(world.home, provider)).toBe(1);
+      }, provider),
+    SHARED_TIMEOUT,
+  );
+
+  // A subscription login's refresh deadline is also a minute before
+  // expires_at_ms (src/core/auth/subscription_session.zig expiry_skew_ms).
+  test(
+    `a ${provider} 401 rotates a login another fx saved once it is past its refresh deadline`,
+    () =>
+      inSharedLogin(`${provider}-past-deadline`, {}, async (world, hooks) => {
+        hooks.hold = (_label, attempt) => {
+          if (attempt === 0) world.replaceOutside(Date.now() + 30_000);
+        };
+        const result = await spawnSharedAsk(world, "p1").done;
+        expect(result.code, described(result)).toBe(0);
+        expect(world.tokenRequests).toEqual([refreshTokenFor(provider, 1)]);
+        expect(tokensBy(world, "accepted")).toEqual({ p1: [2] });
+        expect(savedGeneration(world.home, provider)).toBe(2);
+      }, provider),
+    SHARED_TIMEOUT,
+  );
+
+  test(
+    `a ${provider} 401 uses a login another fx saved just before its refresh deadline`,
+    () =>
+      inSharedLogin(`${provider}-before-deadline`, {}, async (world, hooks) => {
+        hooks.hold = (_label, attempt) => {
+          if (attempt === 0) world.replaceOutside(Date.now() + 90_000);
+        };
+        const result = await spawnSharedAsk(world, "p1").done;
+        expect(result.code, described(result)).toBe(0);
+        expect(world.tokenRequests).toEqual([]);
+        expect(tokensBy(world, "accepted")).toEqual({ p1: [1] });
+      }, provider),
+    SHARED_TIMEOUT,
+  );
+
+  test(
+    `a lone ${provider} fx whose saved token is the rejected one refreshes it once after a 401`,
+    () =>
+      inSharedLogin(`${provider}-lone`, {}, async (world) => {
+        world.revoke(0);
+        const result = await spawnSharedAsk(world, "p1").done;
+        expect(result.code, described(result)).toBe(0);
+        expect(world.tokenRequests).toEqual([refreshTokenFor(provider, 0)]);
+        expect(tokensBy(world, "send")).toEqual({ p1: [0, 1] });
+        expect(tokensBy(world, "accepted")).toEqual({ p1: [1] });
+        expect(savedGeneration(world.home, provider)).toBe(1);
+      }, provider),
+    SHARED_TIMEOUT,
+  );
+
+  test(
+    `a refused ${provider} refresh of the rejected login retires it`,
+    () =>
+      inSharedLogin(`${provider}-refused`, { refuseAll: true }, async (world) => {
+        world.revoke(0);
+        const result = await spawnSharedAsk(world, "p1").done;
+        expect(result.code, described(result)).not.toBe(0);
+        expect(world.tokenRequests).toEqual([refreshTokenFor(provider, 0)]);
+        expect(existsSync(authPath(world.home, provider))).toBe(false);
+      }, provider),
+    SHARED_TIMEOUT,
+  );
+
+  test(
+    `a ${provider} fx killed after it saved a refreshed login leaves it to the next fx, which refreshes nothing`,
+    () =>
+      inSharedLogin(`${provider}-killed-after-save`, {}, async (world, hooks) => {
+        const bothSent = barrier(2);
+        let markKilled = () => {};
+        const killed = new Promise<void>((resolve) => {
+          markKilled = resolve;
+        });
+        hooks.hold = async (label, attempt) => {
+          if (attempt === 0) {
+            await bothSent();
+            if (label === "p2") await killed;
+          } else if (label === "p1") {
+            // p1's retry, sent after it saved the refreshed login, never gets an answer.
+            await killed;
+            return "drop";
+          }
+        };
+        world.revoke(0);
+        const p1 = spawnSharedAsk(world, "p1");
+        const p2 = spawnSharedAsk(world, "p2");
+        await waitUntil("p1's retry", () => world.events.some((e) => e.event === "send" && e.data.p === "p1" && e.data.tok === 1));
+        expect(savedGeneration(world.home, provider)).toBe(1);
+        p1.kill();
+        world.noteKill("p1");
+        await p1.done;
+        markKilled();
+        const result = await p2.done;
+        expect(result.code, described(result)).toBe(0);
+        expect(world.tokenRequests).toEqual([refreshTokenFor(provider, 0)]);
+        expect(tokensBy(world, "accepted")).toEqual({ p2: [1] });
+      }, provider),
+    SHARED_TIMEOUT,
+  );
+
+  test(
+    `${provider} fx processes that get a 401 together share one refresh however their requests interleave`,
+    async () => {
+      const rounds = Number(process.env.FX_AUTH_REFRESH_RACE_ROUNDS ?? "2");
+      const seed = Number(process.env.FX_AUTH_REFRESH_RACE_SEED ?? String(Date.now() % 2_147_483_647));
+      console.log(`shared ${provider} login race: seed=${seed} rounds=${rounds}`);
+      const random = seededRandom(seed);
+      for (let round = 0; round < rounds; round += 1) {
+        await expectOneSharedRefresh(`${provider}-race-${round}`, 3, {
+          provider,
+          answerDelayMs: () => Math.floor(random() * 80),
+          issuerDelayMs: () => Math.floor(random() * 150),
+        });
+      }
+    },
+    SHARED_TIMEOUT * 4,
+  );
+
+  test(
+    `many fx processes on one ${provider} login that get a 401 together share one refresh`,
+    async () => {
+      const count = Number(process.env.FX_AUTH_REFRESH_STRESS ?? "6");
+      const started = Date.now();
+      await expectOneSharedRefresh(`${provider}-stress-${count}`, count, { provider });
+      console.log(`shared ${provider} login stress: ${count} processes in ${Date.now() - started} ms`);
+    },
+    SHARED_TIMEOUT * 4,
+  );
+}
+
+test(
+  "a Codex refresh that keeps its refresh token still lets the next fx use the saved login",
+  () =>
+    inSharedLogin("codex-kept-refresh", { keepRefreshToken: true }, async (world, hooks) => {
+      const bothSent = barrier(2);
+      hooks.hold = async (_label, attempt) => {
+        if (attempt === 0) await bothSent();
+      };
+      world.revoke(0);
+      const results = await Promise.all(["p1", "p2"].map((label) => spawnSharedAsk(world, label).done));
+      for (const result of results) expect(result.code, described(result)).toBe(0);
+      expect(world.tokenRequests).toEqual([refreshTokenFor("codex", 0)]);
+      expect(tokensBy(world, "accepted")).toEqual({ p1: [1], p2: [1] });
+      expect(savedGeneration(world.home, "codex")).toBe(1);
+    }, "codex"),
+  SHARED_TIMEOUT,
+);
+
+// A listener whose accept queue is full drops new SYNs, so a connect to it
+// stalls before anything is sent. The port is printed once the queue is full.
+async function startStalledListener(): Promise<{ url: string; port: number; stop: () => void }> {
+  const script = [
+    "import socket, sys",
+    "s = socket.socket()",
+    "s.bind(('127.0.0.1', 0))",
+    "s.listen(0)",
+    "filler = socket.create_connection(s.getsockname())",
+    "print(s.getsockname()[1], flush=True)",
+    "sys.stdin.read()",
+  ].join("\n");
+  const proc = Bun.spawn(["python3", "-c", script], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  afterTest.push(() => proc.kill("SIGKILL"));
+  const { value } = await proc.stdout.getReader().read();
+  const port = Number(new TextDecoder().decode(value).trim());
+  return {
+    url: `http://127.0.0.1:${port}`,
+    port,
+    stop: () => proc.kill("SIGKILL"),
+  };
+}
+
+// Resolves once fx has a connect to `port` in SYN_SENT, read from the kernel table.
+async function waitForSynSent(port: number, timeoutMs: number): Promise<void> {
+  const hexPort = port.toString(16).toUpperCase().padStart(4, "0");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const rows = readFileSync("/proc/net/tcp", "utf8").split("\n").slice(1);
+    for (const row of rows) {
+      const columns = row.trim().split(/\s+/);
+      if (columns.length > 3 && columns[2].endsWith(`:${hexPort}`) && columns[3] === "02") return;
+    }
+    await Bun.sleep(10);
+  }
+  throw new Error(`fx never started a connect to port ${port}`);
+}
+
+test.skipIf(!existsSync("/proc/net/tcp"))(
+  "Ctrl-C ends an ask whose login refresh is stalled before its send, and leaves the login as it was",
+  async () => {
+    const home = tempHome("fx-auth-refresh-stalled-connect-e2e-");
+    const issuer = await startStalledListener();
+    try {
+      writeFxLogin(home, issuer.url);
+      const authFile = join(home, ".fx", "auth.json");
+      const before = readFileSync(authFile);
+      const proc = bunSpawnFx(["ask", "--json", "--no-save", "hello"], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: fxChildEnv({
+          HOME: home,
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.url,
+          NO_COLOR: "1",
+        }),
+      });
+      try {
+        await waitForSynSent(issuer.port, 10_000);
+        const interruptedAt = Date.now();
+        proc.kill("SIGINT");
+        const exitCode = await proc.exited;
+        const elapsedMs = Date.now() - interruptedAt;
+        expect(exitCode).toBe(130);
+        expect(elapsedMs).toBeLessThan(2_000);
+        expect(readFileSync(authFile).equals(before)).toBe(true);
+      } finally {
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+      }
+    } finally {
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+const GOOGLE_PLAN_SCOPE = "https://www.googleapis.com/auth/generative-language.peruserquota";
+const GOOGLE_PLAN_SUBJECT = "10769150350006150715113082367";
+
+/** Saves a plan login whose access token has expired, so the next load refreshes it. */
+function writeExpiredPlanLogin(home: string, provider: "codex" | "grok" | "google"): string {
+  if (provider !== "google") {
+    writeExpiredSubscriptionLogin(home, provider, subscriptionAccessToken(provider, "expired"));
+    return subscriptionAuthPath(home, provider);
+  }
+  const fxDir = join(home, ".fx");
+  mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+  // fx's DPoP key is the 32-byte P-256 scalar in base64url, which is the JWK `d` member.
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const dpopPrivateKey = privateKey.export({ format: "jwk" }).d;
+  const nowS = Math.floor(Date.now() / 1000);
+  const authPath = join(fxDir, "google-auth.json");
+  const record = {
+    schema_version: 1,
+    active_account_sub: GOOGLE_PLAN_SUBJECT,
+    accounts: {
+      [GOOGLE_PLAN_SUBJECT]: {
+        subject: GOOGLE_PLAN_SUBJECT,
+        email: "user@example.com",
+        client_id: "test-client-id",
+        refresh_token: "1//refresh-token",
+        refresh_token_expires_at_s: nowS + 7 * 86_400,
+        access_token: "ya29.expired",
+        access_token_expires_at_s: nowS - 10,
+        dpop_private_key: dpopPrivateKey,
+        granted_scopes: [GOOGLE_PLAN_SCOPE],
+      },
+    },
+  };
+  writeFileSync(authPath, JSON.stringify(record) + "\n", { mode: 0o600 });
+  chmodSync(authPath, 0o600);
+  return authPath;
+}
+
+// Each plan login's refresh endpoint is a stalled listener, so the connect never
+// completes and the refresh stays before its send. Ctrl-C must end the ask at once.
+const PRE_SEND_INTERRUPT_CASES: Array<{
+  provider: "codex" | "grok" | "google";
+  env: (tokenUrl: string) => Record<string, string>;
+}> = [
+  {
+    provider: "codex",
+    env: (tokenUrl) => ({ FX_PROVIDER: "codex", FX_MODEL: "gpt-5.4-mini", FX_TEST_CHATGPT_TOKEN_URL: tokenUrl }),
+  },
+  {
+    provider: "grok",
+    env: (tokenUrl) => ({ FX_PROVIDER: "grok", FX_MODEL: "grok-4.20", FX_TEST_GROK_TOKEN_URL: tokenUrl }),
+  },
+  {
+    provider: "google",
+    env: (tokenUrl) => ({
+      FX_PROVIDER: "google",
+      FX_MODEL: "gemini-4-hydrogen",
+      GEMINI_API_KEY: "env-gemini-key",
+      FX_TEST_GOOGLE_TOKEN_URL: tokenUrl,
+      FX_TEST_GOOGLE_CLIENT_ID: "test-client-id",
+      FX_TEST_GOOGLE_CLIENT_SECRET: "test-client-secret",
+    }),
+  },
+];
+
+for (const { provider, env } of PRE_SEND_INTERRUPT_CASES) {
+  test.skipIf(!existsSync("/proc/net/tcp"))(
+    `Ctrl-C ends a ${provider} ask whose expired login refresh is stalled before its send, leaves the login as it was, and logs no failed source`,
+    async () => {
+      const home = tempHome(`fx-auth-refresh-pre-send-${provider}-e2e-`);
+      const tokenEndpoint = await startStalledListener();
+      try {
+        const authFile = writeExpiredPlanLogin(home, provider);
+        const before = readFileSync(authFile);
+        const tracePath = join(home, "trace.log");
+        writeFileSync(tracePath, "");
+        const proc = spawnInterruptibleAsk(home, {
+          ...env(`${tokenEndpoint.url}/token`),
+          FX_TRACE_LOG: tracePath,
+        });
+        try {
+          await waitForSynSent(tokenEndpoint.port, 10_000);
+          const interruptedAt = Date.now();
+          proc.kill("SIGINT");
+          const exitCode = await proc.exited;
+          const elapsedMs = Date.now() - interruptedAt;
+          const stderr = await new Response(proc.stderr).text();
+          expect(exitCode, stderr).toBe(130);
+          expect(elapsedMs).toBeLessThan(2_000);
+          expect(readFileSync(authFile).equals(before)).toBe(true);
+          expect(readFileSync(tracePath, "utf8")).not.toContain("provider source load failed");
+        } finally {
+          if (proc.exitCode === null) proc.kill("SIGKILL");
+        }
+      } finally {
+        tokenEndpoint.stop();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+}
+
+/** `fx ask` with no terminal, ready for a Ctrl-C (SIGINT). */
+function spawnInterruptibleAsk(home: string, env: Record<string, string>) {
+  return bunSpawnFx(["ask", "--json", "--no-save", "hello"], {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    env: fxChildEnv({
+      HOME: home,
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      NO_COLOR: "1",
+      ...env,
+    }),
+  });
+}
+
+/** Resolves `hold` once the test calls the returned `release`. */
+function heldUntil(): { hold: Promise<void>; release: () => void } {
+  let release = () => {};
+  const hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { hold, release };
+}
+
+// A warm-up connect to a stalled gateway holds fx's exit for 500 ms and then
+// leaves the connect behind (`pool_deinit result=abandoned_warm_flight`).
+const WARM_UP_EXIT_WAIT_MS = 500;
+
+test.skipIf(!existsSync("/proc/net/tcp"))(
+  "Ctrl-C during an fx login refresh whose token request is stalled before its send ends the ask before the gateway warm-up",
+  async () => {
+    const home = tempHome("fx-auth-refresh-stalled-token-e2e-");
+    const tokenEndpoint = await startStalledListener();
+    const gateway = await startStalledListener();
+    const issuer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const issuerUrl = `http://127.0.0.1:${issuer.port}`;
+        if (new URL(request.url).pathname !== "/.well-known/openid-configuration") {
+          return new Response("not found", { status: 404 });
+        }
+        return Response.json({
+          issuer: issuerUrl,
+          device_authorization_endpoint: `${issuerUrl}/oauth/device`,
+          token_endpoint: `${tokenEndpoint.url}/oauth/token`,
+        });
+      },
+    });
+    afterTest.push(() => issuer.stop(true));
+    const tracePath = join(home, "trace.log");
+    try {
+      const issuerUrl = `http://127.0.0.1:${issuer.port}`;
+      writeFxLogin(home, issuerUrl);
+      const authFile = join(home, ".fx", "auth.json");
+      const before = readFileSync(authFile);
+      const proc = spawnInterruptibleAsk(home, {
+        FX_TEST_OAUTH_ISSUER_URL: issuerUrl,
+        FX_TEST_GATEWAY_CHAT_URL: `${gateway.url}/v1/chat/completions`,
+        FX_TRACE_LOG: tracePath,
+      });
+      try {
+        await waitForSynSent(tokenEndpoint.port, 10_000);
+        const interruptedAt = Date.now();
+        proc.kill("SIGINT");
+        const exitCode = await proc.exited;
+        const elapsedMs = Date.now() - interruptedAt;
+        expect(exitCode).toBe(130);
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace).toContain("bounded termination cause=cancellation");
+        expect(trace).not.toContain("abandoned_warm_flight");
+        expect(elapsedMs).toBeLessThan(WARM_UP_EXIT_WAIT_MS);
+        expect(readFileSync(authFile).equals(before)).toBe(true);
+      } finally {
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+      }
+    } finally {
+      issuer.stop(true);
+      tokenEndpoint.stop();
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+// A saved Codex session resumed under an expired login refreshes that login
+// before its first send. Ctrl-C must end that refresh at once, as it does for a
+// fresh ask, and the saved login must stay as it was.
+test.skipIf(!existsSync("/proc/net/tcp"))(
+  "Ctrl-C ends an ask that resumes a saved Codex session whose expired login refresh is stalled before its send, and leaves the login as it was",
+  async () => {
+    const home = tempHome("fx-auth-refresh-resume-stalled-e2e-");
+    const tokenEndpoint = await startStalledListener();
+    const gateway = await startStalledListener();
+    const codex = startFakeSubscription("codex", "unused-refreshed-access-token", async () => {});
+    try {
+      writeExpiredSubscriptionLogin(home, "codex", subscriptionAccessToken("codex", "fresh"), String(Date.now() + 3_600_000));
+      // The session keeps the flags; the fake's FX_PROVIDER and FX_MODEL
+      // apply to this run alone.
+      const first = bunSpawnFx(["ask", "--json", "--provider", "codex", "--model", "gpt-5.4-mini", "hello"], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: fxChildEnv({
+          HOME: home,
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: "1",
+          ...codex.env,
+        }),
+      });
+      const firstOut = await new Response(first.stdout).text();
+      const firstErr = await new Response(first.stderr).text();
+      expect(await first.exited, firstErr).toBe(0);
+      const sessionId = /"session_id":"([^"]+)"/.exec(firstOut)?.[1];
+      expect(sessionId, firstOut).toBeDefined();
+
+      writeExpiredSubscriptionLogin(home, "codex", subscriptionAccessToken("codex", "expired"));
+      const authFile = subscriptionAuthPath(home, "codex");
+      const before = readFileSync(authFile);
+      const proc = bunSpawnFx(["ask", "--json", "--resume", sessionId!, "hello"], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: fxChildEnv({
+          HOME: home,
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_AUTO_UPGRADE: "0",
+          NO_COLOR: "1",
+          AI_GATEWAY_API_KEY: "test-gateway-key",
+          FX_TEST_CHATGPT_TOKEN_URL: `${tokenEndpoint.url}/token`,
+          FX_TEST_GATEWAY_CHAT_URL: `${gateway.url}/v1/chat/completions`,
+        }),
+      });
+      try {
+        await waitForSynSent(tokenEndpoint.port, 10_000);
+        const interruptedAt = Date.now();
+        proc.kill("SIGINT");
+        const exitCode = await proc.exited;
+        const elapsedMs = Date.now() - interruptedAt;
+        const stderr = await new Response(proc.stderr).text();
+        expect(exitCode, stderr).toBe(130);
+        expect(elapsedMs).toBeLessThan(2_000);
+        expect(readFileSync(authFile).equals(before)).toBe(true);
+      } finally {
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+      }
+    } finally {
+      codex.stop();
+      tokenEndpoint.stop();
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+// xAI has retired the old refresh token by the time it answers, so the
+// refresh must still ask userinfo for the account and save the new login.
+test(
+  "Ctrl-C after a Grok refresh starts to send lets it save the rotated login, then ends the ask",
+  async () => {
+    const home = tempHome("fx-auth-refresh-grok-sent-e2e-");
+    const tokenSent = heldUntil();
+    const interrupted = heldUntil();
+    const fake = startFakeSubscription("grok", subscriptionAccessToken("grok", "fresh"), async () => {
+      tokenSent.release();
+      await interrupted.hold;
+    });
+    writeExpiredSubscriptionLogin(home, "grok", subscriptionAccessToken("grok", "stale"));
+    // Unused: keeps fx away from the real gateway.
+    const gateway = startFakeGateway([]);
+    try {
+      const proc = spawnInterruptibleAsk(home, {
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        ...fake.env,
+      });
+      try {
+        await tokenSent.hold;
+        proc.kill("SIGINT");
+        interrupted.release();
+        expect(await proc.exited).toBe(130);
+        expect(fake.tokenRequests).toHaveLength(1);
+        expect(fake.userinfoRequests).toHaveLength(1);
+        expect(fake.modelRequests).toEqual([]);
+        const saved = JSON.parse(readFileSync(subscriptionAuthPath(home, "grok"), "utf8"));
+        expect(saved.refresh_token).toBe("grok-refresh-next");
+      } finally {
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+      }
+    } finally {
+      gateway.stop();
+      fake.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+test(
+  "Ctrl-C after an fx login refresh starts to send saves the rotated login and ends the ask before the gateway warm-up",
+  async () => {
+    const home = tempHome("fx-auth-refresh-fx-login-sent-e2e-");
+    const tokenSent = heldUntil();
+    const interrupted = heldUntil();
+    const oauth = startFakeOAuth([ISSUER_A_ACCESS_TOKEN], "", async () => {
+      tokenSent.release();
+      await interrupted.hold;
+    });
+    const gateway = await startStalledListener();
+    const tracePath = join(home, "trace.log");
+    try {
+      writeFxLogin(home, oauth.issuerUrl);
+      const proc = spawnInterruptibleAsk(home, {
+        FX_TEST_OAUTH_ISSUER_URL: oauth.issuerUrl,
+        FX_TEST_GATEWAY_CHAT_URL: `${gateway.url}/v1/chat/completions`,
+        FX_TRACE_LOG: tracePath,
+      });
+      try {
+        await tokenSent.hold;
+        const interruptedAt = Date.now();
+        proc.kill("SIGINT");
+        interrupted.release();
+        const exitCode = await proc.exited;
+        const elapsedMs = Date.now() - interruptedAt;
+        expect(exitCode).toBe(130);
+        const saved = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
+        expect(saved.refresh_token).toBe("rotated-refresh-token");
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace).not.toContain("abandoned_warm_flight");
+        expect(elapsedMs).toBeLessThan(WARM_UP_EXIT_WAIT_MS);
+        const stderr = await new Response(proc.stderr).text();
+        for (const token of ["rotated-refresh-token", ISSUER_A_ACCESS_TOKEN, "seeded-refresh-token"]) {
+          expect(trace).not.toContain(token);
+          expect(stderr).not.toContain(token);
+        }
+      } finally {
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+      }
+    } finally {
+      gateway.stop();
+      oauth.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+// The saved expiry is any JSON integer. The smallest i64 used to overflow
+// when fx subtracted its one-minute margin, and abort every command.
+for (const provider of ["codex", "grok"] as const) {
+  test(
+    `status reads an out-of-range saved ${provider} expiry as expired`,
+    async () => {
+      const home = tempHome(`fx-auth-expiry-range-${provider}-e2e-`);
+      const fake = startFakeSubscription(provider, subscriptionAccessToken(provider, "fresh"), async () => {});
+      writeExpiredSubscriptionLogin(home, provider, subscriptionAccessToken(provider, "stale"), "-9223372036854775808");
+      const authPath = subscriptionAuthPath(home, provider);
+      const seeded = readFileSync(authPath, "utf8");
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_AUTO_UPGRADE: "0",
+        ...fake.env,
+      };
+
+      try {
+        const status = await runFx(["status", "--json"], { env, timeoutMs: TIMEOUT });
+        expect(
+          status.code,
+          `signal: ${status.signal}\nstdout: ${status.stdout}\nstderr: ${status.stderr}`,
+        ).toBe(0);
+        expect(JSON.parse(status.stdout).auth_expired).toBe(true);
+        expect(fake.tokenRequests).toEqual([]);
+        expect(readFileSync(authPath, "utf8")).toBe(seeded);
+      } finally {
+        fake.stop();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+}
+
+// A refresh reply that rotates the refresh token but gives a lifetime fx
+// can't use retires the login. fx used to free the rotated token twice here.
+const unusableLifetimes = [
+  { provider: "codex", lifetime: "an overflowing", extra: ',"expires_in":9223372036854775807' },
+  { provider: "grok", lifetime: "an overflowing", extra: ',"expires_in":9223372036854775807' },
+  { provider: "grok", lifetime: "no", extra: "" },
+] as const;
+for (const { provider, lifetime, extra } of unusableLifetimes) {
+  test(
+    `a ${provider} refresh that rotates the token with ${lifetime} lifetime retires the login`,
+    async () => {
+      const home = tempHome(`fx-auth-refresh-lifetime-${provider}-e2e-`);
+      const fresh = subscriptionAccessToken(provider, "fresh");
+      const reply = `{"access_token":${JSON.stringify(fresh)},"refresh_token":"${provider}-refresh-next"${extra}}`;
+      const fake = startFakeSubscription(provider, fresh, async () => {}, undefined, reply);
+      writeExpiredSubscriptionLogin(home, provider, subscriptionAccessToken(provider, "stale"));
+      // Unused: keeps fx away from the real gateway.
+      const gateway = startFakeGateway([]);
+
+      try {
+        const result = await runFx(["ask", "--json", "--no-save", "refresh first"], {
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: undefined,
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            ...fake.env,
+          },
+          timeoutMs: TIMEOUT,
+        });
+        expect(
+          { code: result.code, signal: result.signal },
+          `stdout: ${result.stdout}\nstderr: ${result.stderr}`,
+        ).toEqual({ code: 1, signal: null });
+        expect(result.stderr).not.toContain("panic");
+        expect(fake.tokenRequests).toHaveLength(1);
+        expect(fake.modelRequests).toEqual([]);
+        expect(gateway.requests).toHaveLength(0);
+        expect(existsSync(subscriptionAuthPath(home, provider))).toBe(false);
+      } finally {
+        gateway.stop();
+        fake.stop();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+}
+
+// A refresh answered with a redirect is a failed request: fx does not follow
+// it or read its invalid_grant, and keeps the login. So is one answered with
+// a 429 or a 5xx, often a proxy's or a CDN's page: fx keeps the login and
+// says the refresh failed for now. The same body in a 400 from the token
+// endpoint itself retires the login.
+const refreshRefusals = [
+  ...([301, 302, 303, 307, 308, 429, 502] as const).flatMap((status) => [
+    { provider: "codex", status, keeps: true } as const,
+    { provider: "grok", status, keeps: true } as const,
+  ]),
+  { provider: "codex", status: 400, keeps: false },
+  { provider: "grok", status: 400, keeps: false },
+] as const;
+for (const { provider, status, keeps } of refreshRefusals) {
+  test(
+    `a ${provider} refresh answered ${status} with invalid_grant ${keeps ? "keeps" : "retires"} the login`,
+    async () => {
+      const home = tempHome(`fx-auth-refresh-refusal-${provider}-${status}-e2e-`);
+      const fake = startFakeSubscription(
+        provider,
+        subscriptionAccessToken(provider, "fresh"),
+        async () => {},
+        undefined,
+        '{"error":"invalid_grant"}',
+        status,
+      );
+      writeExpiredSubscriptionLogin(home, provider, subscriptionAccessToken(provider, "stale"));
+      const authPath = subscriptionAuthPath(home, provider);
+      const seeded = readFileSync(authPath, "utf8");
+      const tracePath = join(home, "trace.log");
+      writeFileSync(tracePath, "");
+      // Unused: keeps fx away from the real gateway.
+      const gateway = startFakeGateway([]);
+
+      try {
+        const result = await runFx(["ask", "--json", "--no-save", "refresh first"], {
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: undefined,
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TRACE_LOG: tracePath,
+            ...fake.env,
+          },
+          timeoutMs: TIMEOUT,
+        });
+        expect(
+          { code: result.code, signal: result.signal },
+          `stdout: ${result.stdout}\nstderr: ${result.stderr}`,
+        ).toEqual({ code: 1, signal: null });
+        expect(fake.tokenRequests).toHaveLength(1);
+        expect(fake.modelRequests).toEqual([]);
+        expect(gateway.requests).toHaveLength(0);
+        const trace = readFileSync(tracePath, "utf8");
+        if (keeps) {
+          expect(readFileSync(authPath, "utf8")).toBe(seeded);
+          const answer = status < 400 ? "redirected" : "rejected";
+          expect(trace).toContain(`refresh request ${answer} status=${status}`);
+          expect(trace).not.toContain("retiring terminal");
+          expect(JSON.parse(result.stdout).error).toBe("CredentialTemporarilyUnavailable");
+        } else {
+          expect(existsSync(authPath)).toBe(false);
+          expect(trace).toContain("retiring terminal");
+        }
+      } finally {
+        gateway.stop();
+        fake.stop();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+}
+
+// The same rule for the fx login, whose refresh first reads the issuer's
+// discovery document. Discovery never answers an OAuth error, so a 429 or a
+// 5xx there that quotes invalid_grant used to say the login was refused.
+const fxLoginRefusals = [
+  { endpoint: "discovery", status: 429, keeps: true },
+  { endpoint: "discovery", status: 502, keeps: true },
+  { endpoint: "token", status: 429, keeps: true },
+  { endpoint: "token", status: 502, keeps: true },
+  { endpoint: "token", status: 400, keeps: false },
+] as const;
+for (const { endpoint, status, keeps } of fxLoginRefusals) {
+  test(
+    `an fx login refresh whose ${endpoint} endpoint answers ${status} with invalid_grant ${keeps ? "keeps" : "retires"} the login`,
+    async () => {
+      const home = tempHome(`fx-auth-refresh-fx-login-refusal-${endpoint}-${status}-e2e-`);
+      const paths: string[] = [];
+      const issuer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          const issuerUrl = `http://127.0.0.1:${issuer.port}`;
+          const path = new URL(request.url).pathname;
+          paths.push(path);
+          const refusal = Response.json({ error: "invalid_grant" }, { status });
+          if (path === "/.well-known/openid-configuration") {
+            if (endpoint === "discovery") return refusal;
+            return Response.json({
+              issuer: issuerUrl,
+              device_authorization_endpoint: `${issuerUrl}/oauth/device`,
+              token_endpoint: `${issuerUrl}/oauth/token`,
+            });
+          }
+          if (path === "/oauth/token") return refusal;
+          return new Response("not found", { status: 404 });
+        },
+      });
+      afterTest.push(() => issuer.stop(true));
+      const issuerUrl = `http://127.0.0.1:${issuer.port}`;
+      writeFxLogin(home, issuerUrl);
+      const authPath = join(home, ".fx", "auth.json");
+      const seeded = readFileSync(authPath, "utf8");
+      const tracePath = join(home, "trace.log");
+      writeFileSync(tracePath, "");
+      // Unused: keeps fx away from the real gateway.
+      const gateway = startFakeGateway([]);
+
+      const result = await runFx(["ask", "--json", "--no-save", "refresh first"], {
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_TEST_OAUTH_ISSUER_URL: issuerUrl,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TRACE_LOG: tracePath,
+        },
+        timeoutMs: TIMEOUT,
+      });
+      expect(
+        { code: result.code, signal: result.signal },
+        `stdout: ${result.stdout}\nstderr: ${result.stderr}`,
+      ).toEqual({ code: 1, signal: null });
+      expect(paths).toEqual(
+        endpoint === "discovery"
+          ? ["/.well-known/openid-configuration"]
+          : ["/.well-known/openid-configuration", "/oauth/token"],
+      );
+      expect(gateway.requests).toHaveLength(0);
+      const trace = readFileSync(tracePath, "utf8");
+      if (keeps) {
+        expect(readFileSync(authPath, "utf8")).toBe(seeded);
+        expect(trace).not.toContain("retiring terminal");
+        expect(JSON.parse(result.stdout).error).toBe("CredentialTemporarilyUnavailable");
+      } else {
+        expect(existsSync(authPath)).toBe(false);
+        expect(trace).toContain("retiring terminal");
+      }
+    },
+    TIMEOUT,
+  );
+}
+
+// A hook that holds its caller until the test ends, and says when it started.
+function holdForever() {
+  const reached = Promise.withResolvers<void>();
+  return {
+    reached: reached.promise,
+    hook: async () => {
+      reached.resolve();
+      await new Promise<void>(() => {});
+    },
+  };
+}
+
+// Sends one token request that `reached` says the server holds, then stops
+// the server: the held reply must end, and the client must see the
+// connection close rather than an answer.
+async function expectStopEndsHeldReply(
+  server: { heldReplyCount(): number; stop(): void },
+  url: string,
+  reached: Promise<void>,
+) {
+  let stopped = false;
+  try {
+    const call = fetch(url, { method: "POST", body: "grant_type=refresh_token&refresh_token=held" }).then(
+      (response) => ({ status: response.status }),
+      (error: Error) => ({ error: error.name }),
+    );
+    await reached;
+    expect(server.heldReplyCount()).toBe(1);
+    server.stop();
+    stopped = true;
+    expect(server.heldReplyCount()).toBe(0);
+    const outcome = await call;
+    expect(outcome).not.toHaveProperty("status");
+    expect(outcome).toHaveProperty("error");
+  } finally {
+    if (!stopped) server.stop();
+  }
+}
+
+test("the fake OAuth issuer's stop ends a token reply its hook still holds", async () => {
+  const held = holdForever();
+  const issuer = startFakeOAuth(["held-access"], "", held.hook);
+  await expectStopEndsHeldReply(issuer, `${issuer.issuerUrl}/oauth/token`, held.reached);
+});
+
+test("the fake subscription server's stop ends a token reply its hook still holds", async () => {
+  const held = holdForever();
+  const subscription = startFakeSubscription("grok", "held-access", held.hook);
+  await expectStopEndsHeldReply(subscription, subscription.env.FX_TEST_GROK_TOKEN_URL!, held.reached);
+});
+
+test("the shared-login issuer's stop ends a token reply its beforeAnswer hook still holds", async () => {
+  const held = holdForever();
+  const home = tempHome("fx-held-shared-login-");
+  try {
+    const world = startSharedLoginWorld({ home, issuer: { beforeAnswer: held.hook } });
+    await expectStopEndsHeldReply(world, `${world.issuerUrl}/oauth/token`, held.reached);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("the shared-login world's stop ends an fx login model reply its hold still holds on the gateway", async () => {
+  const held = holdForever();
+  const home = tempHome("fx-held-shared-login-gateway-");
+  try {
+    const world = startSharedLoginWorld({ home, hold: held.hook });
+    await expectStopEndsHeldReply(world, world.gateway.chatUrl, held.reached);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("the cleanup after each test runs every step, newest first, also when steps throw, and throws the first error", () => {
+  const ran: string[] = [];
+  afterTest.push(() => ran.push("first"));
+  afterTest.push(() => {
+    ran.push("throws second");
+    throw new Error("the second cleanup to fail");
+  });
+  afterTest.push(() => {
+    ran.push("throws first");
+    throw new Error("the first cleanup to fail");
+  });
+  afterTest.push(() => ran.push("last"));
+  expect(() => runAfterTest()).toThrow("the first cleanup to fail");
+  expect(ran).toEqual(["last", "throws first", "throws second", "first"]);
+  expect(afterTest).toEqual([]);
+});
+
+// A world whose last start step throws stops what it started, so a test that
+// catches the throw leaves no server running. A child process starts the
+// world: a server still running keeps it from exiting by itself, so the test
+// runs out of time, and the cleanup after it kills the child.
+test("a shared-login world whose login write fails stops its issuer and gateway", async () => {
+  const dir = tempHome("fx-shared-world-start-");
+  // A file where the home should be, so writing the login under it throws.
+  const home = join(dir, "not-a-folder");
+  writeFileSync(home, "");
+  const script = `
+    import { startSharedLoginWorld } from ${JSON.stringify(join(import.meta.dir, "shared-login-fakes.ts"))};
+    try {
+      startSharedLoginWorld({ home: ${JSON.stringify(home)} });
+      console.log("started");
+    } catch {
+      console.log("threw");
+    }
+  `;
+  const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "inherit" });
+  afterTest.push(() => child.kill());
+  const exitCode = await child.exited;
+  expect({ out: (await new Response(child.stdout).text()).trim(), exit: child.signalCode ?? exitCode }).toEqual({ out: "threw", exit: 0 });
+}, TIMEOUT);

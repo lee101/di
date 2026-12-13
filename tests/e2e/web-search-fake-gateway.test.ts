@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { type ChildProcess } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -12,7 +13,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { fxChildEnv, runFx } from "../evals/eval-helpers";
+import { LineQueue } from "./line-queue";
 import {
   AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES,
   customProviderGuidanceState,
@@ -27,6 +29,7 @@ import {
 } from "./conditional-guidance-oracle";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
+import { spawnFx } from "./fx-spawn";
 
 const TIMEOUT = 15_000;
 const SOURCE_URL = "https://ziglang.org/download/";
@@ -359,8 +362,7 @@ function toolResultText(body: string, callId: string): string {
 
 class AcpClient {
   private buffer = "";
-  private lines: string[] = [];
-  private waiters: Array<(line: string) => void> = [];
+  private queue = new LineQueue();
   private closed = false;
   private activeSessionId: string | null = null;
 
@@ -371,9 +373,7 @@ class AcpClient {
       this.buffer = parts.pop() ?? "";
       for (const line of parts) {
         if (!line.trim()) continue;
-        const waiter = this.waiters.shift();
-        if (waiter) waiter(line);
-        else this.lines.push(line);
+        this.queue.push(line);
       }
     });
     proc.on("close", () => {
@@ -383,11 +383,11 @@ class AcpClient {
 
   static create(cwd: string, env: Record<string, string | undefined>) {
     const definedEnv = Object.fromEntries(
-      Object.entries({ ...process.env, NO_COLOR: "1", ...env }).filter(
+      Object.entries(fxChildEnv({ NO_COLOR: "1", ...env })).filter(
         (entry): entry is [string, string] => entry[1] !== undefined,
       ),
     );
-    return new AcpClient(nodeSpawn(FX_BIN, ["acp"], {
+    return new AcpClient(spawnFx(["acp"], {
       cwd,
       env: definedEnv,
       stdio: ["pipe", "pipe", "pipe"],
@@ -415,18 +415,7 @@ class AcpClient {
   }
 
   async readLine(timeoutMs = TIMEOUT): Promise<any> {
-    const line = await new Promise<string>((resolve, reject) => {
-      const buffered = this.lines.shift();
-      if (buffered) {
-        resolve(buffered);
-        return;
-      }
-      const timer = setTimeout(() => reject(new Error("ACP read timeout")), timeoutMs);
-      this.waiters.push((value) => {
-        clearTimeout(timer);
-        resolve(value);
-      });
-    });
+    const line = await this.queue.next(timeoutMs, () => new Error("ACP read timeout"));
     return JSON.parse(line);
   }
 
@@ -559,6 +548,41 @@ describe("web_search Gateway fixture", () => {
     TIMEOUT,
   );
 
+  // A web search is the gateway's search tool inside the agent's own model
+  // request, so provider_strict sends that request only to the listed
+  // providers. The search backend itself is a search engine, not a model
+  // provider, so the list does not name it.
+  test(
+    "under provider_strict a web search's model request sends the provider list as only",
+    async () => {
+      const root = createIsolatedRoot(null, { provider_order: ["azure", "anthropic"], provider_strict: true });
+      const gateway = startFakeGateway();
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Search the web for the latest Zig release."],
+          {
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway),
+            timeoutMs: TIMEOUT,
+          },
+        );
+
+        expect(result.code).toBe(0);
+        expect(parseFxJson(result).output).toContain(SOURCE_URL);
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[0].body).toContain("gateway.exa_search");
+        for (const request of gateway.requests) {
+          const options = JSON.parse(request.body).providerOptions?.gateway ?? {};
+          expect({ order: options.order, only: options.only }).toEqual({ order: undefined, only: ["azure", "anthropic"] });
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "no-rule default uses direct Exa search and returns a linked source",
     async () => {
@@ -604,7 +628,7 @@ describe("web_search Gateway fixture", () => {
         for (const request of [initial, continuing]) {
           expect(findUnavailableCapabilityReferences(request)).toEqual([]);
           expect(customProviderGuidanceState(request)).toEqual({
-            providerToolIndices: [12],
+            providerToolIndices: [9],
             guidanceMessageIndices: [1],
           });
           expect(
@@ -846,7 +870,7 @@ describe("web_search Gateway fixture", () => {
         );
         expect(findUnavailableCapabilityReferences(request)).toEqual([]);
         expect(customProviderGuidanceState(request)).toEqual({
-          providerToolIndices: [12],
+          providerToolIndices: [9],
           guidanceMessageIndices: [1],
         });
       } finally {
@@ -1258,4 +1282,19 @@ describe("web_search Gateway fixture", () => {
     TIMEOUT,
   );
 
+});
+
+describe("the ACP test client's reader", () => {
+  test("a read that timed out does not take the next line", async () => {
+    // A stand-in for `fx acp`: no fx runs.
+    const proc = Object.assign(new EventEmitter(), {
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+      stdin: { write() {} },
+    });
+    const client = new (AcpClient as any)(proc);
+    await expect(client.readLine(30)).rejects.toThrow("ACP read timeout");
+    proc.stdout.emit("data", Buffer.from(`${JSON.stringify({ id: 7, result: {} })}\n`));
+    expect(await client.readLine(500)).toEqual({ id: 7, result: {} });
+  });
 });

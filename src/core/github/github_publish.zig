@@ -1,5 +1,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const testing_close_hold = @import("../shared/testing_close_hold.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -98,7 +100,7 @@ fn buildPublishArgv(alloc: Allocator, workflow: Workflow, title: []const u8, bod
 }
 
 fn runPublishCommand(alloc: Allocator, argv: []const []const u8) !CompletedProcess {
-    const result = try std.process.run(alloc, io_mod.getIo(), .{
+    const result = try process_group.runChild(alloc, io_mod.getIo(), .{
         .argv = argv,
     });
     return .{
@@ -118,7 +120,7 @@ fn publishResultFromRunError(alloc: Allocator, err: anyerror) !PublishResult {
 fn publishResultFromProcess(alloc: Allocator, result: CompletedProcess) !PublishResult {
     defer alloc.free(result.stderr);
 
-    if (result.term.exited != 0) {
+    if (!result.term.success()) {
         defer alloc.free(result.stdout);
         const stderr_trimmed = std.mem.trim(u8, result.stderr, " \t\r\n");
         if (stderr_trimmed.len > 0) {
@@ -263,6 +265,21 @@ test "publish returns fallback for non-zero exit without stderr" {
     try std.testing.expectEqualStrings("gh command failed", result.text);
 }
 
+test "publish reports a gh that a signal ended as a failure" {
+    const stdout = try std.testing.allocator.dupe(u8, "https://github.com/o/r/pull/1\n");
+    const stderr = try std.testing.allocator.dupe(u8, "");
+
+    const result = try publishResultFromProcess(std.testing.allocator, .{
+        .term = .{ .signal = .KILL },
+        .stdout = stdout,
+        .stderr = stderr,
+    });
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expect(!result.ok);
+    try std.testing.expectEqualStrings("gh command failed", result.text);
+}
+
 test "publish returns success fallback for empty stdout" {
     const stdout = try std.testing.allocator.dupe(u8, " \n\t ");
     const stderr = try std.testing.allocator.dupe(u8, "");
@@ -307,4 +324,16 @@ test "publish transfers already-trimmed stdout ownership" {
     try std.testing.expect(result.ok);
     try std.testing.expect(result.text.ptr == stdout.ptr);
     try std.testing.expectEqualStrings("https://github.com/vercel-labs/fx/issues/2", result.text);
+}
+
+test "the publish command holds at the process door once a close saved" {
+    const Publish = struct {
+        fn run() void {
+            // Only whether the start held counts.
+            const result = runPublishCommand(std.testing.allocator, &.{ "/bin/sh", "-c", "exit 0" }) catch return;
+            std.testing.allocator.free(result.stdout);
+            std.testing.allocator.free(result.stderr);
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Publish.run, .{}));
 }

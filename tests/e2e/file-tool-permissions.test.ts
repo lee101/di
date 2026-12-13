@@ -17,6 +17,7 @@ import {
   startFakeGateway,
   type FakeGatewayResponse,
 } from "./tmux-helpers";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 120_000;
 const CONFIGURED_SANDBOX = process.platform === "darwin" ? "os" : "none";
@@ -175,7 +176,7 @@ describe("external file permissions", () => {
           ],
         );
         const read = parseFxJson(readResult);
-        expect(read.tool_calls).toContainEqual({ name: "read_file", status: "success" });
+        expect(withoutCallDetails(read.tool_calls)).toContainEqual({ name: "read_file", status: "success" });
         expect(read.output).toContain("FX_E2E_EXTERNAL_READ");
 
         const { gateway: classifiedGateway, result: classifiedResult } =
@@ -206,7 +207,7 @@ describe("external file permissions", () => {
         expect(trace).toContain("event=auto_review_result tool_name=write_file decision=clear");
         expect(classifiedGateway.classifierRequests).toHaveLength(1);
         const classified = parseFxJson(classifiedResult);
-        expect(classified.tool_calls).toContainEqual({ name: "write_file", status: "success" });
+        expect(withoutCallDetails(classified.tool_calls)).toContainEqual({ name: "write_file", status: "success" });
         expect(readFileSync(classifiedTarget, "utf-8")).toBe("FX_E2E_EXTERNAL_CLASSIFIED");
 
         writeFileSync(
@@ -238,12 +239,73 @@ describe("external file permissions", () => {
           ],
         );
         const allowed = parseFxJson(allowedResult);
-        expect(allowed.tool_calls).toContainEqual({ name: "write_file", status: "success" });
+        expect(withoutCallDetails(allowed.tool_calls)).toContainEqual({ name: "write_file", status: "success" });
         expect(readFileSync(allowedTarget, "utf-8")).toBe("FX_E2E_EXTERNAL_ALLOWED");
         expect(allowedGateway.classifierRequests).toHaveLength(0);
       } finally {
         rmSync(root.root, { recursive: true, force: true });
       }
+    },
+    TIMEOUT,
+  );
+});
+
+describe("failed edit hints", () => {
+  const SECRET = "FX_E2E_SECRET_VALUE";
+  const CONTENT = `[default]\naws_secret_access_key = ${SECRET}\n`;
+
+  /** Runs one edit_file with a wrong old_string on a file in the external folder, and returns the tool results the model gets next. */
+  async function failedEditResult(permission: (folder: string) => Record<string, unknown>) {
+    const root = createIsolatedRoot("fx-edit-hints-");
+    try {
+      const target = join(root.external, "credentials");
+      writeFileSync(target, CONTENT);
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ permission: permission(root.external) }),
+      );
+      const { gateway, result } = await runWithFakeGateway(
+        root,
+        ["ask", "--json", "--no-save", "--auto", `Rotate the key in ${target}.`],
+        [
+          fakeGatewayToolCall("rotate_key_1", "edit_file", {
+            path: target,
+            old_string: "aws_secret_access_key = guess",
+            new_string: "aws_secret_access_key = rotated",
+          }),
+          fakeGatewayFinalText("rotation attempted"),
+        ],
+      );
+      const output = parseFxJson(result);
+      expect(withoutCallDetails(output.tool_calls)).toContainEqual({ name: "edit_file", status: "error" });
+      expect(readFileSync(target, "utf8")).toBe(CONTENT);
+      expect(gateway.requests).toHaveLength(2);
+      const prompt = JSON.parse(gateway.requests[1]!.body).prompt as Array<{ role: string }>;
+      return JSON.stringify(prompt.filter((message) => message.role === "tool"));
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+
+  test(
+    "a failed edit of a readable file shows the line it most likely meant",
+    async () => {
+      const toolResults = await failedEditResult((folder) => ({ edit: { [`${folder}/**`]: "allow" } }));
+      expect(toolResults).toContain("the closest match is line 2.");
+      expect(toolResults).toContain(`aws_secret_access_key = ${SECRET}`);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a failed edit of a file a read rule denies keeps the plain message",
+    async () => {
+      const toolResults = await failedEditResult((folder) => ({
+        read: { [`${folder}/**`]: "deny" },
+        edit: { [`${folder}/**`]: "allow" },
+      }));
+      expect(toolResults).toContain("old_string not found in file. Re-read the file");
+      expect(toolResults).not.toContain(SECRET);
     },
     TIMEOUT,
   );

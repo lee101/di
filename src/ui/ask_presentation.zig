@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const assistant_presentation = @import("../core/agent/assistant_presentation.zig");
 const diff_mod = @import("../core/output/diff.zig");
 const types = @import("../core/shared/types.zig");
@@ -6,11 +7,24 @@ const io_mod = @import("../core/shared/io.zig");
 const render_engine = @import("render_engine.zig");
 const render_request = @import("render_request.zig");
 const shared_theme = @import("../core/shared/theme.zig");
+const themes = @import("../core/themes/themes.zig");
 const shell_runtime = @import("shell_runtime.zig");
+const test_pty = @import("../core/shared/test_pty.zig");
+const shimmer_runtime = @import("transcript/shimmer_runtime.zig");
+const debug_trace = @import("../core/shared/debug_trace.zig");
 const transcript_painter = @import("transcript/painter.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
+const transcript_io = @import("transcript/io.zig");
+const vt_emulator = @import("../core/terminal/engine.zig");
+const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
+const tooling_presentation = @import("../core/tooling/tool_presentation.zig");
 const ui_render = @import("render.zig");
 const ui_terminal = @import("terminal/terminal.zig");
+const late_answers = @import("terminal/late_answers.zig");
+const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
+const signal_disposition = @import("../core/shared/signal_disposition.zig");
+const job_stop = @import("../core/shared/job_stop.zig");
+const activity_status = @import("../core/output/activity_status.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -18,43 +32,300 @@ const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 
 const restore_terminal_sequence = "\x1b[0m\x1b]8;;\x1b\\\x1b[?25h\x1b[?7h\n";
 const prepare_terminal_sequence = "\x1b[0m\x1b]8;;\x1b\\\x1b[?7l";
+/// The transient row under the answer: hidden, or the turn's word while its
+/// model works or thinks, as the TUI says it (R1.4).
+const ActivityRow = enum { hidden, working, thinking };
+/// Autowrap is on only while an outside prompt prints; see `beginOutsidePrompt`.
+const outside_prompt_terminal_sequence = "\x1b[?7h";
+
+/// What fx ask gives the terminal back when a signal ends or stops it, as
+/// its normal end does: read in signal context, so atomic. The presentation
+/// publishes it after each write, from what the shadow says the terminal
+/// holds, and widens it to the theme's colors while a frame goes out
+/// (`tests/tla/theme/TerminalColors.tla` GivesBack).
+const giveback = struct {
+    var prepared = std.atomic.Value(bool).init(false);
+    var colors = std.atomic.Value(u8).init(0);
+    /// A SIGCONT ended a suspend; the next push starts a new live area.
+    var resumed = std.atomic.Value(bool).init(false);
+    /// A Ctrl+C asked fx ask to stop: a wait for a busy terminal ends at
+    /// once, and what the terminal is still owed stays unsent (R2.5).
+    var stop_waiting = std.atomic.Value(bool).init(false);
+    /// The write end of the presentation's wake pipe, which ends a wait for
+    /// a busy terminal; -1 while no presentation owns stdout.
+    var wake_fd = std.atomic.Value(std.posix.fd_t).init(-1);
+    /// While the probe's late answers are owed (`late_answers.zig`), fx ask
+    /// holds the quiet mode, and a resume takes it again. Once a probe left
+    /// answers owed, `own_mode_saved` stays set: a close signal and a suspend
+    /// then always put the terminal's own mode back, which is right at any
+    /// close, whichever thread the signal lands on. Both modes are written
+    /// once, before `own_mode_saved` is set, and never again, so a handler
+    /// never reads one half written.
+    var quiet_held = std.atomic.Value(bool).init(false);
+    var own_mode_saved = std.atomic.Value(bool).init(false);
+    var own_mode: std.posix.termios = undefined;
+    var quiet_mode: std.posix.termios = undefined;
+    /// While `suspendHandler` is installed: the action it replaced, and the
+    /// forecast for the stop it raises. The forecast is read at the install,
+    /// before any raise; the handler cannot trace, so `restartAfterResume`
+    /// traces it after the resume. Install and uninstall set and clear it
+    /// whole.
+    const SuspendInstall = struct {
+        old_action: std.posix.Sigaction,
+        stop_forecast: ?job_stop.StopDiscard,
+    };
+    var suspend_install: ?SuspendInstall = null;
+
+    const foreground_bit: u8 = 1;
+    const background_bit: u8 = 2;
+    const handles_suspend = shell_runtime.supports_resize_signal;
+    fn actionOf(handler: ?std.posix.Sigaction.handler_fn) std.posix.Sigaction {
+        return .{ .handler = .{ .handler = handler }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    }
+
+    fn bits(foreground: bool, background: bool) u8 {
+        return (if (foreground) foreground_bit else 0) | (if (background) background_bit else 0);
+    }
+
+    fn sequence(held: u8) []const u8 {
+        return switch (@as(u2, @truncate(held))) {
+            inline else => |b| comptime ui_terminal.themeColorsResetSequence(b & foreground_bit != 0, b & background_bit != 0) ++ restore_terminal_sequence,
+        };
+    }
+
+    fn installSuspend() void {
+        if (comptime !handles_suspend) return;
+        if (suspend_install != null) return;
+        // A parent that starts fx with SIGTSTP ignored, as `trap '' TSTP`
+        // does, expects fx not to stop.
+        const action = actionOf(suspendHandler);
+        const old_action = signal_disposition.installUnlessIgnored(std.posix.SIG.TSTP, &action) orelse return;
+        suspend_install = .{ .old_action = old_action, .stop_forecast = job_stop.forecastAtDefaultStop() };
+    }
+
+    fn uninstallSuspend() void {
+        if (comptime !handles_suspend) return;
+        const install = suspend_install orelse return;
+        std.posix.sigaction(std.posix.SIG.TSTP, &install.old_action, null);
+        suspend_install = null;
+    }
+
+    /// The forecast for the stop the installed handler raises; null when it
+    /// is not installed.
+    fn stopForecast() ?job_stop.StopDiscard {
+        const install = suspend_install orelse return null;
+        return install.stop_forecast;
+    }
+
+    /// Gives the terminal back, stops fx as SIGTSTP does, and after SIGCONT
+    /// takes the next suspend again, and the quiet mode while late probe
+    /// answers are still owed. Async-signal-safe: atomics, write(2),
+    /// tcsetattr(3), sigaction(2), sigprocmask(2), and raise(3).
+    fn suspendHandler(_: std.posix.SIG) callconv(.c) void {
+        giveBackTerminal();
+        const default_action = actionOf(std.posix.SIG.DFL);
+        std.posix.sigaction(std.posix.SIG.TSTP, &default_action, null);
+        var unblock = std.posix.sigemptyset();
+        std.posix.sigaddset(&unblock, std.posix.SIG.TSTP);
+        std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &unblock, null);
+        _ = std.c.raise(std.posix.SIG.TSTP);
+        // Signal context cannot recover from a failed tcsetattr; without the
+        // quiet mode a late answer is echoed, as before this hold existed.
+        if (quiet_held.load(.acquire)) io_mod.tcsetattr(std.posix.STDIN_FILENO, .NOW, quiet_mode) catch {};
+        const action = actionOf(suspendHandler);
+        std.posix.sigaction(std.posix.SIG.TSTP, &action, null);
+        resumed.store(true, .release);
+    }
+};
+
+/// Ends a wait of fx ask's presentation for a busy terminal at once, and
+/// every later one: a Ctrl+C must end fx ask, also while the terminal does
+/// not read (R2.5). What the terminal is still owed stays unsent. The cancel
+/// handler calls it. Async-signal-safe: atomics and one write(2).
+pub fn stopWaitingForTerminal() void {
+    giveback.stop_waiting.store(true, .release);
+    const fd = giveback.wake_fd.load(.acquire);
+    if (fd < 0) return;
+    const byte = [1]u8{0};
+    _ = std.c.write(fd, &byte, 1);
+}
+
+/// Gives the terminal back what fx ask's presentation set: its text color
+/// and background, autowrap, and the cursor, and the terminal's own mode
+/// while late probe answers held the quiet one. A close signal's last step
+/// and the suspend call it. Async-signal-safe: atomic loads, tcsetattr(3),
+/// and one write(2).
+pub fn giveBackTerminal() void {
+    // Signal context cannot recover from a failed tcsetattr either; a
+    // terminal that takes no mode has hung up or gone.
+    if (giveback.own_mode_saved.load(.acquire)) io_mod.tcsetattr(std.posix.STDIN_FILENO, .NOW, giveback.own_mode) catch {};
+    if (!giveback.prepared.load(.acquire)) return;
+    const bytes = giveback.sequence(giveback.colors.load(.acquire));
+    // Signal context cannot recover from a failed write.
+    _ = std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len);
+}
+
+/// The tools and workspace a started command's row is read against
+/// (`TranscriptRuntime.nameStartedCommand`). Borrowed from `fx ask`'s run.
+pub const CommandRows = struct {
+    registry: tool_dispatch.Registry,
+    workspace_root: []const u8,
+    /// The run's terminal sessions, for the row of a call that acts on one.
+    sessions: tooling_presentation.LiveSessions,
+};
+
+/// The theme colors a terminal holds, as OSC 10 and 11 gave them.
+const HeldColors = struct {
+    foreground: ?u24 = null,
+    background: ?u24 = null,
+};
+
+/// Tests only: how many callers are inside `Runtime.stopRoomWait` at once,
+/// and the most there were, so a test can show that one caller at a time
+/// joins and clears the task (vercel-labs/fx/125).
+var test_room_stops_inside: std.atomic.Value(u32) = .init(0);
+var test_room_stops_most: std.atomic.Value(u32) = .init(0);
+/// Tests only: runs inside `Runtime.stopRoomWait`, before it stops the task.
+var test_in_room_stop: ?*const fn () void = null;
 
 pub const Runtime = struct {
     alloc: Allocator,
     shell: TranscriptRuntime,
     metrics: Metrics = .{},
     no_color: bool,
+    activity_row: ActivityRow = .working,
     terminal_prepared: bool = false,
     finished: bool = false,
+    /// True once `deinit` has run. The value stays in its owner's frame, so the owner's teardown can still read it.
+    freed: bool = false,
+    /// True once an outside prompt has restarted this presentation. Tool events
+    /// for calls that started before the prompt have no row here; see `pushToolLifecycle`.
+    restarted_below_prompt: bool = false,
     pending_error: ?anyerror = null,
+    /// Why the startup probe showed fx's own colors in place of the
+    /// configured theme, for the caller's first notice.
+    theme_notice: ThemeNotice = .{},
+    /// What names a started command's row as the TUI does (R1.4); `fx ask`
+    /// sets it once its tools are known. Null leaves core's status line.
+    command_rows: ?CommandRows = null,
+    /// The one task that sends what fx ask owes a busy terminal once it
+    /// takes bytes again, and the frame that waited for it, while no push
+    /// comes (`roomWait`). It runs only while the terminal would block and
+    /// something waits for it; every exit stops it (`takeOverTerminal`).
+    room_task: ?std.Io.Future(void) = null,
+    /// True from the task's start until its last step, after its last unlock.
+    room_task_running: std.atomic.Value(bool) = .init(false),
+    /// Set before a wake that must end the task.
+    room_task_stop: std.atomic.Value(bool) = .init(false),
+    /// No task starts: `finish`, `deinit` and an outside prompt wait for the
+    /// terminal themselves.
+    room_task_held: bool = false,
+    /// Held by the one caller that takes over the terminal, from
+    /// `takeOverTerminal` to `releaseTerminal`, and by `deinit`. Concurrent
+    /// MCP prompts, permission prompts and `finish` take turns on it, so only
+    /// one of them joins and clears `room_task`, and only that one lets a
+    /// task start again (vercel-labs/fx/125). It is taken before `mutex`,
+    /// and neither a push nor the task takes it.
+    handoff: std.Io.Mutex = .init,
+    /// Wakes the task or a wait for room: its read end is polled with the
+    /// terminal, and a Ctrl+C writes to it (`stopWaitingForTerminal`).
+    wake_pipe: [2]std.posix.fd_t = .{ -1, -1 },
+    /// Taken by every push, so only one thread writes the live area at a time.
+    /// `beginOutsidePrompt` takes it too and keeps it until `endOutsidePrompt`,
+    /// so pushes from other threads wait while a prompt owns the screen.
+    mutex: std.Io.Mutex = .init,
 
     pub fn init(
         alloc: Allocator,
-        user: types.UserTurn,
+        header: ui_render.AskHeader,
         no_color: bool,
     ) !Runtime {
-        const layout = zeroFooterLayout(try ui_terminal.queryLayout(std.posix.STDOUT_FILENO, 0));
+        const raw_layout = try ui_terminal.queryLayout(std.posix.STDOUT_FILENO, 0);
+        const layout = zeroFooterLayout(raw_layout);
         var terminal = shell_runtime.TerminalState{};
-        const cursor = probeTerminal(&terminal, layout, no_color);
-        return initConfigured(
+        var theme_notice: ThemeNotice = .{};
+        const cursor = probeTerminal(&terminal, layout, no_color, .startup, &theme_notice);
+        var runtime = try initConfigured(
             alloc,
-            user,
+            header,
             no_color,
             std.Io.File.stdout(),
             layout,
             cursor,
             shell_runtime.detectSyncUpdatesEnabled(alloc),
         );
+        runtime.theme_notice = theme_notice;
+        return runtime;
     }
 
-    fn initConfigured(
+    /// Why `fx ask` shows fx's own colors in place of the configured theme,
+    /// or null when the theme shows.
+    pub fn themeNotice(self: *const Runtime) ?[]const u8 {
+        return self.theme_notice.text();
+    }
+
+    /// For tests in other modules: a presentation on `stdout_file` with a fixed layout, with no terminal probe.
+    pub fn initConfiguredForTest(
         alloc: Allocator,
-        user: types.UserTurn,
+        header: ui_render.AskHeader,
         no_color: bool,
         stdout_file: std.Io.File,
         layout: types.Layout,
         cursor: shell_runtime.CursorPosition,
         sync_updates_enabled: bool,
+    ) !Runtime {
+        return initConfigured(alloc, header, no_color, stdout_file, layout, cursor, sync_updates_enabled);
+    }
+
+    fn initConfigured(
+        alloc: Allocator,
+        header: ui_render.AskHeader,
+        no_color: bool,
+        stdout_file: std.Io.File,
+        layout: types.Layout,
+        cursor: shell_runtime.CursorPosition,
+        sync_updates_enabled: bool,
+    ) !Runtime {
+        var self = try initBare(alloc, no_color, stdout_file, layout, cursor, sync_updates_enabled, .{});
+        errdefer self.deinit();
+        self.activity_row = .working;
+        // `self` moves when it returns, so no task may hold its address yet:
+        // a first frame the terminal did not take waits for the first push,
+        // or for `finish`.
+        self.room_task_held = true;
+        self.wake_pipe = std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch |err| blk: {
+            debug_trace.logf("ask", "wake pipe not made err={s}: a wait for the terminal cannot be woken", .{@errorName(err)});
+            break :blk .{ -1, -1 };
+        };
+        if (stdout_file.handle == std.posix.STDOUT_FILENO) {
+            giveback.stop_waiting.store(false, .release);
+            giveback.wake_fd.store(self.wake_pipe[1], .release);
+        }
+
+        const banner = try ui_render.askHeaderMessage(alloc, header);
+        defer alloc.free(banner);
+        try self.shell.writeTranscriptClassified(
+            alloc,
+            &self.metrics,
+            banner,
+            true,
+            .welcome,
+        );
+        try self.render();
+        self.room_task_held = false;
+        return self;
+    }
+
+    /// A presentation whose live area starts at `cursor`, with no transcript
+    /// yet, on a terminal that holds `held`.
+    fn initBare(
+        alloc: Allocator,
+        no_color: bool,
+        stdout_file: std.Io.File,
+        layout: types.Layout,
+        cursor: shell_runtime.CursorPosition,
+        sync_updates_enabled: bool,
+        held: HeldColors,
     ) !Runtime {
         var self = Runtime{
             .alloc = alloc,
@@ -62,19 +333,25 @@ pub const Runtime = struct {
                 .stdout_file = stdout_file,
                 .sync_updates_enabled = sync_updates_enabled,
                 .history_reset_uses_ris = shell_runtime.detectHistoryResetUsesRis(alloc),
+                .frame_presentation = if (no_color) .neutral else .styled,
                 .layout = layout,
                 .notebook = .{ .transcript_release = .{ .policy = .append_only } },
             },
             .no_color = no_color,
+            .activity_row = .hidden,
         };
         errdefer self.deinit();
 
         try self.shell.initBacking(alloc);
         try self.shell.enableShadowVt(alloc);
+        // Before the first write, which publishes the shadow's colors to the
+        // signal paths (`tests/tla/theme/TerminalColors.tla` GivesBack).
+        self.shell.shadow_vt.?.default_foreground = held.foreground;
+        self.shell.shadow_vt.?.default_background = held.background;
         self.shell.setCommandOutputRenderPolicy(.{
             .code_highlight_theme = if (ui_render.is_light) .light else .dark,
         });
-        const start = normalizeStartCursor(layout, cursor);
+        const start = shell_runtime.normalizeStartCursor(layout, cursor);
         self.shell.shadow_vt.?.cursor_row = start.row;
         self.shell.shadow_vt.?.cursor_col = start.col;
         self.shell.cursor_row = start.row;
@@ -82,27 +359,45 @@ pub const Runtime = struct {
 
         self.terminal_prepared = true;
         try self.writeTerminalBytes(prepare_terminal_sequence);
+        if (self.shell.stdout_file.handle == std.posix.STDOUT_FILENO) {
+            giveback.prepared.store(true, .release);
+            giveback.installSuspend();
+        }
         try self.shell.initViewport(&self.metrics, start.row);
-
-        const welcome = try ui_render.welcomeMessage(alloc);
-        defer alloc.free(welcome);
-        try self.shell.writeTranscriptClassified(
-            alloc,
-            &self.metrics,
-            welcome,
-            true,
-            .welcome,
-        );
-        const owned_user = try types.dupeUserTurn(alloc, user);
-        _ = try self.shell.appendUserTurnOwned(alloc, owned_user);
-        try self.render();
         return self;
     }
 
     pub fn deinit(self: *Runtime) void {
-        if (!self.finished) self.restoreTerminal() catch {};
+        // The task uses the shell, so it ends first, on every way out: an
+        // error, a hang-up and a Ctrl+C alike. Teardown waits for no
+        // terminal (R2.5). A prompt that still owns the terminal holds the
+        // handoff, so this waits for it as it waits for the lock.
+        self.handoff.lockUncancelable(io_mod.getIo());
+        self.mutex.lockUncancelable(io_mod.getIo());
+        self.room_task_held = true;
+        self.mutex.unlock(io_mod.getIo());
+        self.stopRoomWait();
+        // Only the probe of fx ask's own terminal leaves answers owed.
+        abandonLateAnswers("teardown");
+        self.handoff.unlock(io_mod.getIo());
+        if (!self.finished) {
+            if (self.activity_row != .hidden and self.pending_error == null) {
+                self.activity_row = .hidden;
+                // Best-effort clear on teardown; stdout may already be closed.
+                self.render() catch {};
+            }
+            // Best-effort restore on teardown; stdout may already be closed.
+            self.restoreTerminal() catch {};
+        }
         self.shell.deinit(self.alloc);
+        if (self.wake_pipe[1] >= 0) {
+            if (giveback.wake_fd.load(.acquire) == self.wake_pipe[1]) giveback.wake_fd.store(-1, .release);
+            _ = std.c.close(self.wake_pipe[0]);
+            _ = std.c.close(self.wake_pipe[1]);
+            self.wake_pipe = .{ -1, -1 };
+        }
         self.finished = true;
+        self.freed = true;
     }
 
     pub fn semanticSink(self: *Runtime) @import("../core/agent/agent_runtime.zig").SemanticPresentationSink {
@@ -111,18 +406,62 @@ pub const Runtime = struct {
             .table = pushTable,
             .code_block = pushCodeBlock,
             .thematic_rule = pushThematicRule,
+            .assistant_tail = pushAssistantTail,
         };
     }
 
-    pub fn pushText(self: *Runtime, text: []const u8) !void {
+    /// Shows the turn's word while its model works or thinks. Text and tool
+    /// rows show themselves, so the row hides for them.
+    pub fn showTurnPhase(self: *Runtime, phase: types.TurnPhase) !void {
+        const row: ActivityRow = switch (phase) {
+            .working => .working,
+            .thinking => .thinking,
+            .generating, .running, .waiting_for_subagent => .hidden,
+        };
+        self.lock();
+        defer self.unlock();
         try self.checkPendingError();
+        if (self.finished) return;
+        if (self.activity_row == row) return;
+        self.activity_row = row;
+        self.render() catch |err| return self.failWith(err);
+    }
+
+    /// The open tail is applied at once: `fx ask` writes committed text without a pacer.
+    fn pushAssistantTail(raw: *anyopaque, alloc: std.mem.Allocator, events: []assistant_presentation.Event) !void {
+        const self: *Runtime = @ptrCast(@alignCast(raw));
+        self.lock();
+        defer self.unlock();
+        // On an error `events` stays the caller's, as `SemanticPresentationSink.assistant_tail` says.
+        try self.checkPendingError();
+        const id = self.shell.stageAssistantTail(alloc, events);
+        self.shell.applyStagedAssistantTail(self.alloc, id);
+        self.render() catch |err| self.rememberFailure(err);
+    }
+
+    pub fn pushText(self: *Runtime, text: []const u8) !void {
+        self.lock();
+        defer self.unlock();
+        try self.checkPendingError();
+        if (text.len > 0) self.activity_row = .hidden;
         _ = self.shell.streamAssistantChunk(self.alloc, &self.metrics, text) catch |err| return self.failWith(err);
         self.render() catch |err| return self.failWith(err);
     }
 
     pub fn pushToolLifecycle(self: *Runtime, event: types.ToolLifecycleEvent) !void {
+        self.lock();
+        defer self.unlock();
         try self.checkPendingError();
-        _ = self.shell.applyToolLifecycle(self.alloc, event) catch |err| return self.failWith(err);
+        self.activity_row = .hidden;
+        _ = self.shell.applyToolLifecycle(self.alloc, event) catch |err| {
+            if (err != error.UnknownToolLifecycleIdentity or !self.restarted_below_prompt) return self.failWith(err);
+            debug_trace.logf("ask", "tool event for a call that started above the prompt has no row here", .{});
+            return;
+        };
+        if (self.command_rows) |rows| switch (event) {
+            .authoritative_started => |started| self.shell.nameStartedCommand(self.alloc, rows.registry, rows.workspace_root, rows.sessions, started),
+            else => {},
+        };
         self.render() catch |err| return self.failWith(err);
         switch (event) {
             .turn_finished => self.shell.finishLifecycleBatch(self.alloc) catch |err| return self.failWith(err),
@@ -130,9 +469,22 @@ pub const Runtime = struct {
         }
     }
 
+    /// Marks where the turn ended, as the TUI's turn summary line does, so
+    /// the row of a failure the turn ended on says why (R1.4). `fx ask`
+    /// shows no turn summary, so the mark paints nothing.
+    fn markTurnEnd(self: *Runtime) !void {
+        const bytes = try self.alloc.dupe(u8, "\n");
+        errdefer self.alloc.free(bytes);
+        const entry_id = try self.shell.appendRawBytesEntryClassifiedAt(self.alloc, bytes, .turn_summary, io_mod.milliTimestamp());
+        _ = self.shell.hideEntryInline(entry_id);
+    }
+
     pub fn pushDiffBlock(self: *Runtime, payload: diff_mod.DiffEntryPayload) !void {
         defer diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
+        self.lock();
+        defer self.unlock();
         try self.checkPendingError();
+        self.activity_row = .hidden;
         _ = self.shell.appendRawTranscriptEntryClassified(
             self.alloc,
             payload.preview,
@@ -142,22 +494,40 @@ pub const Runtime = struct {
     }
 
     pub fn pushNotice(self: *Runtime, notice: types.SemanticNotice) !void {
+        self.lock();
+        defer self.unlock();
         try self.checkPendingError();
+        if (notice.visibility != .full_only) self.activity_row = .hidden;
         _ = self.shell.appendSemanticNotice(self.alloc, notice) catch |err| return self.failWith(err);
         self.render() catch |err| return self.failWith(err);
     }
 
+    /// Draws the end of the reply, waits until a busy terminal took it, and
+    /// gives the terminal back. A slow terminal makes it wait; a Ctrl+C or a
+    /// hang-up ends the wait at once (`waitForTerminal`).
     pub fn finish(self: *Runtime) !void {
+        self.takeOverTerminal();
+        defer self.releaseTerminalKeepingTasksOff();
         try self.checkPendingError();
         if (self.finished) return;
-        if (self.shell.render_requests.hasPending()) try self.render();
+        self.activity_row = .hidden;
+        self.markTurnEnd() catch |err| return self.failWith(err);
+        try self.render();
+        try self.waitForTerminal();
         try self.restoreTerminal();
+        try self.waitForTerminal();
+        // The terminal took the output, which came after the probe's
+        // questions, so their answers have come.
+        settleLateAnswers("finish");
         self.finished = true;
     }
 
     fn pushTable(raw: *anyopaque, table: assistant_presentation.TablePayload) !void {
         const self: *Runtime = @ptrCast(@alignCast(raw));
+        self.lock();
+        defer self.unlock();
         try self.checkPendingError();
+        self.activity_row = .hidden;
         _ = self.shell.appendAssistantTableOwned(self.alloc, table) catch |err| return self.failWith(err);
         self.render() catch |err| {
             self.rememberFailure(err);
@@ -166,7 +536,10 @@ pub const Runtime = struct {
 
     fn pushCodeBlock(raw: *anyopaque, block: assistant_presentation.CodeBlockPayload) !void {
         const self: *Runtime = @ptrCast(@alignCast(raw));
+        self.lock();
+        defer self.unlock();
         try self.checkPendingError();
+        self.activity_row = .hidden;
         _ = self.shell.appendAssistantCodeBlockOwned(self.alloc, block) catch |err| return self.failWith(err);
         self.render() catch |err| {
             self.rememberFailure(err);
@@ -175,9 +548,216 @@ pub const Runtime = struct {
 
     fn pushThematicRule(raw: *anyopaque) !void {
         const self: *Runtime = @ptrCast(@alignCast(raw));
+        self.lock();
+        defer self.unlock();
         try self.checkPendingError();
+        self.activity_row = .hidden;
         _ = self.shell.appendAssistantThematicRule(self.alloc) catch |err| return self.failWith(err);
         self.render() catch |err| return self.failWith(err);
+    }
+
+    fn lock(self: *Runtime) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        if (giveback.resumed.swap(false, .acq_rel)) self.restartAfterResume();
+    }
+
+    /// After a suspend the shell wrote below fx's rows and the terminal has
+    /// its own colors, so fx starts a new live area below the cursor, as
+    /// after an outside prompt, whose next frame sets the theme's colors
+    /// again (`tests/tla/theme/TerminalColors.tla` Shows).
+    fn restartAfterResume(self: *Runtime) void {
+        if (self.finished or !self.terminal_prepared) return;
+        const layout = self.shell.layout;
+        var terminal = shell_runtime.TerminalState{};
+        const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
+        if (giveback.stopForecast()) |reason| job_stop.trace("ask", reason);
+        debug_trace.logf("ask", "presentation restarts below the shell after a suspend cursor={d},{d}", .{ cursor.row, cursor.col });
+        self.restartBelow(layout, cursor, .{}) catch |err| self.rememberFailure(err);
+    }
+
+    /// The default text color and background the shadow says the terminal
+    /// holds.
+    fn heldColors(self: *const Runtime) HeldColors {
+        const shadow = self.shell.shadow_vt orelse return .{};
+        return .{ .foreground = shadow.default_foreground, .background = shadow.default_background };
+    }
+
+    /// Records for the signal paths what the terminal may hold: what the
+    /// shadow says, and with `writing` the theme's colors too, since a frame
+    /// that goes out now can set them before the shadow knows.
+    fn publishColors(self: *const Runtime, writing: bool) void {
+        if (self.shell.stdout_file.handle != std.posix.STDOUT_FILENO) return;
+        const shadow = self.shell.shadow_vt orelse return;
+        var held = giveback.bits(shadow.default_foreground != null, shadow.default_background != null);
+        if (writing) held |= giveback.bits(
+            render_engine.terminal_diff.themeForeground() != null,
+            render_engine.terminal_diff.themeBackground() != null,
+        );
+        giveback.colors.store(held, .release);
+    }
+
+    fn unlock(self: *Runtime) void {
+        self.mutex.unlock(io_mod.getIo());
+    }
+
+    /// Ends the task and takes the lock, so the caller alone writes to the
+    /// terminal and waits for it; no task starts until `releaseTerminal`.
+    /// The task takes the lock, so it ends before the caller holds it. The
+    /// caller holds `handoff` throughout, so a second caller waits for the
+    /// first to release the terminal before it stops a task.
+    fn takeOverTerminal(self: *Runtime) void {
+        self.handoff.lockUncancelable(io_mod.getIo());
+        self.mutex.lockUncancelable(io_mod.getIo());
+        self.room_task_held = true;
+        self.mutex.unlock(io_mod.getIo());
+        self.stopRoomWait();
+        self.lock();
+    }
+
+    /// Lets a task start again and releases the lock and the handoff that
+    /// `takeOverTerminal` took.
+    fn releaseTerminal(self: *Runtime) void {
+        self.room_task_held = false;
+        self.unlock();
+        self.handoff.unlock(io_mod.getIo());
+    }
+
+    /// Releases the lock and the handoff that `takeOverTerminal` took, and
+    /// keeps tasks off: after `finish` nothing waits for the terminal.
+    fn releaseTerminalKeepingTasksOff(self: *Runtime) void {
+        self.unlock();
+        self.handoff.unlock(io_mod.getIo());
+    }
+
+    /// Starts the task that sends what waits for a busy terminal, unless one
+    /// runs or a caller waits for the terminal itself. Under the lock.
+    fn startRoomWait(self: *Runtime) void {
+        if (self.room_task_held or self.finished) return;
+        if (comptime builtin.single_threaded) return;
+        if (self.wake_pipe[0] < 0) return;
+        if (self.room_task) |*task| {
+            if (self.room_task_running.load(.acquire)) return;
+            // It ended on its own, after its last unlock.
+            task.await(io_mod.getIo());
+            self.room_task = null;
+        }
+        self.room_task_stop.store(false, .release);
+        self.room_task_running.store(true, .release);
+        self.room_task = std.Io.concurrent(io_mod.getIo(), roomWait, .{self}) catch |err| {
+            self.room_task_running.store(false, .release);
+            debug_trace.logf("ask", "room wait not started err={s}: what waits goes out with the next push", .{@errorName(err)});
+            return;
+        };
+        debug_trace.logf("ask", "room wait started owed={d}", .{self.shell.terminal_owed.totalOwed()});
+    }
+
+    /// Ends the task, if one runs, and waits for it. Called without the
+    /// lock, after `room_task_held` was set under it, so no task starts
+    /// meanwhile, and with `handoff` held, so no other caller joins or
+    /// clears the same task.
+    fn stopRoomWait(self: *Runtime) void {
+        const task = if (self.room_task) |*task| task else return;
+        if (builtin.is_test) {
+            const inside = test_room_stops_inside.fetchAdd(1, .acq_rel) + 1;
+            _ = test_room_stops_most.fetchMax(inside, .acq_rel);
+            if (test_in_room_stop) |hook| hook();
+        }
+        defer if (builtin.is_test) {
+            _ = test_room_stops_inside.fetchSub(1, .acq_rel);
+        };
+        self.room_task_stop.store(true, .release);
+        self.wake();
+        task.await(io_mod.getIo());
+        self.room_task = null;
+        self.drainWakePipe();
+    }
+
+    /// The task: each time the terminal has room, it sends what fx ask owes
+    /// it and draws the frame that waited, under the lock, as the TUI's loop
+    /// does after its poll; it ends once nothing waits for the terminal.
+    fn roomWait(self: *Runtime) void {
+        defer self.room_task_running.store(false, .release);
+        while (true) {
+            self.lock();
+            const watch = self.roomWaitStep();
+            self.unlock();
+            const output = watch orelse return;
+            switch (transcript_io.waitForRoom(output, self.wake_pipe[0])) {
+                .room => {},
+                .woken => {
+                    self.drainWakePipe();
+                    if (self.room_task_stop.load(.acquire)) return;
+                },
+                .hung_up => {
+                    self.lock();
+                    self.rememberFailure(error.TerminalHungUp);
+                    self.unlock();
+                    debug_trace.logf("ask", "room wait ended: the terminal hung up", .{});
+                    return;
+                },
+            }
+        }
+    }
+
+    /// Sends what waited and returns the terminal to watch for room, or null
+    /// once nothing waits for it. Under the lock.
+    fn roomWaitStep(self: *Runtime) ?std.posix.fd_t {
+        if (self.pending_error != null or self.finished) return null;
+        self.sendWhatWaited() catch |err| {
+            self.rememberFailure(err);
+            return null;
+        };
+        return self.shell.owedOutputHandle();
+    }
+
+    /// Draws the frame that waited, which sends what the terminal is owed
+    /// first, or sends only that when no frame waits.
+    fn sendWhatWaited(self: *Runtime) !void {
+        if (self.shell.render_requests.hasPending()) return self.render();
+        try self.shell.drainOwedBytes(&self.metrics);
+    }
+
+    /// Sends what waits for a busy terminal and waits until it took every
+    /// byte, for `finish` and an outside prompt, which need the whole screen
+    /// first. A slow terminal makes it wait. A Ctrl+C ends the wait at once
+    /// and leaves the rest unsent (`stopWaitingForTerminal`, R2.5), and a
+    /// hang-up ends it with `error.TerminalHungUp`. Under the lock, with no
+    /// task (`takeOverTerminal`).
+    fn waitForTerminal(self: *Runtime) !void {
+        try self.sendWhatWaited();
+        var traced = false;
+        while (self.shell.owedOutputHandle()) |output| {
+            if (giveback.stop_waiting.load(.acquire)) {
+                debug_trace.logf("ask", "wait for the terminal ended by a cancel owed={d}", .{self.shell.terminal_owed.totalOwed()});
+                return;
+            }
+            if (!traced) {
+                debug_trace.logf("ask", "waiting for the terminal owed={d}", .{self.shell.terminal_owed.totalOwed()});
+                traced = true;
+            }
+            switch (transcript_io.waitForRoom(output, self.wake_pipe[0])) {
+                .room => {},
+                .woken => self.drainWakePipe(),
+                .hung_up => return error.TerminalHungUp,
+            }
+            // A Ctrl+Z stopped fx ask while it waited: the shell wrote below
+            // the old area, so a new area starts below the cursor, as at the
+            // next lock, and what the old one still owed is not sent there.
+            if (giveback.resumed.swap(false, .acq_rel)) self.restartAfterResume();
+            try self.sendWhatWaited();
+        }
+    }
+
+    fn wake(self: *Runtime) void {
+        if (self.wake_pipe[1] < 0) return;
+        const byte = [1]u8{0};
+        _ = std.c.write(self.wake_pipe[1], &byte, 1);
+    }
+
+    fn drainWakePipe(self: *Runtime) void {
+        if (self.wake_pipe[0] < 0) return;
+        var buf: [64]u8 = undefined;
+        while (std.c.read(self.wake_pipe[0], &buf, buf.len) > 0) {}
     }
 
     fn checkPendingError(self: *Runtime) !void {
@@ -194,26 +774,45 @@ pub const Runtime = struct {
         return err;
     }
 
-    fn refreshGeometry(self: *Runtime) !void {
-        const queried = ui_terminal.queryLayout(std.posix.STDOUT_FILENO, 0) catch return;
-        const layout = zeroFooterLayout(queried);
-        if (layout.rows == self.shell.layout.rows and layout.cols == self.shell.layout.cols) return;
-        try shell_runtime.applyResizeWithLayout(&self.shell, &self.metrics, layout, true);
+    /// Draws rows that are still pending.
+    fn renderPending(self: *Runtime) !void {
+        if (!self.shell.render_requests.hasPending()) return;
+        try self.render();
     }
-
     fn render(self: *Runtime) !void {
-        try self.refreshGeometry();
         if (!self.shell.render_requests.hasPending()) self.shell.render_requests.request(.transcript);
+        // The TUI's rule (`transcript_io.frameMayGoOut`): owed bytes first,
+        // and no new frame while a busy terminal holds the last one back.
+        // The request stays, and the task sends it once the terminal takes
+        // bytes again.
+        if (!try self.shell.frameMayGoOut(&self.metrics)) {
+            self.startRoomWait();
+            return;
+        }
         var attempt = (try self.shell.render_requests.beginAttempt()) orelse return;
         defer attempt.deinit();
 
         var source = try self.shell.prepareTranscriptSource(self.alloc, null);
         defer source.deinit(self.alloc);
+        // A presentation restarted below a prompt can hold only rows that paint
+        // nothing, such as a marker entry, until a push adds visible rows. Keep the
+        // request pending for that push instead of asking the renderer for a paint.
+        if (source.preview.natural_visual_rows == 0) {
+            attempt.restore();
+            return;
+        }
         var prepared: ?transcript_painter.PreparedTranscriptSurfacePaint = null;
         defer if (prepared) |*paint| paint.deinit(self.alloc);
         var resolved_target: ?transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget = null;
         var invalidations = attempt.snapshot.invalidations;
         self.shell.normalizeFrameInvalidations(&invalidations);
+
+        const activity_state: render_engine.frame_layout.ActivityState = if (self.activity_row != .hidden)
+            .{ .thinking = .{
+                .gap_above_activity = self.shell.transientAssistantGapRows(),
+            } }
+        else
+            .none;
 
         var solve_context = SolveContext{
             .runtime = self,
@@ -230,6 +829,7 @@ pub const Runtime = struct {
                 .owned_top = self.shell.owned_top_row,
                 .footer = .{ .natural_rows = 0, .min_rows = 0, .max_rows = 0 },
                 .transcript = source.preview,
+                .activity = activity_state,
                 .prior = self.shell.committed_frame_layout,
             },
             SolveContext.prepareCandidate,
@@ -238,18 +838,31 @@ pub const Runtime = struct {
         const paint = if (prepared) |*value| value else return error.MissingTranscriptPaint;
         const target = resolved_target orelse return error.MissingResolvedTranscriptTarget;
 
+        const activity_placement: render_engine.activity_overlay.ActivityPlacement = if (self.activity_row != .hidden)
+            if (fixed.layout.activity_row) |row|
+                .{ .transient_row = .{
+                    .row = row,
+                    .row_count = @max(fixed.layout.activity_rows, 1),
+                    .gap_above_rows = activity_state.thinking.gap_above_activity,
+                } }
+            else
+                .none
+        else
+            .none;
+
         var plan = fixed.layout.toPaintPlan(.{
             .footer_rows = zeroFooterRows(self.shell.layout.rows),
             .viewport = target.selection(),
+            .activity = activity_placement,
             .invalidation = invalidations,
             .synchronized_update = self.shell.sync_updates_enabled,
             .cursor_target = .{
-                .row = target.cursorRow(),
-                .col = target.cursorCol(),
-                .visible = true,
+                .row = activity_placement.row() orelse target.cursorRow(),
+                .col = if (activity_placement.row() != null) 1 else target.cursorCol(),
+                .visible = self.activity_row == .hidden,
             },
             .preserve_scrollback = !self.shell.pending_scroll_compact,
-            .reset_terminal = self.shell.terminal_reset_pending,
+            .reset_terminal = false,
         });
         var transition = try self.shell.sealTranscriptTransition(
             self.alloc,
@@ -264,6 +877,8 @@ pub const Runtime = struct {
             .paint => .paint,
             .retain_committed => |retained| .{ .retain = retained },
         };
+        self.publishColors(true);
+        defer self.publishColors(false);
         const result = try render_engine.frame_builder.buildAndFlushFrame(
             self.alloc,
             &self.shell,
@@ -273,32 +888,120 @@ pub const Runtime = struct {
                 .transcript_body = transcript_body,
                 .scroll_plan = fixed.scroll_plan,
                 .document_append = transition.document_append,
+                .proven_clear_floor = transition.clear_floor,
                 .body_painter = .{ .ctx = &paint_context, .paint = PaintContext.paint },
-                .presentation = if (self.no_color) .neutral else .styled,
+                .activity_painter = if (activity_placement != .none)
+                    .{ .ctx = &paint_context, .paint = PaintContext.paintActivity }
+                else
+                    null,
             },
         );
 
         self.shell.consumeFrameScrollCommit(self.alloc, fixed.scroll_plan, result, &transition);
         if (!result.is_committed()) {
             attempt.restore();
+            // A terminal that would block takes the frame later: it stays
+            // pending, as the TUI's does. Any other write error ends fx ask.
+            if (self.shell.owedOutputHandle() != null) {
+                self.startRoomWait();
+                return;
+            }
             return error.FrameCommitFailed;
         }
         self.shell.has_committed_frame = true;
         self.shell.terminal_reset_pending = false;
         self.shell.transcript_band_dirty = false;
         attempt.commit(0, render_request.animation_interval_ms, false);
+        // A frame that went out only in part commits with its tail owed;
+        // the task sends the tail once the terminal takes bytes again.
+        if (self.shell.owedOutputHandle() != null) self.startRoomWait();
     }
 
+    /// Writes a control sequence through the one tty writer: after what a
+    /// busy terminal is still owed, and what it does not take now stays owed
+    /// and goes out whole (`TranscriptRuntime.writeTerminalBytes`).
     fn writeTerminalBytes(self: *Runtime, bytes: []const u8) !void {
-        try self.shell.stdout_file.writeStreamingAll(io_mod.getIo(), bytes);
-        self.metrics.ansi_bytes += bytes.len;
+        self.shell.writeTerminalBytes(&self.metrics, bytes) catch |err| {
+            if (terminal_hangup.terminalGone(self.shell.stdout_file.handle, err)) return error.TerminalHungUp;
+            return err;
+        };
         if (self.shell.shadow_vt) |shadow| try shadow.feed(bytes);
+        self.publishColors(false);
+        if (self.shell.owedOutputHandle() != null) self.startRoomWait();
     }
 
     fn restoreTerminal(self: *Runtime) !void {
         if (!self.terminal_prepared) return;
         self.terminal_prepared = false;
+        // A theme's default text color and background go back to the
+        // terminal's own; the shadow records what the frames gave it.
+        if (self.shell.shadow_vt) |shadow| {
+            try self.writeTerminalBytes(ui_terminal.themeColorsResetSequence(shadow.default_foreground != null, shadow.default_background != null));
+        }
         try self.writeTerminalBytes(restore_terminal_sequence);
+        if (self.shell.stdout_file.handle == std.posix.STDOUT_FILENO) {
+            giveback.prepared.store(false, .release);
+            giveback.uninstallSuspend();
+        }
+    }
+
+    /// Called before a prompt writes below the presentation. Pending rows are
+    /// drawn first, so the screen is complete. Autowrap is on while the prompt
+    /// prints, so a long prompt line wraps instead of overwriting its last column.
+    /// On success the lock stays held until `endOutsidePrompt`, so no other
+    /// thread can write while the prompt owns the screen.
+    pub fn beginOutsidePrompt(self: *Runtime) !void {
+        self.takeOverTerminal();
+        errdefer self.releaseTerminal();
+        try self.checkPendingError();
+        if (self.finished or !self.terminal_prepared) return;
+        if (self.activity_row != .hidden) {
+            self.activity_row = .hidden;
+            self.render() catch |err| return self.failWith(err);
+        } else {
+            self.renderPending() catch |err| return self.failWith(err);
+        }
+        // The prompt writes below what the screen shows, so a busy terminal
+        // takes all of it first.
+        self.waitForTerminal() catch |err| return self.failWith(err);
+        // The prompt reads the terminal and echoes what it reads, so the
+        // probe's late answers go first.
+        settleLateAnswers("outside_prompt");
+        // The presentation's last row can end mid-line, so the prompt starts on a fresh row.
+        if (self.shell.shadow_vt.?.cursor_col > 1) self.writeTerminalBytes("\r\n") catch |err| return self.failWith(err);
+        self.writeTerminalBytes(outside_prompt_terminal_sequence) catch |err| return self.failWith(err);
+    }
+
+    /// Called after a prompt has read its answers. The rows the prompt wrote
+    /// stay as they are: the presentation starts a new live area below the
+    /// cursor, so it never paints over them. Releases the lock that
+    /// `beginOutsidePrompt` took.
+    pub fn endOutsidePrompt(self: *Runtime) void {
+        defer self.releaseTerminal();
+        if (self.finished or !self.terminal_prepared) return;
+        // The presentation never saw the rows the prompt wrote or the echoed answer,
+        // so the cursor comes from the terminal. The layout is the one the presentation
+        // last drew with: a resize during the prompt is applied at the next draw.
+        const layout = self.shell.layout;
+        var terminal = shell_runtime.TerminalState{};
+        const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
+        debug_trace.logf("ask", "presentation restarts below an outside prompt cursor={d},{d} layout={d}x{d}", .{ cursor.row, cursor.col, layout.rows, layout.cols });
+        // The terminal keeps the text color and background the old area gave
+        // it, so the new area gives them back at fx ask's end and on a signal.
+        self.restartBelow(layout, cursor, self.heldColors()) catch |err| self.rememberFailure(err);
+    }
+
+    /// Replaces the finished live area with an empty one at `cursor`, on a
+    /// terminal that holds `held`. The old transcript is dropped, not
+    /// repainted: its rows are already on screen above. Only the live area
+    /// changes. The lock, the pending error and the shared flags stay as they
+    /// are, so the caller's lock still covers the new area.
+    fn restartBelow(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition, held: HeldColors) !void {
+        const next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, cursor, self.shell.sync_updates_enabled, held);
+        self.shell.deinit(self.alloc);
+        self.shell = next.shell;
+        self.metrics = next.metrics;
+        self.restarted_below_prompt = true;
     }
 };
 
@@ -333,7 +1036,6 @@ const SolveContext = struct {
         const paint = &self.prepared.*.?;
         const scroll_facts = try self.runtime.shell.prepareTranscriptScrollFactsForFrame(
             self.runtime.alloc,
-            self.source,
             paint,
             false,
             false,
@@ -390,42 +1092,174 @@ const PaintContext = struct {
             self.prepared,
         );
     }
+
+    fn paintActivity(raw: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) !void {
+        const self: *PaintContext = @ptrCast(@alignCast(raw));
+        if (surface.plan.activity_band.isEmpty()) return;
+        const phase: types.TurnPhase = switch (self.runtime.activity_row) {
+            .hidden => return,
+            .working => .working,
+            .thinking => .thinking,
+        };
+        _ = try shimmer_runtime.paintActivityIntoSurface(surface, .{
+            .label = activity_status.markedTurnPhaseLabel(phase),
+            .shimmer_pos = 0,
+            .style = .live,
+            .thinking_blink = .lit,
+        });
+    }
 };
 
+/// Why the terminal is probed. Startup also sets the theme. A probe after an
+/// outside prompt only reads the cursor: the theme is already set, and the
+/// prompt must not change it.
+const TerminalProbe = enum { startup, after_outside_prompt };
+
+/// The answers the probe gave up on, which fx owns until they come
+/// (FXC-4035). One record for the process, as stdin is one, read under the
+/// presentation's lock or before it exists.
+const probe_answers = struct {
+    var answers: late_answers.LateAnswers = .{};
+};
+
+/// The probe gave up before the terminal answered its cursor query: holds
+/// the terminal's own mode with echo and line editing off until the answers
+/// come, so the pty echoes none into fx's output. Returns false when the
+/// terminal takes no mode; then the caller puts its own mode back.
+fn holdForLateAnswers(terminal: *shell_runtime.TerminalState, asked_background: bool) bool {
+    // The terminal's own mode does not change while fx ask runs, so the first
+    // hold saves it for every later one and for the signal handlers.
+    if (!giveback.own_mode_saved.load(.acquire)) {
+        giveback.own_mode = terminal.original_termios;
+        giveback.quiet_mode = late_answers.quietMode(terminal.original_termios);
+        giveback.own_mode_saved.store(true, .release);
+    }
+    const own = giveback.own_mode;
+    const quiet = giveback.quiet_mode;
+    // Published first, so a resume from here on takes the quiet mode again.
+    giveback.quiet_held.store(true, .release);
+    // Leaving raw mode drops unread input, as it does with no answer owed.
+    io_mod.setTerminalMode(terminal.stdin_fd, quiet) catch |err| {
+        giveback.quiet_held.store(false, .release);
+        debug_trace.logf("ask", "late probe answers not held err={s}: the terminal's own mode goes back", .{@errorName(err)});
+        return false;
+    };
+    terminal.raw_enabled = false;
+    probe_answers.answers.note(own, asked_background);
+    debug_trace.logf("ask", "late probe answers owed background={} cursor=true: echo and line editing stay off until they come", .{asked_background});
+    return true;
+}
+
+/// Reads the answers the probe gave up on, for at most `late_answers.wait_ms`,
+/// and puts the terminal's own mode back, before an outside prompt or a new
+/// probe reads the terminal and at fx ask's end. A Ctrl+C skips the read
+/// (R2.5). `at` names the place in the trace.
+fn settleLateAnswers(at: []const u8) void {
+    if (!probe_answers.answers.owes()) return;
+    const result: late_answers.Read = if (giveback.stop_waiting.load(.acquire))
+        .{ .outcome = .stopped }
+    else
+        probe_answers.answers.read(std.posix.STDIN_FILENO, io_mod.milliTimestamp() + late_answers.wait_ms, &giveback.stop_waiting);
+    late_answers.trace(at, result);
+    releaseLateAnswers();
+}
+
+/// Puts the terminal's own mode back with no read, for a teardown, which
+/// waits for no terminal (R2.5).
+fn abandonLateAnswers(at: []const u8) void {
+    if (!probe_answers.answers.owes()) return;
+    debug_trace.logf("ask", "late probe answers not read at={s}: the terminal's mode goes back, and an answer may still arrive", .{at});
+    releaseLateAnswers();
+}
+
+fn releaseLateAnswers() void {
+    const own = probe_answers.answers.end() orelse return;
+    // A close signal or a Ctrl+Z between these two steps, on any thread, puts
+    // the own mode back itself (`own_mode_saved`), and a resume after the
+    // first step leaves the quiet mode off.
+    giveback.quiet_held.store(false, .release);
+    // Without dropping unread input: keys typed after the answers stay for
+    // the shell or the prompt.
+    io_mod.tcsetattr(std.posix.STDIN_FILENO, .NOW, own) catch |err| {
+        debug_trace.logf("ask", "terminal mode not put back after late probe answers err={s}", .{@errorName(err)});
+    };
+}
+
+/// The one terminal probe: raw mode on stdin, then the cursor position. Without
+/// an answer from the terminal, the last row of `layout` is used.
 fn probeTerminal(
     terminal: *shell_runtime.TerminalState,
     layout: types.Layout,
     no_color: bool,
+    probe: TerminalProbe,
+    theme_notice: ?*ThemeNotice,
 ) shell_runtime.CursorPosition {
     const fallback = shell_runtime.CursorPosition{ .row = layout.rows, .col = 1 };
+    const sets_theme = probe == .startup;
     // A light/dark pin was applied before presentation setup; leave it alone.
     const theme_locked = ui_render.themeInputLocked();
-    if (!theme_locked) {
+    if (sets_theme and !theme_locked) {
         const fallback_light = if (no_color) false else ui_render.explicitThemeOverride() orelse false;
         ui_render.initTheme(fallback_light, null);
     }
     if (std.c.isatty(std.posix.STDIN_FILENO) == 0) return fallback;
+    // Answers an earlier probe gave up on come first, so this probe reads its own.
+    settleLateAnswers("probe");
     terminal.captureOriginalTermios() catch return fallback;
     terminal.enableRawMode() catch return fallback;
-    defer terminal.disableRawMode();
+    var answers_owed = false;
+    defer if (!answers_owed) terminal.disableRawMode();
 
-    if (!no_color and !theme_locked) {
-        const theme = ui_render.detectTheme(std.heap.c_allocator, terminal);
+    const asks_background = sets_theme and !no_color and !theme_locked and ui_render.explicitThemeOverride() == null;
+    if (sets_theme and !no_color and !theme_locked) {
+        const theme = ui_render.detectTheme(std.heap.c_allocator, terminal, null);
         if (shared_theme.sourceName()) |name| {
             // Custom themes resolve after detection picks the variant, same
             // rule as the interactive shell.
-            const custom = shared_theme.resolveNamed(std.heap.c_allocator, name, theme.light, .{ .truecolor = ui_render.truecolorIsEnabled() }) catch null;
-            if (custom) |resolved| {
-                ui_render.applyTheme(resolved, theme.rgb);
+            var theme_source: themes.Source = .{};
+            defer theme_source.deinit(std.heap.c_allocator);
+            const resolved = theme_source.resolve(std.heap.c_allocator, std.heap.c_allocator, name, theme.light, .{ .truecolor = ui_render.truecolorIsEnabled() }) catch null;
+            if (if (resolved) |result| result.loaded() else null) |custom| {
+                ui_render.applyTheme(custom, theme.rgb);
+                shared_theme.noteSourceShown(true);
             } else {
                 ui_render.initTheme(theme.light, theme.rgb);
+                shared_theme.noteSourceShown(false);
             }
+            if (resolved) |*result| if (theme_notice) |out| out.write(name, result);
         } else {
             ui_render.initTheme(theme.light, theme.rgb);
         }
     }
-    return terminal.queryCursorPosition() catch fallback;
+    return terminal.queryCursorPosition() catch |err| {
+        // The query went out and its deadline passed: the terminal still owes
+        // its answer, and any answer asked before it.
+        if (err == error.CursorPositionUnavailable) answers_owed = holdForLateAnswers(terminal, asks_background);
+        return fallback;
+    };
 }
+
+/// The notice that says why `fx ask` shows fx's own colors in place of the
+/// configured theme, held by value so the probe needs no allocator.
+pub const ThemeNotice = struct {
+    buf: [1024]u8 = undefined,
+    len: usize = 0,
+
+    fn write(self: *ThemeNotice, name: []const u8, resolved: *const themes.Resolved) void {
+        const origin: themes.Origin = if (themes.envOverride() != null) .env else .settings;
+        var writer: std.Io.Writer = .fixed(&self.buf);
+        const wrote = themes.writeFallbackNotice(&writer, origin, name, resolved, null) catch |err| {
+            // The notice only explains the colors; the reply still prints.
+            debug_trace.logf("theme", "ask_theme_notice_dropped err={s}", .{@errorName(err)});
+            return;
+        };
+        self.len = if (wrote) writer.buffered().len else 0;
+    }
+
+    fn text(self: *const ThemeNotice) ?[]const u8 {
+        return if (self.len == 0) null else self.buf[0..self.len];
+    }
+};
 
 fn zeroFooterLayout(layout: types.Layout) types.Layout {
     return .{
@@ -453,32 +1287,21 @@ fn zeroFooterRows(rows: u16) render_engine.footer_layout.FooterRows {
     };
 }
 
-fn normalizeStartCursor(
-    layout: types.Layout,
-    cursor: shell_runtime.CursorPosition,
-) shell_runtime.CursorPosition {
-    var row = @min(@max(cursor.row, 1), layout.rows);
-    const col = @min(@max(cursor.col, 1), layout.cols);
-    if (col > 1 and row < layout.rows) row += 1;
-    return .{ .row = row, .col = 1 };
-}
-
-test "ask presentation paints Minimal prompt and assistant into a footerless frame" {
+test "ask presentation paints ask header and assistant into a footerless frame without prompt echo" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var output = try tmp.dir.createFile(std.testing.io, "ask-frame.log", .{ .read = true });
     defer output.close(io_mod.getIo());
 
-    const prompt = types.UserTurn{ .text = @constCast("show **markdown**") };
     var runtime = try Runtime.initConfigured(
         alloc,
-        prompt,
+        .{ .model = "openai/gpt-5", .effort = "high" },
         false,
         output,
         zeroFooterLayout(.{
             .rows = 12,
-            .cols = 48,
+            .cols = 64,
             .content_bottom = 12,
             .divider_top_row = 12,
             .input_row = 12,
@@ -493,13 +1316,15 @@ test "ask presentation paints Minimal prompt and assistant into a footerless fra
     try runtime.pushText("\x1b[1manswer\x1b[22m\n");
     try runtime.finish();
 
-    try std.testing.expect(runtime.shell.notebook.entries.items.len >= 3);
+    try std.testing.expect(runtime.shell.notebook.entries.items.len >= 2);
     try std.testing.expect(runtime.shell.notebook.entries.items[0] == .raw_bytes);
     try std.testing.expectEqual(
         transcript_runtime.RawEntryClass.welcome,
         runtime.shell.notebook.entries.items[0].raw_bytes.class,
     );
-    try std.testing.expect(runtime.shell.notebook.entries.items[1] == .user_turn);
+    for (runtime.shell.notebook.entries.items) |entry| {
+        try std.testing.expect(entry != .user_turn);
+    }
     try std.testing.expect(runtime.shell.committed_frame_layout.footer_area.isEmpty());
     try std.testing.expectEqual(
         transcript_runtime.TranscriptCommitDiagnosticState.stable,
@@ -512,9 +1337,194 @@ test "ask presentation paints Minimal prompt and assistant into a footerless fra
         committed.selection.last_visible_row <=
             runtime.shell.committed_frame_layout.transcript_area.bottom,
     );
-    try std.testing.expect(runtime.shell.shadow_vt.?.cellAt(1, 1) != null);
+    const shadow = runtime.shell.shadow_vt orelse return error.TestExpectedShadowVt;
+    var row1: std.ArrayList(u8) = .empty;
+    defer row1.deinit(alloc);
+    try shadow.rowTextTrimmed(1, &row1);
+    try std.testing.expect(std.mem.find(u8, row1.items, "𝒇x v") != null);
+    try std.testing.expect(std.mem.find(u8, row1.items, "openai/gpt-5 · high · fx ask --help") != null);
+    try std.testing.expect(std.mem.find(u8, row1.items, "Run /help for commands") == null);
     const length = try output.length(io_mod.getIo());
     try std.testing.expect(length > restore_terminal_sequence.len);
+}
+
+test "ask presentation gives the terminal its own text color back after a theme set one" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer ui_render.applyTheme(saved, null);
+    for ([_]?shared_theme.Rgb{ null, .{ .r = 0xc8, .g = 0x0d, .b = 0xf5 } }) |foreground| {
+        var themed = saved;
+        themed.foreground = foreground;
+        ui_render.applyTheme(themed, null);
+
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var output = try tmp.dir.createFile(std.testing.io, "ask-foreground.log", .{ .read = true });
+        defer output.close(io_mod.getIo());
+        var runtime = try Runtime.initConfigured(
+            alloc,
+            .{ .model = "openai/gpt-5" },
+            false,
+            output,
+            zeroFooterLayout(.{ .rows = 12, .cols = 48, .content_bottom = 12, .divider_top_row = 12, .input_row = 12, .divider_bottom_row = 12, .hint_row = 12 }),
+            .{ .row = 1, .col = 1 },
+            true,
+        );
+        defer runtime.deinit();
+        try runtime.pushText("answer\n");
+        try runtime.finish();
+
+        var bytes: [64 * 1024]u8 = undefined;
+        const written = bytes[0..try output.readPositionalAll(io_mod.getIo(), &bytes, 0)];
+        const set = std.mem.find(u8, written, "\x1b]10;#c80df5\x1b\\");
+        const reset = std.mem.findLast(u8, written, ui_terminal.foreground_reset_sequence);
+        if (foreground == null) {
+            try std.testing.expect(set == null and reset == null);
+        } else {
+            try std.testing.expect(set != null and reset != null and reset.? > set.?);
+        }
+    }
+}
+
+test "a close signal or a suspend gives back what the presentation's normal end does" {
+    for ([_]struct { foreground: bool, background: bool }{
+        .{ .foreground = false, .background = false },
+        .{ .foreground = true, .background = false },
+        .{ .foreground = false, .background = true },
+        .{ .foreground = true, .background = true },
+    }) |held| {
+        const bytes = giveback.sequence(giveback.bits(held.foreground, held.background));
+        try std.testing.expect(std.mem.endsWith(u8, bytes, restore_terminal_sequence));
+        try std.testing.expectEqual(held.foreground, std.mem.find(u8, bytes, ui_terminal.foreground_reset_sequence) != null);
+        try std.testing.expectEqual(held.background, std.mem.find(u8, bytes, ui_terminal.background_reset_sequence) != null);
+    }
+}
+
+test "a SIGTSTP that fx ask's parent ignored stays ignored" {
+    if (comptime !giveback.handles_suspend) return error.SkipZigTest;
+    const ignore = giveback.actionOf(std.posix.SIG.IGN);
+    var inherited: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TSTP, &ignore, &inherited);
+    defer std.posix.sigaction(std.posix.SIG.TSTP, &inherited, null);
+
+    giveback.installSuspend();
+    var current: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TSTP, null, &current);
+    giveback.uninstallSuspend();
+    try std.testing.expect(current.handler.handler == std.posix.SIG.IGN);
+}
+
+test "an install that returns early under an ignored SIGTSTP keeps no forecast from the install before it" {
+    if (comptime !giveback.handles_suspend) return error.SkipZigTest;
+    const pid = std.c.fork();
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        // The child leads a session of its own, so the first install
+        // forecasts a discarded stop. It calls only sigaction(2), setsid(2),
+        // getpgrp(2), getsid(2), and _exit(2).
+        if (std.c.setsid() < 0) std.c._exit(3);
+        const default_stop = giveback.actionOf(std.posix.SIG.DFL);
+        std.posix.sigaction(std.posix.SIG.TSTP, &default_stop, null);
+        giveback.installSuspend();
+        const first = giveback.stopForecast();
+        giveback.uninstallSuspend();
+        // The uninstall leaves no install state behind, not even part of it.
+        if (giveback.suspend_install != null) std.c._exit(4);
+        const ignore = giveback.actionOf(std.posix.SIG.IGN);
+        std.posix.sigaction(std.posix.SIG.TSTP, &ignore, null);
+        giveback.installSuspend();
+        const second = giveback.stopForecast();
+        giveback.uninstallSuspend();
+        if (first != .process_group_leads_session) std.c._exit(2);
+        std.c._exit(if (second == null) 0 else 1);
+    }
+    var status: c_int = undefined;
+    while (true) {
+        const waited = std.c.waitpid(pid, &status, 0);
+        if (waited != -1) break;
+        if (std.posix.errno(waited) != .INTR) return error.WaitFailed;
+    }
+    try std.testing.expect(std.c.W.IFEXITED(@bitCast(status)));
+    try std.testing.expectEqual(@as(u32, 0), std.c.W.EXITSTATUS(@bitCast(status)));
+}
+
+test "fx ask sets a theme's background and gives the terminal its own back at the end, after an outside prompt too" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer ui_render.applyTheme(saved, null);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    ui_render.applyTheme(try shared_theme.parse(arena.allocator(), "{ \"type\": \"dark\", \"background\": \"#0b3d0b\" }", .{}), null);
+
+    for ([_]bool{ false, true }) |outside_prompt| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var output = try tmp.dir.createFile(std.testing.io, "ask-background.log", .{ .read = true });
+        defer output.close(io_mod.getIo());
+        var runtime = try Runtime.initConfigured(
+            alloc,
+            .{ .model = "openai/gpt-5" },
+            false,
+            output,
+            zeroFooterLayout(.{ .rows = 12, .cols = 48, .content_bottom = 12, .divider_top_row = 12, .input_row = 12, .divider_bottom_row = 12, .hint_row = 12 }),
+            .{ .row = 1, .col = 1 },
+            true,
+        );
+        defer runtime.deinit();
+        try runtime.pushText("answer\n");
+        if (outside_prompt) {
+            try runtime.beginOutsidePrompt();
+            try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 }, runtime.heldColors());
+            runtime.releaseTerminalKeepingTasksOff();
+            try runtime.restoreTerminal();
+        } else {
+            try runtime.finish();
+        }
+
+        var bytes: [64 * 1024]u8 = undefined;
+        const written = bytes[0..try output.readPositionalAll(io_mod.getIo(), &bytes, 0)];
+        const set = std.mem.find(u8, written, "\x1b]11;#0b3d0b\x1b\\") orelse return error.TestExpectedBackground;
+        const reset = std.mem.findLast(u8, written, "\x1b]111\x1b\\") orelse return error.TestExpectedBackgroundReset;
+        try std.testing.expect(reset > set);
+    }
+}
+
+test "fx ask gives the terminal its own text color back after an outside prompt" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer ui_render.applyTheme(saved, null);
+    var themed = saved;
+    themed.foreground = .{ .r = 0xc8, .g = 0x0d, .b = 0xf5 };
+    ui_render.applyTheme(themed, null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-prompt-foreground.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        zeroFooterLayout(.{ .rows = 12, .cols = 48, .content_bottom = 12, .divider_top_row = 12, .input_row = 12, .divider_bottom_row = 12, .hint_row = 12 }),
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer runtime.deinit();
+    try runtime.pushText("answer\n");
+    try runtime.beginOutsidePrompt();
+    try std.testing.expectEqual(@as(?u24, 0xc80df5), runtime.shell.shadow_vt.?.default_foreground);
+    // The prompt's rows stay, and a new live area starts below them. fx ask
+    // can end before it draws there.
+    try runtime.restartBelow(runtime.shell.layout, .{ .row = 4, .col = 1 }, runtime.heldColors());
+    runtime.releaseTerminalKeepingTasksOff();
+    try runtime.restoreTerminal();
+
+    var bytes: [64 * 1024]u8 = undefined;
+    const written = bytes[0..try output.readPositionalAll(io_mod.getIo(), &bytes, 0)];
+    const set = std.mem.find(u8, written, "\x1b]10;#c80df5\x1b\\").?;
+    const reset = std.mem.findLast(u8, written, ui_terminal.foreground_reset_sequence) orelse return error.TestExpectedEqual;
+    try std.testing.expect(reset > set);
 }
 
 test "ask presentation carries the light theme into semantic code blocks" {
@@ -529,7 +1539,7 @@ test "ask presentation carries the light theme into semantic code blocks" {
 
     var runtime = try Runtime.initConfigured(
         alloc,
-        .{ .text = @constCast("show code") },
+        .{ .model = "openai/gpt-5" },
         false,
         output,
         zeroFooterLayout(.{
@@ -549,6 +1559,59 @@ test "ask presentation carries the light theme into semantic code blocks" {
     try std.testing.expect(runtime.shell.retainedTranscriptStyles().code_highlight_theme == .light);
 }
 
+fn askGridRowsContaining(runtime: *Runtime, needle: []const u8) !usize {
+    var count: usize = 0;
+    var row: u16 = 1;
+    while (row <= runtime.shell.layout.rows) : (row += 1) {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(std.testing.allocator);
+        try runtime.shell.shadow_vt.?.rowText(row, &buf);
+        if (std.mem.find(u8, buf.items, needle) != null) count += 1;
+    }
+    return count;
+}
+
+test "ask presentation draws a provisional tail and drops it when committed text arrives" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-tail.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        zeroFooterLayout(.{
+            .rows = 12,
+            .cols = 48,
+            .content_bottom = 12,
+            .divider_top_row = 12,
+            .input_row = 12,
+            .divider_bottom_row = 12,
+            .hint_row = 12,
+        }),
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer runtime.deinit();
+
+    const events = try alloc.alloc(assistant_presentation.Event, 1);
+    // The last two words of the open line wait, since a later word could still move them.
+    events[0] = .{ .text = try alloc.dupe(u8, "Streaming bold words here") };
+    const sink = runtime.semanticSink();
+    try sink.assistant_tail.?(sink.ctx, alloc, events);
+    try std.testing.expectEqual(@as(usize, 1), runtime.shell.assistant_tail.items.len);
+    try std.testing.expectEqual(@as(usize, 1), try askGridRowsContaining(&runtime, "Streaming bold"));
+    try std.testing.expectEqual(@as(usize, 0), try askGridRowsContaining(&runtime, "words"));
+
+    try runtime.pushText("Streaming bold words here\n");
+    try std.testing.expectEqual(@as(usize, 0), runtime.shell.assistant_tail.items.len);
+    try std.testing.expectEqual(@as(usize, 1), try askGridRowsContaining(&runtime, "Streaming bold"));
+    try runtime.finish();
+}
+
 test "ask presentation retains a streaming write failure until finish" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -566,7 +1629,7 @@ test "ask presentation retains a streaming write failure until finish" {
     });
     var runtime = try Runtime.initConfigured(
         alloc,
-        .{ .text = @constCast("show output") },
+        .{ .model = "openai/gpt-5" },
         false,
         output,
         layout,
@@ -582,4 +1645,647 @@ test "ask presentation retains a streaming write failure until finish" {
     };
     const write_err = observed orelse return error.TestExpectedError;
     try std.testing.expectError(write_err, runtime.finish());
+}
+
+/// The rows a person can read back from `bytes` on a `cols`x`rows`
+/// terminal: each row that scrolled off the top, in order, then the screen.
+fn askReadableRows(alloc: Allocator, cols: u16, rows: u16, bytes: []const u8) !std.ArrayList([]u8) {
+    var grid = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer grid.deinit();
+    grid.defer_sync_updates = false;
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |row| alloc.free(row);
+        out.deinit(alloc);
+    }
+    var top: std.ArrayList(u8) = .empty;
+    defer top.deinit(alloc);
+    for (bytes) |byte| {
+        top.clearRetainingCapacity();
+        try grid.rowTextTrimmed(1, &top);
+        var stats: vt_emulator.FeedStats = .{};
+        try grid.feedWithStats(&.{byte}, &stats);
+        if (stats.scroll_rows == 1 and grid.scroll_top == 1) try out.append(alloc, try alloc.dupe(u8, top.items));
+    }
+    var row: u16 = 1;
+    while (row <= rows) : (row += 1) {
+        top.clearRetainingCapacity();
+        try grid.rowTextTrimmed(row, &top);
+        try out.append(alloc, try alloc.dupe(u8, top.items));
+    }
+    return out;
+}
+
+/// Streams one reply of `count` numbered rows through fx ask's presentation
+/// on `output` and returns what the terminal got. On a `busy` terminal the
+/// first row's frame goes out only in part and its tail stays owed, as a
+/// terminal that stops reading leaves it, and the other rows come while the
+/// terminal takes no byte.
+fn askReplyOnTerminal(alloc: Allocator, dir: std.Io.Dir, name: []const u8, count: usize, busy: bool) ![]u8 {
+    var output = try dir.createFile(std.testing.io, name, .{ .read = true });
+    defer output.close(io_mod.getIo());
+    const layout = zeroFooterLayout(.{
+        .rows = 12,
+        .cols = 48,
+        .content_bottom = 12,
+        .divider_top_row = 12,
+        .input_row = 12,
+        .divider_bottom_row = 12,
+        .hint_row = 12,
+    });
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, layout, .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    var tty = transcript_io.TestTty{ .file = output };
+    const before = try output.length(std.testing.io);
+    if (busy) {
+        runtime.shell.test_tty = &tty;
+        tty.budget = 20;
+        // The test lets the terminal take bytes again itself, so no task
+        // watches it beside the test.
+        runtime.room_task_held = true;
+    }
+    for (1..count + 1) |n| {
+        var buf: [64]u8 = undefined;
+        // A terminal that takes no byte is no error: the frame waits.
+        try runtime.pushText(try std.mem.print(&buf, "reply row {d:0>3}\n", .{n}));
+        if (busy) {
+            try std.testing.expect(runtime.shell.hasOwedFrameBytes());
+            tty.budget = 0;
+        }
+    }
+    if (busy) {
+        // No row went out while the first frame's tail was owed: no frame
+        // left the terminal inside another.
+        try std.testing.expect(runtime.shell.render_requests.hasPending());
+        try std.testing.expectEqual(@as(u64, 20), try output.length(std.testing.io) - before);
+        tty.budget = std.math.maxInt(usize);
+    }
+    try runtime.finish();
+    try std.testing.expect(!runtime.shell.hasOwedBytes());
+    try std.testing.expect(!runtime.shell.render_requests.hasPending());
+    return readTmpFile(alloc, dir, name);
+}
+
+test "a reply a busy terminal holds back waits with no error, and finish sends all of it once the terminal takes bytes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const free = try askReplyOnTerminal(alloc, tmp.dir, "ask-free.log", 40, false);
+    defer alloc.free(free);
+    const busy = try askReplyOnTerminal(alloc, tmp.dir, "ask-busy.log", 40, true);
+    defer alloc.free(busy);
+
+    var want = try askReadableRows(alloc, 48, 12, free);
+    defer {
+        for (want.items) |row| alloc.free(row);
+        want.deinit(alloc);
+    }
+    var got = try askReadableRows(alloc, 48, 12, busy);
+    defer {
+        for (got.items) |row| alloc.free(row);
+        got.deinit(alloc);
+    }
+    var seen: usize = 0;
+    for (got.items) |row| {
+        if (std.mem.find(u8, row, "reply row ") != null) seen += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 40), seen);
+    try std.testing.expectEqual(want.items.len, got.items.len);
+    for (want.items, got.items) |w, g| try std.testing.expectEqualStrings(w, g);
+}
+
+test "a frame a busy terminal took only part of starts the task that sends its tail" {
+    // From a run on macOS, whose terminals hold less: a frame that commits
+    // with its tail owed must not wait for the next push.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-tail-task.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, zeroFooterLayout(.{
+        .rows = 12,
+        .cols = 48,
+        .content_bottom = 12,
+        .divider_top_row = 12,
+        .input_row = 12,
+        .divider_bottom_row = 12,
+        .hint_row = 12,
+    }), .{ .row = 1, .col = 1 }, true);
+    // `deinit` stops the task.
+    defer runtime.deinit();
+    var tty = transcript_io.TestTty{ .file = output, .budget = 20 };
+    runtime.shell.test_tty = &tty;
+    try runtime.pushText("reply row 001\n");
+    try std.testing.expect(runtime.shell.hasOwedFrameBytes());
+    try std.testing.expect(runtime.room_task != null);
+}
+
+test "ask presentation leaves a refused tail's events to the caller after a write failure" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const output = try tmp.dir.createFile(std.testing.io, "ask-tail-failure.log", .{ .read = true });
+
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        zeroFooterLayout(.{
+            .rows = 12,
+            .cols = 48,
+            .content_bottom = 12,
+            .divider_top_row = 12,
+            .input_row = 12,
+            .divider_bottom_row = 12,
+            .hint_row = 12,
+        }),
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer runtime.deinit();
+    output.close(io_mod.getIo());
+
+    var observed: ?anyerror = null;
+    runtime.pushText("answer\n") catch |err| {
+        observed = err;
+    };
+    const write_err = observed orelse return error.TestExpectedError;
+
+    // The stream frees the events itself when the sink fails, so the sink must not.
+    const events = try alloc.alloc(assistant_presentation.Event, 1);
+    events[0] = .{ .text = try alloc.dupe(u8, "tail after the hang-up") };
+    const sink = runtime.semanticSink();
+    try std.testing.expectError(write_err, sink.assistant_tail.?(sink.ctx, alloc, events));
+    assistant_presentation.freeEventSlice(alloc, events);
+    try std.testing.expectEqual(@as(usize, 0), runtime.shell.assistant_tail.items.len);
+}
+
+fn testShadowContains(alloc: Allocator, runtime: *const Runtime, needle: []const u8) !bool {
+    const shadow = runtime.shell.shadow_vt orelse return error.TestExpectedShadowVt;
+    var row_buf: std.ArrayList(u8) = .empty;
+    defer row_buf.deinit(alloc);
+    var row: u16 = 1;
+    while (row <= shadow.rows) : (row += 1) {
+        row_buf.clearRetainingCapacity();
+        try shadow.rowTextTrimmed(row, &row_buf);
+        if (std.mem.find(u8, row_buf.items, needle) != null) return true;
+    }
+    return false;
+}
+
+fn readTmpFile(alloc: Allocator, dir: std.Io.Dir, name: []const u8) ![]u8 {
+    var file = try dir.openFile(std.testing.io, name, .{});
+    defer file.close(std.testing.io);
+    return io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
+}
+
+test "ask presentation shows the Working row on init and clears it on text" {
+    const working_row = "• Working";
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-thinking.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .model = "openai/gpt-5", .effort = "high" },
+        false,
+        output,
+        zeroFooterLayout(.{
+            .rows = 12,
+            .cols = 64,
+            .content_bottom = 12,
+            .divider_top_row = 12,
+            .input_row = 12,
+            .divider_bottom_row = 12,
+            .hint_row = 12,
+        }),
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer runtime.deinit();
+
+    // The first frame says Working below the header: no model has reasoned yet.
+    try std.testing.expect(try testShadowContains(alloc, &runtime, "𝒇x v"));
+    try std.testing.expect(try testShadowContains(alloc, &runtime, working_row));
+
+    // Streaming text clears the transient row completely.
+    try runtime.pushText("Final answer.\n");
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, working_row));
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, "•"));
+    try std.testing.expect(try testShadowContains(alloc, &runtime, "Final answer."));
+
+    try runtime.finish();
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, working_row));
+}
+
+test "ask presentation says Working after a tool, Thinking when the model thinks, and clears for text and on finish without screen clears" {
+    const working_row = "• Working";
+    const thinking_row = "• Thinking";
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-tool-thinking.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        zeroFooterLayout(.{
+            .rows = 12,
+            .cols = 64,
+            .content_bottom = 12,
+            .divider_top_row = 12,
+            .input_row = 12,
+            .divider_bottom_row = 12,
+            .hint_row = 12,
+        }),
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer runtime.deinit();
+
+    try std.testing.expect(try testShadowContains(alloc, &runtime, working_row));
+
+    const call_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_1" };
+    try runtime.pushToolLifecycle(.{ .authoritative_started = .{
+        .id = call_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+    } });
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, working_row));
+
+    try runtime.pushToolLifecycle(.{ .terminal = .{
+        .id = call_id,
+        .outcome = .{ .kind = .completed, .summary = "Reading README.md" },
+    } });
+    // The next request's admission says Working; the model's reasoning says Thinking.
+    try runtime.showTurnPhase(.working);
+    try std.testing.expect(try testShadowContains(alloc, &runtime, working_row));
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_row));
+    try runtime.showTurnPhase(.thinking);
+    try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_row));
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, working_row));
+
+    try runtime.showTurnPhase(.generating);
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_row));
+
+    try runtime.showTurnPhase(.thinking);
+    try std.testing.expect(try testShadowContains(alloc, &runtime, thinking_row));
+    try runtime.finish();
+    try std.testing.expect(!try testShadowContains(alloc, &runtime, thinking_row));
+
+    const bytes = try readTmpFile(alloc, tmp.dir, "ask-tool-thinking.log");
+    defer alloc.free(bytes);
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[2J") == null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[3J") == null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1bc") == null);
+}
+
+test "ask presentation restarts below an outside prompt without repainting earlier rows" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-outside-prompt.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+
+    const layout = zeroFooterLayout(.{
+        .rows = 20,
+        .cols = 60,
+        .content_bottom = 20,
+        .divider_top_row = 20,
+        .input_row = 20,
+        .divider_bottom_row = 20,
+        .hint_row = 20,
+    });
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        layout,
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer runtime.deinit();
+    try runtime.pushText("alpha line\nbeta line\n");
+
+    const before_prompt: usize = @intCast(try output.length(io_mod.getIo()));
+    try runtime.beginOutsidePrompt();
+    try runtime.writeTerminalBytes("\nEnter a value: local-value\r\n");
+    const after_prompt: usize = @intCast(try output.length(io_mod.getIo()));
+    try runtime.restartBelow(layout, .{ .row = runtime.shell.shadow_vt.?.cursor_row, .col = 1 }, runtime.heldColors());
+    runtime.releaseTerminalKeepingTasksOff();
+    try runtime.pushText("gamma line\n");
+    try runtime.finish();
+
+    const bytes = try io_mod.readFileToEnd(alloc, &output, 1 << 20);
+    defer alloc.free(bytes);
+    try std.testing.expect(std.mem.find(u8, bytes[before_prompt..after_prompt], outside_prompt_terminal_sequence) != null);
+    const restarted = bytes[after_prompt..];
+    try std.testing.expect(std.mem.find(u8, restarted, prepare_terminal_sequence) != null);
+    try std.testing.expect(std.mem.find(u8, restarted, "gamma line") != null);
+    try std.testing.expect(std.mem.find(u8, restarted, "alpha line") == null);
+    try std.testing.expect(std.mem.find(u8, restarted, "𝒇x v") == null);
+    try std.testing.expect(std.mem.find(u8, restarted, "Run /help") == null);
+}
+
+fn askTestLayout(rows: u16, cols: u16) types.Layout {
+    return zeroFooterLayout(.{
+        .rows = rows,
+        .cols = cols,
+        .content_bottom = rows,
+        .divider_top_row = rows,
+        .input_row = rows,
+        .divider_bottom_row = rows,
+        .hint_row = rows,
+    });
+}
+
+test "fx ask under no_color proves the rows its neutral frames write, bold, dim and a link too" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-neutral-proof.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5", .effort = "high" }, true, output, askTestLayout(12, 64), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+
+    try runtime.pushText("\x1b[1mbold\x1b[22m and \x1b[2mdim\x1b[22m\n\x1b]8;;https://example.com\x1b\\a link\x1b]8;;\x1b\\\n");
+    try std.testing.expectEqual(transcript_runtime.TranscriptCommitDiagnosticState.stable, runtime.shell.transcriptCommitDiagnostic().state);
+    try std.testing.expect(try runtime.shell.stableViewShownForTest(alloc));
+
+    // A reply taller than the screen then scrolls from the proven view.
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (1..31) |row| {
+        var line_buf: [32]u8 = undefined;
+        try reply.appendSlice(alloc, try std.mem.print(&line_buf, "plain-row-{d:0>2}\n", .{row}));
+    }
+    try runtime.pushText(reply.items);
+    try std.testing.expectEqual(transcript_runtime.TranscriptCommitDiagnosticState.stable, runtime.shell.transcriptCommitDiagnostic().state);
+    try std.testing.expect(try runtime.shell.stableViewShownForTest(alloc));
+    try runtime.finish();
+}
+
+/// Fails when `bytes` open a style or a link: an SGR with a parameter other
+/// than a reset, or an OSC 8 with a URI.
+fn expectNoStyleOpens(bytes: []const u8) !void {
+    var index: usize = 0;
+    while (std.mem.findScalarPos(u8, bytes, index, 0x1b)) |escape| : (index = escape + 1) {
+        const rest = bytes[escape..];
+        if (std.mem.startsWith(u8, rest, "\x1b]8;")) {
+            const params_end = std.mem.findScalarPos(u8, rest, 4, ';') orelse return error.TestUnexpectedResult;
+            const uri = rest[params_end + 1 ..];
+            if (!std.mem.startsWith(u8, uri, "\x1b\\") and !std.mem.startsWith(u8, uri, "\x07")) {
+                std.debug.print("link opened at byte {d}: {f}\n", .{ escape, std.zig.fmtString(rest[0..@min(rest.len, 40)]) });
+                return error.TestUnexpectedResult;
+            }
+            continue;
+        }
+        if (rest.len < 2 or rest[1] != '[') continue;
+        var end: usize = 2;
+        while (end < rest.len and (std.ascii.isDigit(rest[end]) or rest[end] == ';' or rest[end] == ':')) end += 1;
+        if (end >= rest.len or rest[end] != 'm') continue;
+        const params = rest[2..end];
+        if (params.len == 0 or std.mem.eql(u8, params, "0")) continue;
+        std.debug.print("style opened at byte {d}: {f}\n", .{ escape, std.zig.fmtString(rest[0 .. end + 1]) });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "fx ask under no_color appends a reply taller than the screen with no style, and proves its rows" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-neutral-append.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5", .effort = "high" }, true, output, askTestLayout(12, 64), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+
+    // Rows with the bold, italic, 256-color and link bytes fx's markdown
+    // renderer writes, in a first chunk taller than the screen: its first
+    // rows reach scrollback through the document append, which writes the
+    // flow's raw bytes.
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (1..31) |row| {
+        var line_buf: [160]u8 = undefined;
+        try reply.appendSlice(alloc, try std.mem.print(
+            &line_buf,
+            "\x1b[1mbold-row-{d:0>2}\x1b[0m some \x1b[3mem\x1b[0m and \x1b[38;5;255mcode\x1b[39m \x1b]8;;https://example.com/{d}\x1b\\link\x1b]8;;\x1b\\\n",
+            .{ row, row },
+        ));
+    }
+    const first_chunk_end = std.mem.findPos(u8, reply.items, 0, "\x1b[1mbold-row-26").?;
+    try runtime.pushText(reply.items[0..first_chunk_end]);
+    try std.testing.expectEqual(transcript_runtime.TranscriptCommitDiagnosticState.stable, runtime.shell.transcriptCommitDiagnostic().state);
+    try std.testing.expect(try runtime.shell.stableViewShownForTest(alloc));
+    try runtime.pushText(reply.items[first_chunk_end..]);
+    try std.testing.expectEqual(transcript_runtime.TranscriptCommitDiagnosticState.stable, runtime.shell.transcriptCommitDiagnostic().state);
+    try std.testing.expect(try runtime.shell.stableViewShownForTest(alloc));
+    for (runtime.shell.shadow_vt.?.cells) |cell| try std.testing.expect(cell.style.eql(.{}));
+    try runtime.finish();
+
+    const bytes = try io_mod.readFileToEnd(alloc, &output, 1 << 20);
+    defer alloc.free(bytes);
+    try std.testing.expect(std.mem.find(u8, bytes, "bold-row-01") != null);
+    try expectNoStyleOpens(bytes);
+}
+
+test "ask presentation neutralizes thinking row styling under no_color" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-nocolor-thinking.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        true,
+        output,
+        zeroFooterLayout(.{
+            .rows = 12,
+            .cols = 64,
+            .content_bottom = 12,
+            .divider_top_row = 12,
+            .input_row = 12,
+            .divider_bottom_row = 12,
+            .hint_row = 12,
+        }),
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer runtime.deinit();
+
+    try std.testing.expect(try testShadowContains(alloc, &runtime, "• Working"));
+    try runtime.finish();
+
+    const bytes = try readTmpFile(alloc, tmp.dir, "ask-nocolor-thinking.log");
+    defer alloc.free(bytes);
+    // Neutral presentation emits no color SGR codes (38;/48;) for header or thinking row.
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[38;") == null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[48;") == null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[2J") == null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[3J") == null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1bc") == null);
+}
+
+test "an outside prompt holds the presentation lock until it ends" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-outside-lock.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+
+    const layout = zeroFooterLayout(.{
+        .rows = 20,
+        .cols = 60,
+        .content_bottom = 20,
+        .divider_top_row = 20,
+        .input_row = 20,
+        .divider_bottom_row = 20,
+        .hint_row = 20,
+    });
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        layout,
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer runtime.deinit();
+
+    try runtime.beginOutsidePrompt();
+    try std.testing.expect(!runtime.mutex.tryLock());
+    var pushed = std.atomic.Value(bool).init(false);
+    const worker = try std.Thread.spawn(.{}, pushFromWorker, .{ &runtime, &pushed });
+    try std.testing.expect(!pushed.load(.seq_cst));
+    runtime.releaseTerminalKeepingTasksOff();
+    worker.join();
+    try std.testing.expect(pushed.load(.seq_cst));
+    try std.testing.expect(runtime.mutex.tryLock());
+    runtime.unlock();
+}
+
+fn pushFromWorker(runtime: *Runtime, pushed: *std.atomic.Value(bool)) void {
+    runtime.pushText("worker line\n") catch return;
+    pushed.store(true, .seq_cst);
+}
+
+// From vercel-labs/fx/125: `takeOverTerminal` lets go of the lock while it
+// stops the task, so two MCP prompts at once on a busy terminal both joined
+// and cleared the one task handle, and a late clear could drop the handle of
+// a task started after the first prompt ended, which `deinit` then never
+// joined before it freed the shell.
+test "two outside prompts at once take turns to stop the room task" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-two-prompts.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, zeroFooterLayout(.{
+        .rows = 12,
+        .cols = 48,
+        .content_bottom = 12,
+        .divider_top_row = 12,
+        .input_row = 12,
+        .divider_bottom_row = 12,
+        .hint_row = 12,
+    }), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    var tty = transcript_io.TestTty{ .file = output, .budget = 20 };
+    runtime.shell.test_tty = &tty;
+    // A frame the busy terminal took only part of starts the task.
+    try runtime.pushText("reply row 001\n");
+    try std.testing.expect(runtime.room_task != null);
+    runtime.lock();
+    tty.budget = std.math.maxInt(usize);
+    runtime.unlock();
+
+    const Prompts = struct {
+        var first_inside: std.Io.Event = .unset;
+        var second_started: std.Io.Event = .unset;
+        var held_first: std.atomic.Value(bool) = .init(false);
+
+        // The first prompt waits inside its stop until the second has begun
+        // its own, then gives it room to come in too.
+        fn holdFirst() void {
+            if (held_first.swap(true, .acq_rel)) return;
+            first_inside.set(io_mod.getIo());
+            second_started.waitUncancelable(io_mod.getIo());
+            // A yield that fails only gives the second prompt less time to
+            // come in; the count below still says whether it did.
+            for (0..20_000) |_| std.Thread.yield() catch {};
+        }
+
+        fn ask(presentation: *Runtime) void {
+            presentation.beginOutsidePrompt() catch return;
+            presentation.endOutsidePrompt();
+        }
+
+        fn askSecond(presentation: *Runtime) void {
+            second_started.set(io_mod.getIo());
+            ask(presentation);
+        }
+    };
+    test_room_stops_most.store(0, .release);
+    test_in_room_stop = Prompts.holdFirst;
+    defer test_in_room_stop = null;
+
+    const first = try std.Thread.spawn(.{}, Prompts.ask, .{&runtime});
+    Prompts.first_inside.waitUncancelable(io_mod.getIo());
+    const second = try std.Thread.spawn(.{}, Prompts.askSecond, .{&runtime});
+    first.join();
+    second.join();
+    try std.testing.expectEqual(@as(u32, 1), test_room_stops_most.load(.acquire));
+    try std.testing.expect(runtime.room_task == null);
+}
+
+test "ask presentation maps closed TestPty EIO to TerminalHungUp and keeps open-file errors" {
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer if (master) |file| file.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+
+    var runtime = Runtime{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = slave,
+            .sync_updates_enabled = false,
+            .history_reset_uses_ris = false,
+            .frame_presentation = .neutral,
+            .layout = zeroFooterLayout(.{
+                .rows = 12,
+                .cols = 64,
+                .content_bottom = 12,
+                .divider_top_row = 12,
+                .input_row = 12,
+                .divider_bottom_row = 12,
+                .hint_row = 12,
+            }),
+            .notebook = .{ .transcript_release = .{ .policy = .append_only } },
+        },
+        .no_color = true,
+    };
+    master.?.close(io_mod.getIo());
+    master = null;
+    try std.testing.expectError(error.TerminalHungUp, runtime.writeTerminalBytes("abc"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "readonly.txt", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    try std.testing.expect(!terminal_hangup.terminalGone(file.handle, error.InputOutput));
 }

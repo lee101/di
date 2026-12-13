@@ -1,6 +1,8 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const selected_schema = @import("selected_schema.zig");
 const tool_names = @import("tool_names.zig");
+const tool_words = @import("tool_words.zig");
 const permissions = @import("../permissions/permissions.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const types = @import("../shared/types.zig");
@@ -61,10 +63,19 @@ pub const Candidate = struct {
     binding: tool_mcp_runtime.Binding,
 };
 
+/// Whether a rule denies every target of `tool` of `server_name`, by its
+/// alias or by its permission name (`permissions.mcpRulesHide`).
+pub fn rulesHide(scratch: Allocator, permission_rules: types.PermissionRuleSet, server_name: []const u8, tool: *const McpTool) Allocator.Error!bool {
+    if (permission_rules.rules.len == 0) return false;
+    const permission_name = try tool_names.permissionNameOf(scratch, server_name, tool.original_name);
+    defer scratch.free(permission_name);
+    return permissions.mcpRulesHide(permission_rules, .{ .alias = tool.prefixed_name, .permission = permission_name });
+}
+
 /// Whether a tool may appear in a search at all: no rule denies it, and the
 /// model's text projection keeps its names intact.
 pub fn searchable(scratch: Allocator, permission_rules: types.PermissionRuleSet, server_name: []const u8, tool: *const McpTool) !bool {
-    if (permissions.rulesDenyAllTargetsForPermission(permission_rules, tool.prefixed_name)) return false;
+    if (try rulesHide(scratch, permission_rules, server_name, tool)) return false;
     return try tool_result_limits.modelProjectionPreservesText(scratch, server_name) and
         try tool_result_limits.modelProjectionPreservesText(scratch, tool.prefixed_name);
 }
@@ -130,13 +141,24 @@ pub fn rank(
     }
 
     // Schemas are chosen before the page is rendered, so the page can say
-    // which tools this search loads in full.
-    var loads = try SchemaLoads.init(alloc, matches, limits);
+    // which tools this search loads in full. A search that puts the schemas
+    // in its result loads none.
+    var loads = if (request.load_schemas and !request.schemas_in_result)
+        try SchemaLoads.init(alloc, matches, limits)
+    else
+        try SchemaLoads.none(alloc, matches.len);
     defer loads.deinit(alloc);
+    var argument_rows: ?ArgumentRows = if (request.schemas_in_result)
+        try ArgumentRows.init(alloc, matches, limits)
+    else
+        null;
+    defer if (argument_rows) |*rows| rows.deinit(alloc);
+    const arguments: ?*ArgumentRows = if (argument_rows) |*rows| rows else null;
 
+    const effective_bytes = limits.mcp_search_result_bytes.effectiveBytes();
     const full_cursor = try page.cursorAfter(alloc, matches.len);
     defer if (full_cursor) |cursor| alloc.free(cursor);
-    const full = try renderSearchResult(
+    var full = try renderSearchResult(
         alloc,
         matches,
         matches.len,
@@ -145,11 +167,17 @@ pub fn rank(
         limits.mcp_description_bytes,
         limits.mcp_search_result_bytes,
         &loads,
+        arguments,
         0,
         false,
     );
+    // Arguments go from the last row first, so every row found stays on the
+    // page before any of them is left out.
+    if (arguments) |rows| while (full.len > effective_bytes and rows.dropLast(matches.len)) {
+        alloc.free(full);
+        full = try renderSearchResult(alloc, matches, matches.len, page.total_matches, full_cursor, limits.mcp_description_bytes, limits.mcp_search_result_bytes, &loads, arguments, 0, false);
+    };
     const observed_bytes = full.len;
-    const effective_bytes = limits.mcp_search_result_bytes.effectiveBytes();
     const limit_triggered = full.len > effective_bytes;
     var shown = matches.len;
     var output = full;
@@ -167,6 +195,7 @@ pub fn rank(
                 limits.mcp_description_bytes,
                 limits.mcp_search_result_bytes,
                 &loads,
+                arguments,
                 observed_bytes,
                 true,
             );
@@ -177,6 +206,13 @@ pub fn rank(
             alloc.free(candidate);
             shown -= 1;
         }
+        // With fewer rows, the first ones may have room for their arguments
+        // again.
+        if (arguments) |rows| {
+            const cursor = try page.cursorAfter(alloc, shown);
+            defer if (cursor) |value| alloc.free(value);
+            output = try restoreArguments(alloc, rows, output, matches, shown, page.total_matches, cursor, limits, &loads, observed_bytes, effective_bytes);
+        }
     }
     errdefer alloc.free(output);
     var notice = try renderSearchNotice(alloc, matches, shown, limits, observed_bytes, limit_triggered, &loads);
@@ -186,11 +222,109 @@ pub fn rank(
     return tool_mcp_runtime.SearchResult{ .model_output = output, .notice = notice, .selected_tools = selected };
 }
 
+/// Gives the first `shown` rows of a page their arguments back, in order,
+/// while the page stays within `effective_bytes`, up to the first row that
+/// doesn't fit. Takes `output`, the page without them, and returns the page
+/// with the most rows' arguments; the caller owns it.
+fn restoreArguments(
+    alloc: Allocator,
+    rows: *ArgumentRows,
+    output: []u8,
+    matches: []const Candidate,
+    shown: usize,
+    total_matches: usize,
+    cursor: ?[]const u8,
+    limits: context_limits.Values,
+    loads: *const SchemaLoads,
+    observed_bytes: usize,
+    effective_bytes: usize,
+) ![]u8 {
+    var best = output;
+    errdefer alloc.free(best);
+    for (0..shown) |index| {
+        if (!rows.restore(index)) continue;
+        const candidate = try renderSearchResult(alloc, matches, shown, total_matches, cursor, limits.mcp_description_bytes, limits.mcp_search_result_bytes, loads, rows, observed_bytes, true);
+        if (candidate.len > effective_bytes) {
+            alloc.free(candidate);
+            rows.shown[index] = false;
+            break;
+        }
+        alloc.free(best);
+        best = candidate;
+    }
+    return best;
+}
+
 fn appendSearchNotice(alloc: Allocator, notice: *?[]u8, message: []const u8) !void {
     const combined = if (notice.*) |current| try alloc.print("{s}\n{s}", .{ current, message }) else try alloc.dupe(u8, message);
     if (notice.*) |current| alloc.free(current);
     notice.* = combined;
 }
+
+/// Which rows of a search page carry their tool's input schema as
+/// `arguments`. A row can when its schema is valid JSON within the one-tool
+/// `mcp_selected_schema_bytes` budget; a page over its byte budget gives the
+/// arguments up from the last row first.
+const ArgumentRows = struct {
+    /// Whether the row's schema can be shown at all.
+    eligible: []bool,
+    /// Whether the row shows it now.
+    shown: []bool,
+
+    fn init(alloc: Allocator, matches: []const Candidate, limits: context_limits.Values) !ArgumentRows {
+        const eligible = try alloc.alloc(bool, matches.len);
+        errdefer alloc.free(eligible);
+        const per_tool = limits.mcp_selected_schema_bytes.effectiveBytes();
+        for (matches, eligible) |match, *row| {
+            const schema = match.tool.input_schema_json;
+            row.* = schema.len <= per_tool and try std.json.validate(alloc, schema);
+        }
+        return .{ .eligible = eligible, .shown = try alloc.dupe(bool, eligible) };
+    }
+
+    fn deinit(rows: *ArgumentRows, alloc: Allocator) void {
+        alloc.free(rows.eligible);
+        alloc.free(rows.shown);
+        rows.* = undefined;
+    }
+
+    /// Takes the arguments off the last of the first `count` rows that shows
+    /// them. False when none does.
+    fn dropLast(rows: *ArgumentRows, count: usize) bool {
+        var index = count;
+        while (index > 0) {
+            index -= 1;
+            if (rows.shown[index]) {
+                rows.shown[index] = false;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Shows row `index`'s arguments again. False when it can't have them or
+    /// already shows them.
+    fn restore(rows: *ArgumentRows, index: usize) bool {
+        if (!rows.eligible[index] or rows.shown[index]) return false;
+        rows.shown[index] = true;
+        return true;
+    }
+
+    fn field(rows: ?*const ArgumentRows, index: usize) ArgumentsField {
+        const value = rows orelse return .none;
+        return if (value.shown[index]) .shown else .omitted;
+    }
+};
+
+/// What a search row says about its tool's arguments.
+const ArgumentsField = enum {
+    /// Nothing: the search doesn't put arguments in its result.
+    none,
+    /// `arguments`, the tool's input schema.
+    shown,
+    /// `open_for_arguments`: the row has no room for them.
+    omitted,
+};
 
 /// The schemas a search loads, one entry per match. The budget is spent in
 /// match order and stops at the first schema that doesn't fit, so the loads
@@ -237,6 +371,13 @@ const SchemaLoads = struct {
         return loads;
     }
 
+    /// Loads nothing: every match keeps its whole description on the page.
+    fn none(alloc: Allocator, count: usize) !SchemaLoads {
+        const entries = try alloc.alloc(Entry, count);
+        @memset(entries, .{});
+        return .{ .entries = entries };
+    }
+
     fn deinit(loads: *SchemaLoads, alloc: Allocator) void {
         for (loads.entries) |entry| {
             if (entry.tool) |tool| tool.deinit(alloc);
@@ -255,7 +396,7 @@ const SchemaLoads = struct {
         for (loads.entries[0..shown], 0..) |entry, index| {
             if (entry.notice) |message| try appendSearchNotice(alloc, notice, message);
             if (loads.exhausted_at == index) {
-                try appendSearchNotice(alloc, notice, "[context] Additional MCP schemas exceed the search loading budget; narrow the search or select a tool explicitly.");
+                try appendSearchNotice(alloc, notice, "More MCP tools matched than fx could load in one search; the model sees the rest by name only");
             }
         }
     }
@@ -287,6 +428,7 @@ fn renderSearchResult(
     description_limit: context_limits.Resolved,
     result_limit: context_limits.Resolved,
     loads: *const SchemaLoads,
+    arguments: ?*const ArgumentRows,
     observed_bytes: usize,
     limit_triggered: bool,
 ) ![]u8 {
@@ -295,19 +437,19 @@ fn renderSearchResult(
     try out.writer.writeAll("{\"tools\":[");
     for (matches[0..selected_count], 0..) |match, index| {
         if (index > 0) try out.writer.writeByte(',');
-        try writeToolMetadataJson(alloc, &out.writer, match, description_limit, loads.loaded(index));
+        try writeToolMetadataJson(alloc, &out.writer, match, description_limit, loads.loaded(index), ArgumentRows.field(arguments, index));
     }
     try out.writer.print(
         "],\"count\":{d},\"total_matches\":{d},\"more_available\":{s},\"next_cursor\":",
         .{ selected_count, total_matches, if (next_cursor != null) "true" else "false" },
     );
-    try std.json.Stringify.value(next_cursor, .{}, &out.writer);
+    try text_utils.writeJsonCompact(next_cursor, &out.writer);
     if (limit_triggered) {
         try out.writer.print(
             ",\"context_limit\":{{\"name\":\"mcp_search_result_bytes\",\"action\":\"omitted\",\"omitted_count\":{d},\"observed_bytes\":{d},\"effective_bytes\":{d},\"source\":",
             .{ matches.len - selected_count, observed_bytes, result_limit.effectiveBytes() },
         );
-        try std.json.Stringify.value(result_limit.source.label(), .{}, &out.writer);
+        try text_utils.writeJsonCompact(result_limit.source.label(), &out.writer);
         try out.writer.writeAll(",\"override\":\"--context-limit mcp_search_result_bytes=BYTES|off\"}");
     }
     try out.writer.writeByte('}');
@@ -325,6 +467,9 @@ fn renderSearchNotice(
 ) !?[]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
     for (matches[0..selected_count], 0..) |match, index| {
         // A loaded tool's schema carries its whole description.
         if (loads.loaded(index)) continue;
@@ -332,25 +477,28 @@ fn renderSearchNotice(
         const encoded_description = try encodeScalarAlloc(alloc, tool.description);
         defer alloc.free(encoded_description);
         if (encoded_description.len <= limits.mcp_description_bytes.effectiveBytes()) continue;
-        try out.writer.writeAll("[context] MCP description for \"");
-        try model_context_encoding.writeScalar(&out.writer, tool.prefixed_name);
-        try out.writer.print(
-            "\" truncated: observed={d} bytes effective={d} bytes source={s}; override with --context-limit mcp_description_bytes=BYTES|off\n",
-            .{ encoded_description.len, limits.mcp_description_bytes.effectiveBytes(), limits.mcp_description_bytes.source.label() },
-        );
+        try out.writer.print("The description of {s} was cut: it is {f}, over ", .{ try toolWords(scratch, match), context_limits.byteAmount(encoded_description.len) });
+        try context_limits.writeLimit(&out.writer, .mcp_description_bytes, limits.mcp_description_bytes.effectiveBytes(), "bytes", limits.mcp_description_bytes.source);
+        try context_limits.writeChangeHint(&out.writer, .mcp_description_bytes);
+        try out.writer.writeByte('\n');
     }
     if (result_limit_triggered) {
-        try out.writer.print("[context] MCP search omitted {d} tool(s) (", .{matches.len - selected_count});
+        const omitted_count = matches.len - selected_count;
+        try out.writer.print("MCP search left out {d} tool{s} (", .{ omitted_count, if (omitted_count == 1) "" else "s" });
         for (matches[selected_count..], 0..) |match, index| {
             if (index > 0) try out.writer.writeAll(", ");
-            try model_context_encoding.writeScalar(&out.writer, match.tool.prefixed_name);
+            try out.writer.writeAll(try toolWords(scratch, match));
         }
-        try out.writer.print(
-            "): observed={d} bytes effective={d} bytes source={s}; override with --context-limit mcp_search_result_bytes=BYTES|off",
-            .{ observed_bytes, limits.mcp_search_result_bytes.effectiveBytes(), limits.mcp_search_result_bytes.source.label() },
-        );
+        try out.writer.print("): the results are {f}, over ", .{context_limits.byteAmount(observed_bytes)});
+        try context_limits.writeLimit(&out.writer, .mcp_search_result_bytes, limits.mcp_search_result_bytes.effectiveBytes(), "bytes", limits.mcp_search_result_bytes.source);
+        try context_limits.writeChangeHint(&out.writer, .mcp_search_result_bytes);
     }
     return if (out.written().len > 0) try out.toOwnedSlice() else null;
+}
+
+/// A match's tool as rows name it, such as "Fixture to echo"; lives in `scratch`.
+fn toolWords(scratch: Allocator, match: Candidate) Allocator.Error![]const u8 {
+    return tool_words.words(scratch, match.tool.prefixed_name, .{ .server = match.server_name, .tool = match.tool.original_name }, match.server_name);
 }
 
 fn writeToolMetadataJson(
@@ -361,6 +509,7 @@ fn writeToolMetadataJson(
     /// The search loads this tool's schema, which carries its whole
     /// description, so a shortened one here is only a preview.
     schema_loaded: bool,
+    arguments: ArgumentsField,
 ) !void {
     const tool = match.tool;
     const bounded = try boundedEncodedScalar(
@@ -374,7 +523,7 @@ fn writeToolMetadataJson(
     try writer.writeAll(",\"server\":");
     try writeEncodedJsonScalar(alloc, writer, match.server_name);
     try writer.writeAll(",\"description\":");
-    try std.json.Stringify.value(bounded.text, .{}, writer);
+    try text_utils.writeJsonCompact(bounded.text, writer);
     try writer.writeAll(",\"usage\":[");
     for (tool.tags, 0..) |tag, index| {
         if (index > 0) try writer.writeByte(',');
@@ -388,8 +537,17 @@ fn writeToolMetadataJson(
             ",\"context_limit\":{{\"name\":\"mcp_description_bytes\",\"action\":\"truncated\",\"observed_bytes\":{d},\"effective_bytes\":{d},\"source\":",
             .{ bounded.observed_bytes, description_limit.effectiveBytes() },
         );
-        try std.json.Stringify.value(description_limit.source.label(), .{}, writer);
+        try text_utils.writeJsonCompact(description_limit.source.label(), writer);
         try writer.writeAll(",\"override\":\"--context-limit mcp_description_bytes=BYTES|off\"}");
+    }
+    switch (arguments) {
+        .none => {},
+        // Valid JSON, checked when the rows were chosen.
+        .shown => {
+            try writer.writeAll(",\"arguments\":");
+            try writer.writeAll(tool.input_schema_json);
+        },
+        .omitted => try writer.writeAll(",\"open_for_arguments\":true"),
     }
     try writer.writeByte('}');
 }
@@ -460,6 +618,12 @@ pub fn writeAuthenticationRequired(alloc: Allocator, server_name: []const u8, re
     return try out.toOwnedSlice();
 }
 
+/// What a server held back for an unset variable says, in the words `toolbox open` and a command's
+/// `list` and `search` share. The server needs no login, so none is mentioned.
+pub fn missingEnvironmentText(alloc: Allocator, server_name: []const u8, variable: []const u8) Allocator.Error![]u8 {
+    return alloc.print("MCP server '{s}' needs {s} set before fx starts.", .{ server_name, variable });
+}
+
 /// The page a search returns when the server it names is down.
 pub fn writeServerFailure(alloc: Allocator, server_name: []const u8, failure: []const u8) ![]u8 {
     const message = try alloc.print("MCP server '{s}' is unavailable: {s}", .{ server_name, failure });
@@ -472,6 +636,33 @@ pub fn writeServerFailure(alloc: Allocator, server_name: []const u8, failure: []
     try writeEncodedJsonScalar(alloc, &out.writer, message);
     try out.writer.writeByte('}');
     return try out.toOwnedSlice();
+}
+
+/// A search by a subagent whose view of the session's servers has changed
+/// under it: nothing, and why. Its `state` and `error` go to the model as the
+/// search of a server that is down gives them.
+pub fn writeServersChanged(alloc: Allocator, reason: []const u8) ![]u8 {
+    const message = try alloc.print("MCP search is not available to this work: {s}", .{reason});
+    defer alloc.free(message);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll(
+        "{\"tools\":[],\"count\":0,\"total_matches\":0,\"more_available\":false,\"next_cursor\":null,\"state\":\"servers_changed\",\"error\":",
+    );
+    try writeEncodedJsonScalar(alloc, &out.writer, message);
+    try out.writer.writeByte('}');
+    return try out.toOwnedSlice();
+}
+
+test "MCP search of a changed view says the servers changed" {
+    const alloc = std.testing.allocator;
+    const output = try writeServersChanged(alloc, "the servers changed.");
+    defer alloc.free(output);
+    try std.testing.expectEqualStrings(
+        "{\"tools\":[],\"count\":0,\"total_matches\":0,\"more_available\":false,\"next_cursor\":null,\"state\":\"servers_changed\"," ++
+            "\"error\":\"MCP search is not available to this work: the servers changed.\"}",
+        output,
+    );
 }
 
 test "MCP search names why the server it names is down" {
@@ -574,16 +765,34 @@ test "MCP search still reports a description truncated when the schema budget le
 
     const notice = result.notice.?;
     var buffer: [64]u8 = undefined;
-    try std.testing.expect(std.mem.find(u8, notice, try std.mem.print(&buffer, "MCP description for \"{s}\"", .{loaded_name})) == null);
+    try std.testing.expect(std.mem.find(u8, notice, try std.mem.print(&buffer, "The description of Srv to {s} was cut", .{loaded_name[8..]})) == null);
     for (tools[1..]) |tool| {
         try std.testing.expect(tool.object.get("schema_loaded") == null);
         const limit = tool.object.get("context_limit").?.object;
         try std.testing.expectEqualStrings("mcp_description_bytes", limit.get("name").?.string);
         try std.testing.expectEqualStrings("truncated", limit.get("action").?.string);
-        const named = try std.mem.print(&buffer, "MCP description for \"{s}\"", .{tool.object.get("name").?.string});
+        const named = try std.mem.print(&buffer, "The description of Srv to {s} was cut", .{tool.object.get("name").?.string[8..]});
         try std.testing.expect(std.mem.find(u8, notice, named) != null);
     }
-    try std.testing.expect(std.mem.find(u8, notice, "Additional MCP schemas exceed the search loading budget") != null);
+    try std.testing.expect(std.mem.find(u8, notice, "More MCP tools matched than fx could load in one search; the model sees the rest by name only") != null);
+    try std.testing.expect(std.mem.find(u8, notice, " was cut: it is ") != null);
+    try std.testing.expect(std.mem.find(u8, notice, " bytes, the mcp_description_bytes limit set by default; change it with --context-limit mcp_description_bytes=BYTES|off") != null);
+    for ([_][]const u8{ "[context]", "observed=", "effective=", "source=" }) |code| try std.testing.expect(std.mem.find(u8, notice, code) == null);
+}
+
+test "MCP search names a description of one byte over its limit in the singular" {
+    const alloc = std.testing.allocator;
+    var f: SearchFixture = .{};
+    f.init(.{ 1, 1, 1 });
+    var limits: context_limits.Values = .{};
+    limits.mcp_description_bytes = .{ .value = .{ .bytes = 0 }, .source = .command_line };
+    // No schema fits, so every description is shown cut.
+    limits.mcp_selected_schema_bytes = .{ .value = .{ .bytes = 0 }, .source = .command_line };
+    var result = try f.search(alloc, limits);
+    defer result.deinit(alloc);
+    const notice = result.notice.?;
+    try std.testing.expect(std.mem.find(u8, notice, " was cut: it is 1 byte, over 0 bytes, the mcp_description_bytes limit") != null);
+    try std.testing.expect(std.mem.find(u8, notice, "1 bytes") == null);
 }
 
 test "MCP search loads only the schemas of the tools its page has room for" {
@@ -609,7 +818,9 @@ test "MCP search loads only the schemas of the tools its page has room for" {
         try std.testing.expectEqualStrings(tool.object.get("name").?.string, selected.name);
         try std.testing.expect(tool.object.get("schema_loaded").?.bool);
     }
-    try std.testing.expect(std.mem.find(u8, result.notice.?, "MCP search omitted") != null);
+    try std.testing.expect(std.mem.find(u8, result.notice.?, "MCP search left out ") != null);
+    try std.testing.expect(std.mem.find(u8, result.notice.?, " bytes, the mcp_search_result_bytes limit set on the command line; change it with --context-limit mcp_search_result_bytes=BYTES|off") != null);
+    for ([_][]const u8{ "[context]", "observed=", "effective=", "source=" }) |code| try std.testing.expect(std.mem.find(u8, result.notice.?, code) == null);
 }
 
 fn searchUnderPressure(alloc: Allocator) !void {
@@ -710,13 +921,21 @@ fn fuzzSearchPage(_: void, smith: *std.testing.Smith) !void {
         else => return error.TestUnexpectedError,
     };
     defer result.deinit(alloc);
-    try expectConsistentSearchPage(alloc, result, tools[0..count], limits);
+    try expectConsistentSearchPage(alloc, result, tools[0..count], instructions, limits);
 }
 
 /// The page, its notice, and its loaded schemas agree: each tool the page
 /// marks loaded is the next loaded schema, which carries the tool's whole
-/// description, and only a tool left unloaded is called truncated.
-fn expectConsistentSearchPage(alloc: Allocator, result: tool_mcp_runtime.SearchResult, tools: []const McpTool, limits: context_limits.Values) !void {
+/// description, and only a tool left unloaded is called truncated. With the
+/// server's instructions after it, the schema's description drops its
+/// trailing whitespace, as `selected_schema.project` writes it.
+fn expectConsistentSearchPage(
+    alloc: Allocator,
+    result: tool_mcp_runtime.SearchResult,
+    tools: []const McpTool,
+    instructions: ?[]const u8,
+    limits: context_limits.Values,
+) !void {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.model_output, .{});
     defer parsed.deinit();
     const shown = parsed.value.object.get("tools").?.array.items;
@@ -732,11 +951,11 @@ fn expectConsistentSearchPage(alloc: Allocator, result: tool_mcp_runtime.SearchR
             if (std.mem.eql(u8, candidate.prefixed_name, name)) break candidate;
         } else return error.TestUnexpectedResult;
         try std.testing.expect(object.get("purpose") == null);
-        var line_buffer: [64]u8 = undefined;
-        const line = try std.mem.print(&line_buffer, "MCP description for \"{s}\"", .{name});
+        var words_state = std.heap.ArenaAllocator.init(alloc);
+        defer words_state.deinit();
+        const words = try tool_words.words(words_state.allocator(), name, .{ .server = "srv", .tool = tool.original_name }, "srv");
+        const line = try std.mem.concat(words_state.allocator(), u8, &.{ "The description of ", words, " was cut" });
         const in_notice = if (result.notice) |notice| std.mem.find(u8, notice, line) != null else false;
-        const encoded = try encodeScalarAlloc(alloc, tool.description);
-        defer alloc.free(encoded);
         if (object.get("schema_loaded")) |flag| {
             try std.testing.expect(flag.bool);
             try std.testing.expect(object.get("context_limit") == null);
@@ -746,10 +965,15 @@ fn expectConsistentSearchPage(alloc: Allocator, result: tool_mcp_runtime.SearchR
             try std.testing.expectEqualStrings(name, selected.name);
             var schema = try std.json.parseFromSlice(std.json.Value, alloc, selected.schema_json, .{});
             defer schema.deinit();
-            try std.testing.expect(std.mem.startsWith(u8, schema.value.object.get("description").?.string, encoded));
+            const described = if (instructions != null) std.mem.trimEnd(u8, tool.description, &std.ascii.whitespace) else tool.description;
+            const encoded_described = try encodeScalarAlloc(alloc, described);
+            defer alloc.free(encoded_described);
+            try std.testing.expect(std.mem.startsWith(u8, schema.value.object.get("description").?.string, encoded_described));
             schema_bytes += selected.schema_json.len;
             loaded += 1;
         } else {
+            const encoded = try encodeScalarAlloc(alloc, tool.description);
+            defer alloc.free(encoded);
             const truncated = encoded.len > limits.mcp_description_bytes.effectiveBytes();
             try std.testing.expectEqual(truncated, object.get("context_limit") != null);
             try std.testing.expectEqual(truncated, in_notice);
@@ -759,12 +983,134 @@ fn expectConsistentSearchPage(alloc: Allocator, result: tool_mcp_runtime.SearchR
     try std.testing.expect(schema_bytes <= limits.mcp_selected_schema_bytes.effectiveBytes());
 }
 
+/// The reads of `fuzzText` that make a text of `piece` said `repeats` times.
+fn fuzzTextSeed(comptime piece: []const u8, comptime repeats: u16) [3]@import("fuzz_seed").Read {
+    const at = for (fuzz_text_pieces, 0..) |known, i| {
+        if (std.mem.eql(u8, known, piece)) break i;
+    } else @compileError("not a fuzz text piece: " ++ piece);
+    return .{ .{ .int = piece.len * repeats }, .{ .int = at }, .{ .int = repeats } };
+}
+
 test "MCP search pages agree with the schemas they load under fuzzed tools and limits" {
-    try std.testing.fuzz({}, fuzzSearchPage, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "\x03\x01\x08\x00\x00\x08\x00\x00\x08\x00\x00",
-            "\x06\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-        }) ++ @import("fuzz_corpus").mcp_search_page.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const Read = fuzz_seed.Read;
+    // A limit is its kind (0 off, 1 the default, 3 a byte count) and, for a byte count, the bytes.
+    const default_limit = [_]Read{.{ .int = 1 }};
+    const wide_tool = comptime [_]Read{.{ .int = 1166 }} ++ fuzzTextSeed("\x01", 1);
+    const seeds = [_][]const u8{
+        "",
+        // Three tools under server instructions: the schema budget loads the first, whose
+        // description is past the description limit, and the others are cut.
+        fuzz_seed.encode(&([_]Read{ .{ .int = 3 }, .{ .int = 1 } } ++ fuzzTextSeed("</tool>", 3) ++
+            [_]Read{.{ .int = 0 }} ++ fuzzTextSeed("\u{1f600}", 30) ++
+            [_]Read{.{ .int = 500 }} ++ fuzzTextSeed("word ", 40) ++
+            [_]Read{.{ .int = 1166 }} ++ fuzzTextSeed("&amp;", 200) ++
+            [_]Read{ .{ .int = 3 }, .{ .int = 64 } } ++ default_limit ++ [_]Read{ .{ .int = 3 }, .{ .int = 300 }, .{ .int = 0 }, .{ .int = 3 } })),
+        // Six tools with no instructions and the widest schemas, under budgets that load none: each
+        // one-byte description, encoded as \u0001, is one byte past the description limit.
+        fuzz_seed.encode(&([_]Read{ .{ .int = 6 }, .{ .int = 0 } } ++
+            wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++ wide_tool ++
+            [_]Read{ .{ .int = 3 }, .{ .int = 5 }, .{ .int = 3 }, .{ .int = 2000 }, .{ .int = 3 }, .{ .int = 0 } } ++ default_limit ++ [_]Read{.{ .int = 20 }})),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzSearchPage, &seeds);
+    try std.testing.fuzz({}, fuzzSearchPage, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_search_page.*) });
+}
+
+fn searchWithArguments(f: *const SearchFixture, alloc: Allocator, limits: context_limits.Values) !tool_mcp_runtime.SearchResult {
+    const query = try lexical_relevance.prepare("");
+    return rank(alloc, &f.candidates, .{ .query = &query, .kind = .mcp, .server = "srv", .load_schemas = false, .schemas_in_result = true }, limits, null);
+}
+
+test "a search with arguments in its result gives each row its tool's input schema and loads none" {
+    const alloc = std.testing.allocator;
+    var f: SearchFixture = .{};
+    f.init(.{ 100, 100, 100 });
+    var result = try searchWithArguments(&f, alloc, .{});
+    defer result.deinit(alloc);
+    // Nothing is loaded for the next step: the tools fx sends never change.
+    try std.testing.expectEqual(@as(usize, 0), result.selected_tools.len);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.model_output, .{});
+    defer parsed.deinit();
+    const tools = parsed.value.object.get("tools").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), tools.len);
+    for (tools) |tool| {
+        try std.testing.expectEqualStrings("object", tool.object.get("arguments").?.object.get("type").?.string);
+        try std.testing.expect(tool.object.get("open_for_arguments") == null);
+        try std.testing.expect(tool.object.get("schema_loaded") == null);
+    }
+}
+
+test "a page with room for one row's arguments keeps every row and gives them to the first" {
+    const alloc = std.testing.allocator;
+    var f: SearchFixture = .{};
+    f.init(.{ 100, 100, 100 });
+    // The page with no arguments at all: no schema fits the one-tool budget.
+    var none_limits: context_limits.Values = .{};
+    none_limits.mcp_selected_schema_bytes = .{ .value = .{ .bytes = 1 }, .source = .command_line };
+    var none = try searchWithArguments(&f, alloc, none_limits);
+    defer none.deinit(alloc);
+    // A row's arguments take this much more room than its open_for_arguments.
+    const extra = ",\"arguments\":{\"type\":\"object\"}".len - ",\"open_for_arguments\":true".len;
+    var limits: context_limits.Values = .{};
+    limits.mcp_search_result_bytes = .{ .value = .{ .bytes = none.model_output.len + extra }, .source = .command_line };
+    var result = try searchWithArguments(&f, alloc, limits);
+    defer result.deinit(alloc);
+    try std.testing.expect(result.model_output.len <= none.model_output.len + extra);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.model_output, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("context_limit") == null);
+    const tools = parsed.value.object.get("tools").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), tools.len);
+    try std.testing.expect(tools[0].object.get("arguments") != null);
+    for (tools[1..]) |tool| {
+        try std.testing.expect(tool.object.get("arguments") == null);
+        try std.testing.expect(tool.object.get("open_for_arguments").?.bool);
+    }
+}
+
+test "a tool whose schema isn't valid JSON is opened for its arguments, never pasted into the page" {
+    const alloc = std.testing.allocator;
+    var f: SearchFixture = .{};
+    f.init(.{ 100, 100, 100 });
+    var broken_schema = "{\"type\":".*;
+    f.tools[1].input_schema_json = &broken_schema;
+    var result = try searchWithArguments(&f, alloc, .{});
+    defer result.deinit(alloc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.model_output, .{});
+    defer parsed.deinit();
+    for (parsed.value.object.get("tools").?.array.items) |tool| {
+        const broken = std.mem.eql(u8, tool.object.get("name").?.string, "mcp_srv_b");
+        try std.testing.expectEqual(broken, tool.object.get("arguments") == null);
+        try std.testing.expectEqual(broken, tool.object.get("open_for_arguments") != null);
+    }
+}
+
+test "at every page budget, the rows that show arguments come first, have no room to spare, and fit" {
+    const alloc = std.testing.allocator;
+    var f: SearchFixture = .{};
+    f.init(.{ 300, 60, 900 });
+    const extra = ",\"arguments\":{\"type\":\"object\"}".len - ",\"open_for_arguments\":true".len;
+    var budget: usize = 64;
+    while (budget <= 4096) : (budget += 13) {
+        var limits: context_limits.Values = .{};
+        limits.mcp_description_bytes = .{ .value = .{ .bytes = 256 }, .source = .command_line };
+        limits.mcp_search_result_bytes = .{ .value = .{ .bytes = budget }, .source = .command_line };
+        var result = try searchWithArguments(&f, alloc, limits);
+        defer result.deinit(alloc);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.model_output, .{});
+        defer parsed.deinit();
+        const tools = parsed.value.object.get("tools").?.array.items;
+        if (tools.len > 0) try std.testing.expect(result.model_output.len <= budget);
+        var without = false;
+        for (tools) |tool| {
+            const has = tool.object.get("arguments") != null;
+            // Exactly one of the two, and no row with arguments after one without.
+            try std.testing.expect(has != (tool.object.get("open_for_arguments") != null));
+            if (has) try std.testing.expect(!without) else without = true;
+        }
+        // The first row without arguments had no room for them: every schema
+        // here is valid, so its arguments would have put the page over.
+        if (without) try std.testing.expect(result.model_output.len + extra > budget);
+        try std.testing.expectEqual(@as(usize, 0), result.selected_tools.len);
+    }
 }

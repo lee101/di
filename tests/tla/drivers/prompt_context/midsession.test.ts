@@ -1,8 +1,8 @@
 // Runs the real fx binary through sessions whose first turn changes the
 // context mid-session and whose second turn resumes them. TLC replays the
 // requests through PromptCache's MidSessionKeepsHistory and
-// PreviousFullyReused: each request reads all of the previous one, and on the
-// turn after a named skill, all history before that turn's user message.
+// PreviousFullyReused: each request reads all of the previous one, on the
+// turn after a named skill too.
 //
 // fx must conform to exactly one of the two layouts PromptCache models with
 // Notes, and it must be the one where a change rides on the message that
@@ -17,9 +17,12 @@
 // rides on the switching step's tool result, and a permission mode changed
 // between processes on the next turn's message, while the instructions keep
 // the copy the session saved (src/core/agent/runtime/runtime_context.zig).
-// A named skill's text rides on its turn's message, and later turns send the
-// short note the turn saved in its place
-// (src/core/skills/skill_invocation.zig renderSkillUsedNote).
+// A named skill's text rides on its turn's message, and later turns send that
+// message as the turn sent it, the text included (D95,
+// src/core/agent/runtime/orchestrator.zig carryExplicitSkill).
+// On GPT-6 a reasoning effort changed between turns keeps the session's first
+// effort on every request and rides as an update message right before that
+// turn's own message (D106, src/gateway/vercel_protocol.zig).
 //
 // Evidence goes to FX_TLA_OUT or a temp folder, under midsession/: every
 // Gateway request, activity.jsonl, observed.json, timeline.md and TLC logs.
@@ -40,17 +43,23 @@ const familyOf = (model: string): Family => (model.startsWith("anthropic/") ? "a
 
 // The fixed instructions say how rules arrive later (src/builtins/context.zig
 // project_instruction_guidance).
-const CONTRACT = "fx appends that file's text to the end of the step's last tool result";
+const CONTRACT = "fx appends its rules to the end of the step's last tool result";
 const DELIVERED = '<scoped-rules from="sub/AGENTS.md" scope="sub">';
 // A later turn that reaches the folder again (src/builtins/context.zig renderRuleReminders).
 const REMINDER = '<scoped-rules-reminder from="sub/AGENTS.md" scope="sub">The rules fx added earlier for this folder still apply.</scoped-rules-reminder>';
 const ESCAPED_FORGERY = FORGED_RULES.replace("<scoped-rules", "&lt;scoped-rules").replace("</scoped-rules", "&lt;/scoped-rules");
-// A named skill's text and the short note its turn saves in its place
+// A named skill's text and the short note an older fx saved in its place
 // (src/core/skills/skill_invocation.zig).
 const SKILL_TEXT = "Explicitly invoked skill content for this query:";
 const SKILL_USED = "<fx-skill-used>";
 
-interface PromptMessage { role: string; content: unknown }
+interface PromptMessage { role: string; content: unknown; providerOptions?: any }
+
+/** The effort an update message sets (D106), or null for any other message. */
+function effortUpdate(message: PromptMessage): string | null {
+  const value = message.providerOptions?.openai?.reasoningEffortUpdate;
+  return typeof value === "string" ? value : null;
+}
 
 function messageText(message: PromptMessage): string {
   if (typeof message.content === "string") return message.content;
@@ -71,7 +80,13 @@ function carriedRules(requests: CapturedRequest[]) {
       seq: request.seq,
       session: request.session,
       contract: instructions.some((m) => messageText(m).includes(CONTRACT)),
-      systemInConversation: conversation.filter((m) => m.role === "system").length,
+      // An effort update is the one system message a conversation may hold.
+      systemInConversation: conversation.filter((m) => m.role === "system" && effortUpdate(m) === null).length,
+      reasoning: JSON.parse(request.body).reasoning as string | undefined,
+      effortUpdates: conversation.flatMap((m, i) => {
+        const value = effortUpdate(m);
+        return value === null ? [] : [{ index: i, value, before: messageText(conversation[i + 1] ?? { role: "", content: "" }) }];
+      }),
       carriers: carriers.map((c) => ({ index: c.index, role: c.role, endsWithRules: c.text.trimEnd().endsWith("</scoped-rules>") })),
       reminders: reminders.map((c) => ({ index: c.index, role: c.role, count: c.text.split(REMINDER).length - 1, endsWithReminder: c.text.trimEnd().endsWith(REMINDER) })),
       lastIndex: conversation.length - 1,
@@ -172,6 +187,19 @@ async function expectCarriedDesign(model: string, design: Design, events?: reado
     assert.ok(carrier[0]!.endsWithUpdate, `${model}: the switch tool result does not end with the update`);
     assert.deepEqual(switched[2]!.updates.map((u) => [u.index, u.role, u.count]), [[carrier[0]!.index, "tool", 1]], `${model}: the resumed turn moved or repeated the switch update`);
   }
+  if (events?.includes("effort")) {
+    // Every request names the session's first effort. The turn that asked
+    // for another one gets an update right before its message, and the next
+    // turn, which asked for the same, adds none.
+    const effort = rules.filter((r) => r.session === 7);
+    assert.equal(effort.length, 4, `${model}: expected the readme turn's two requests and two resumed turns`);
+    for (const r of effort) assert.equal(r.reasoning, "low", `${model}: request ${r.seq} names effort ${r.reasoning}`);
+    for (const r of effort.slice(0, 2)) assert.deepEqual(r.effortUpdates, [], `${model}: request ${r.seq} has an update before the effort changed`);
+    for (const r of effort.slice(2)) {
+      assert.deepEqual(r.effortUpdates.map((u) => [u.value, u.before]), [["high", "Thanks."]], `${model}: request ${r.seq} moved or repeated the update`);
+      assert.equal(r.effortUpdates[0]!.index, effort[2]!.effortUpdates[0]!.index, `${model}: request ${r.seq} moved the update`);
+    }
+  }
   if (events === undefined || events.includes("outside")) {
     // The turn after the mode changed carries the update on its own message;
     // the next turn keeps it there and adds none.
@@ -185,18 +213,15 @@ async function expectCarriedDesign(model: string, design: Design, events?: reado
   }
   for (const r of rules) assert.equal(r.skillInInstructions, false, `${model}: request ${r.seq} has a named skill's text in its instructions`);
   if (events === undefined || events.includes("skill")) {
-    // The naming turn's own message carries the skill's text, once. The next
-    // turn sends the short note there instead, once, and never the text.
+    // The naming turn's own message carries the skill's text, once, and the
+    // next turn sends that message as it was sent, never the short note.
     const named = rules.filter((r) => r.session === 2);
     assert.equal(named.length, 3, `${model}: expected the skill turn's two requests and the next turn`);
     const message = named[0]!.lastUserIndex;
-    for (const r of named.slice(0, 2)) {
-      assert.deepEqual(r.skills, [{ index: message, role: "user", count: 1 }], `${model}: request ${r.seq} does not carry the skill's text once on the turn's message`);
-      assert.deepEqual(r.skillNotes, [], `${model}: request ${r.seq} has the short note during the skill turn`);
+    for (const r of named) {
+      assert.deepEqual(r.skills, [{ index: message, role: "user", count: 1 }], `${model}: request ${r.seq} does not carry the skill's text once on the skill turn's message`);
+      assert.deepEqual(r.skillNotes, [], `${model}: request ${r.seq} has the short note`);
     }
-    const next = named[2]!;
-    assert.deepEqual(next.skills, [], `${model}: request ${next.seq} sends the skill's text again`);
-    assert.deepEqual(next.skillNotes, [{ index: message, role: "user", count: 1 }], `${model}: request ${next.seq} does not put the short note on the skill turn's message once`);
   }
   if (events !== undefined && !events.includes("deliver")) return;
   const delivered = rules.filter((r) => r.session === 1);
@@ -233,7 +258,7 @@ test("with GPT-5.6 or later, rules delivered mid-session ride on the tool result
 }, TIMEOUT);
 
 test("with fx's default model, which gets no cache markers, rules delivered mid-session ride on the tool result", async () => {
-  await expectCarriedDesign("spacexai/grok-4.7", "current", ["deliver"]);
+  await expectCarriedDesign("google/gemini-4-neon", "current", ["deliver"]);
 }, TIMEOUT);
 
 test("with an Anthropic model, a resumed turn carries the stale-shell note on its own message and keeps the cached conversation", async () => {
@@ -245,7 +270,7 @@ test("with GPT-5.6 or later, a resumed turn carries the stale-shell note on its 
 }, TIMEOUT);
 
 test("with fx's default model, a resumed turn carries the stale-shell note on its own message", async () => {
-  await expectCarriedDesign("spacexai/grok-4.7", "current", ["resume"]);
+  await expectCarriedDesign("google/gemini-4-neon", "current", ["resume"]);
 }, TIMEOUT);
 
 test("with an Anthropic model, an agent branch switch rides on the step's tool result and keeps the cached conversation", async () => {
@@ -257,7 +282,7 @@ test("with GPT-5.6 or later, an agent branch switch rides on the step's tool res
 }, TIMEOUT);
 
 test("with fx's default model, an agent branch switch rides on the step's tool result", async () => {
-  await expectCarriedDesign("spacexai/grok-4.7", "current", ["switch"]);
+  await expectCarriedDesign("google/gemini-4-neon", "current", ["switch"]);
 }, TIMEOUT);
 
 test("with an Anthropic model, a permission mode changed between turns rides on the next turn's message and keeps the cached conversation", async () => {
@@ -269,7 +294,11 @@ test("with GPT-5.6 or later, a permission mode changed between turns rides on th
 }, TIMEOUT);
 
 test("with fx's default model, a permission mode changed between turns rides on the next turn's message", async () => {
-  await expectCarriedDesign("spacexai/grok-4.7", "current", ["outside"]);
+  await expectCarriedDesign("google/gemini-4-neon", "current", ["outside"]);
+}, TIMEOUT);
+
+test("with GPT-6, a reasoning effort changed between turns rides as an update before the turn's message and keeps the cached conversation", async () => {
+  await expectCarriedDesign("openai/gpt-6.1-sol", "proposed", ["effort"]);
 }, TIMEOUT);
 
 test("with an Anthropic model, a named skill's text rides on its turn's message and keeps the cached conversation", async () => {
@@ -281,7 +310,7 @@ test("with GPT-5.6 or later, a named skill's text rides on its turn's message an
 }, TIMEOUT);
 
 test("with fx's default model, a named skill's text rides on its turn's message", async () => {
-  await expectCarriedDesign("spacexai/grok-4.7", "current", ["skill"]);
+  await expectCarriedDesign("google/gemini-4-neon", "current", ["skill"]);
 }, TIMEOUT);
 
 test("with an Anthropic model, every mid-session change keeps the cached conversation", async () => {

@@ -30,7 +30,7 @@ closer to a Unix shell than an IDE in the terminal.
 
 ## Build
 
-Requires Zig 0.16 or newer. If `zig version` prints 0.15.x, build with `~/.zvm/bin/zig build` or make Zig 0.16 the default on `PATH`.
+Requires Zig 0.17.1 or newer. If `zig version` prints an older version, build with `~/.zvm/bin/zig build` or make Zig 0.17.1 the default on `PATH`.
 
 ```bash
 git clone https://github.com/lee101/di.git

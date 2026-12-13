@@ -27,6 +27,11 @@ pub const Fault = struct {
     next_write: ?WritePlan = null,
     /// One-shot: the next sync fails, so durability is unknown.
     fail_next_sync: bool = false,
+    /// One-shot: the next read fails, so the reader gets `fail_error`.
+    fail_next_read: bool = false,
+    /// One-shot: the next cut of a file's length fails with `fail_error`,
+    /// as when a log cut back after a failed write cannot be cut.
+    fail_next_set_length: bool = false,
     /// What a planned write failure or a failed sync reports: `Io` unless
     /// a test names an OS cause (D29).
     fail_error: storage.Error = error.Io,
@@ -51,6 +56,9 @@ pub const Fault = struct {
     /// The design closes every written file only after a sync, so tests
     /// that do not crash on purpose expect zero.
     closed_unsynced: usize = 0,
+    /// Guards each file's `synced` length: a sync on one thread and the cut
+    /// of a failed snapshot on another can note it at once.
+    synced_lock: Io.Mutex = .init,
 
     pub const WritePlan = struct {
         /// Writes that complete normally before the plan applies.
@@ -179,6 +187,16 @@ pub const Fault = struct {
         return f.fail_next_sync;
     }
 
+    pub fn takeReadFailure(f: *Fault) bool {
+        defer f.fail_next_read = false;
+        return f.fail_next_read;
+    }
+
+    pub fn takeSetLengthFailure(f: *Fault) bool {
+        defer f.fail_next_set_length = false;
+        return f.fail_next_set_length;
+    }
+
     /// Before the first write to an inode, everything already in it is
     /// durable (it survived the last reboot or was synced).
     pub fn noteBeforeWrite(f: *Fault, s: storage.Storage, file: storage.File) storage.Error!void {
@@ -198,11 +216,15 @@ pub const Fault = struct {
 
     pub fn noteSync(f: *Fault, s: storage.Storage, file: storage.File) storage.Error!void {
         const st = file.handle.stat(s.io) catch return error.Io;
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         if (f.find(st.inode)) |tracked| tracked.synced = st.size;
     }
 
     pub fn noteSetLength(f: *Fault, file: storage.File, new_length: u64) void {
         const st = file.handle.stat(f.io) catch return;
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         if (f.find(st.inode)) |tracked| tracked.synced = @min(tracked.synced, new_length);
     }
 
@@ -446,6 +468,25 @@ test "a failed sync is reported and changes nothing on disk" {
     try testing.expectError(error.Io, s.sync(file));
     try s.sync(file);
     try testing.expectEqual(@as(u64, 4), fault.files.items[0].synced);
+}
+
+test "an injected read failure fails one read with its cause, and the next read works" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fault = Fault.init(testing.allocator, testing.io, 4);
+    defer fault.deinit();
+    const s: storage.Storage = .{ .io = testing.io, .fault = &fault };
+    const root: storage.Dir = .{ .handle = tmp.dir };
+    const file = try s.createFile(root, "log");
+    defer s.closeFile(file);
+    try s.writeAt(file, "abc\n", 0);
+    try s.sync(file);
+    var buffer: [4]u8 = undefined;
+    fault.fail_error = error.Refused;
+    fault.fail_next_read = true;
+    try testing.expectError(error.Refused, s.readAt(file, &buffer, 0));
+    try testing.expectEqual(@as(usize, 4), try s.readAt(file, &buffer, 0));
+    try testing.expectEqualStrings("abc\n", &buffer);
 }
 
 test "names are undone by a power loss only until their folder is synced" {

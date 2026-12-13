@@ -72,8 +72,8 @@ test("control: v1's login is never taken over, and v1's store is left as it is (
   const list = await s.run("get", ["mcp", "list", "--json"]);
   expect(list.ran.code).toBe(0);
   expect(list.o).toEqual({ kind: "absent", entries: [], v1: ["web"] });
-  // Independent oracle: web isn't signed in, and v1's file is byte for byte as written.
-  expect(JSON.parse(list.ran.stdout).servers[0].status).not.toBe("signed_in");
+  // Independent oracle: web has no saved login, and v1's file is byte for byte as written.
+  expect(JSON.parse(list.ran.stdout).servers[0].login).toBeNull();
   expect(readFileSync(v1Path(s.f), "utf8")).toBe(v1Before);
   const verdict = await s.check(["absent"], []);
   expect(verdict.verdict).toBe("ACCEPTED");
@@ -116,7 +116,7 @@ test("a logout stays when the store becomes unreadable (trace ACCEPTED)", async 
   writeStore(s.f);
   s.observe();
   const out = await s.run("logout", ["mcp", "logout", "web"], "web");
-  expect(out.ran.stdout).toBe("Signed out of web.\n");
+  expect(out.ran.stdout).toBe("Signed out of web here, but the login wasn't revoked at its server, so its tokens stay valid until they expire.\n");
   expect(out.o.entries).toEqual([]);
   rewriteAsVersion(s.f, 3);
   s.fault("unreadable");

@@ -20,6 +20,7 @@ fn reviewCodex(
     request: permission_auto_classifier.ReviewRequest,
 ) anyerror!permission_auto_classifier.ParseOutcome {
     return responses_reviewer.review(alloc, input, request, .{
+        .provider = .codex,
         .source = .chatgpt_subscription,
         .model = reviewerModel(input),
         .validate_fn = validateCredential,
@@ -96,5 +97,6 @@ test "Codex reviewer builds a direct Responses request with the catalog-backed m
     try std.testing.expect(std.mem.find(u8, body, expected_model) != null);
     try std.testing.expect(std.mem.find(u8, body, "\"tool_choice\":\"required\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"type\":\"function_call_output\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "\"input\":[{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"Review the pending action.\"}]},") != null);
     try std.testing.expect(std.mem.find(u8, body, "ai-gateway") == null);
 }

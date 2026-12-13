@@ -8,11 +8,15 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("host.zig");
 const io_mod = @import("../shared/io.zig");
 const native = @import("native.zig");
+const process_group = @import("../shared/process_group.zig");
+const testing_close_hold = @import("../shared/testing_close_hold.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const native_opener = host.UrlOpener{
     .open_fn = openUrlForHost,
+    // As `launchUrl` does: only these start a launcher.
+    .starts_child = builtin.target.os.tag == .macos or builtin.target.os.tag == .linux,
 };
 
 fn openUrlForHost(_: ?*anyopaque, alloc: Allocator, url: []const u8) host.UrlOpenError!bool {
@@ -56,21 +60,22 @@ fn reapDetachedOpener() void {
 fn launchActual(_: *anyopaque, _: Allocator, argv: []const []const u8) anyerror!LaunchResult {
     reapDetachedOpener();
     const io = io_mod.getIo();
-    var child = try std.process.spawn(io, .{
+    var spawned = try process_group.spawn(io, .{
         .argv = argv,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
-    });
+    }, .{});
+    defer process_group.release(spawned.slot);
     const deadline = std.Io.Clock.Timestamp.fromNow(io, .{
         .clock = .awake,
         .raw = .fromMilliseconds(opener_wait_bound_ms),
     });
     while (true) {
-        if (try native.try_reap_child_process(&child)) |term| return .{ .term = term };
+        if (try native.try_reap_child_process(&spawned.child)) |term| return .{ .term = term };
         const now = std.Io.Clock.Timestamp.now(io, .awake);
         if (!std.Io.Clock.Timestamp.compare(now, .lt, deadline)) {
-            detached_opener_pid = child.id.?;
+            detached_opener_pid = spawned.child.id.?;
             return .{ .term = null };
         }
         try std.Io.sleep(io, .fromMilliseconds(opener_reap_interval_ms), .awake);
@@ -227,4 +232,15 @@ test "url opener reaps a detached opener once it exits" {
         if (detached_opener_pid != null) try std.Io.sleep(io, .fromMilliseconds(10), .awake);
     }
     try std.testing.expect(detached_opener_pid == null);
+}
+
+test "the browser launch holds at the process door once a close saved" {
+    const Launch = struct {
+        fn run() void {
+            var unused: u8 = 0;
+            // Only whether the start held counts.
+            _ = launchActual(&unused, std.testing.allocator, &.{ "/bin/sh", "-c", "exit 0" }) catch return;
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Launch.run, .{}));
 }

@@ -109,6 +109,21 @@ pub const State = union(enum) {
         };
     }
 
+    /// What a turn's "Cancelled" line asks when the person cancels it now:
+    /// nothing when the cancel stops a model request that failed.
+    pub fn cancelQuestion(self: *const State) types.CancelQuestion {
+        return if (self.showsFailedRequest()) .none else .ask;
+    }
+
+    /// Whether a cancel now stops a model request that failed
+    /// (`types.RouteRecoveryStatus.stopsFailedRequest`).
+    fn showsFailedRequest(self: *const State) bool {
+        return switch (self.*) {
+            .route_recovery => |*status| status.status.stopsFailedRequest(),
+            .none, .api => false,
+        };
+    }
+
     /// Whether the status shown is a request waiting for the user to sign in.
     pub fn waitsForSignIn(self: *const State) bool {
         return switch (self.*) {
@@ -174,19 +189,19 @@ test "worker status shows the recovery module's text behind the sign its kind ca
     var state: State = .none;
     state.set_route_recovery(.{
         .kind = .waiting,
-        .text = testText("Connection lost · next try in 4s · attempt 2 · 12s"),
+        .text = testText("Connection lost · retrying in 4s (try 3) · 12s"),
         .attempt = 2,
     });
-    try expectLabel(&state, "⚠ Connection lost · next try in 4s · attempt 2 · 12s", null, .warning);
+    try expectLabel(&state, "⚠ Connection lost · retrying in 4s (try 3) · 12s", null, .warning);
 
     // A resend wears the thinking row's bullet in its live tone. Each refresh
     // from the module replaces the row; nothing counts locally.
     state.set_route_recovery(.{
         .kind = .retrying,
-        .text = testText("Connection lost · retrying · attempt 2 · 14s"),
+        .text = testText("Connection lost · retrying (try 2) · 14s"),
         .attempt = 2,
     });
-    try expectLabel(&state, "• Connection lost · retrying · attempt 2 · 14s", null, .live);
+    try expectLabel(&state, "• Connection lost · retrying (try 2) · 14s", null, .live);
 
     state.set_route_recovery(.{
         .kind = .need_user,

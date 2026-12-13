@@ -138,7 +138,7 @@ pub const Turn = struct {
     fn requestTokens(self: *const Turn) ?usize {
         const cost = self.cost orelse return null;
         if (self.agent.request_token_calibration) |*calibration| {
-            if (std.mem.eql(u8, calibration.modelSlice(), self.model) and calibration.cost.applies(cost)) {
+            if (std.mem.eql(u8, calibration.routeSlice(), self.model) and calibration.cost.applies(cost)) {
                 return runtime_prompt_context.calibrateProviderRequest(cost, calibration.cost).estimated_input_tokens;
             }
         }
@@ -157,11 +157,14 @@ pub const Turn = struct {
         const config = self.config;
         const deps = self.deps;
         const sent = self.request orelse return;
+        const job = self.job;
+        const warm_percent = job.agent_settings.auto_compact_warm_percent;
+        const auto_percent = job.agent_settings.auto_compact_percent;
         const request_tokens = self.requestTokens();
-        const warm_size = compactor.Size.of(self.capabilities, @max(config.auto_compact_warm_percent, 10));
+        const warm_size = compactor.Size.of(self.capabilities, @max(warm_percent, 10));
         const decision = decide(.{
-            .warm_percent = config.auto_compact_warm_percent,
-            .auto_percent = config.auto_compact_percent,
+            .warm_percent = warm_percent,
+            .auto_percent = auto_percent,
             .request_tokens = request_tokens,
             .warm_at_tokens = warm_size.compact_at_tokens,
             .host_supported = !builtin.target.cpu.arch.isWasm() and deps.prompt_waiting != null and deps.compaction_activity != null,
@@ -179,7 +182,7 @@ pub const Turn = struct {
                     trace_ctx,
                     .warm_decision,
                     "decision=skip reason={s} tokens={any} warm_at_tokens={any} warm_percent={d}",
-                    .{ @tagName(reason), request_tokens, warm_size.compact_at_tokens, config.auto_compact_warm_percent },
+                    .{ @tagName(reason), request_tokens, warm_size.compact_at_tokens, warm_percent },
                 );
                 return;
             },
@@ -189,7 +192,7 @@ pub const Turn = struct {
             trace_ctx,
             .warm_decision,
             "decision=run tokens={any} warm_at_tokens={any} warm_percent={d}",
-            .{ request_tokens, warm_size.compact_at_tokens, config.auto_compact_warm_percent },
+            .{ request_tokens, warm_size.compact_at_tokens, warm_percent },
         );
 
         const messages = try arena.alloc(types.ChatMessage, sent.messages.len + 1);
@@ -198,7 +201,7 @@ pub const Turn = struct {
         var conversation = sent;
         conversation.messages = messages;
 
-        var size = orchestrator.compactionSize(self.agent, self.capabilities, config.auto_compact_percent, self.model);
+        var size = orchestrator.compactionSize(self.agent, self.capabilities, auto_percent, job.provider, self.model);
         size.request_tokens = request_tokens;
 
         var watch: Watch = .{
@@ -213,7 +216,6 @@ pub const Turn = struct {
             watcher.join();
         }
 
-        const job = self.job;
         var summary_model: runtime_text_completion.CompactorCaller = .{
             .stream_provider = deps.agent_stream_provider,
             .cooperative_transport_pulse = deps.cooperative_transport_pulse,
@@ -232,7 +234,7 @@ pub const Turn = struct {
             .conversation = conversation,
         };
         const started_ms = watch.started_ms;
-        const result = orchestrator.compactContext(arena, deps, .{
+        const result = orchestrator.compactContext(arena, arena, deps, .{
             .activity_origin = .warm,
             .compactor = .{
                 .history = history,
@@ -240,6 +242,7 @@ pub const Turn = struct {
                 .size = size,
                 .caller = summary_model.caller(),
                 .records = if (config.session_child_capability) |capability| result_store.compactorStore(capability) else null,
+                .toolbox_name = null,
                 .cancel_flag = &watch.abandon,
                 .trace_ctx = trace_ctx,
             },

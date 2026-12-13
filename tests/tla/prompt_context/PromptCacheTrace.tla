@@ -29,22 +29,24 @@ PC == INSTANCE PromptCache WITH
   MaxSessions <- 0, MaxSteps <- 0, Limit <- 4, PathScoped <- TRUE, Events <- {"switch", "deliver", "skill"},
   sessions <- 0, active <- 0, branchOf <- 0
 
-Kinds == <<"tools", "base", "skills", "project", "mcp", "ctx", "rt">>
+Kinds == <<"tools", "base", "menu", "project", "ctx", "rt">>
 
 Has(req, kind) == \E j \in 1..Len(req) : req[j].k = kind
 
-\* The messages of a request that carry a change (Carrier "message").
-Carried(req) == Cardinality({j \in 1..Len(req) : req[j].k \in {"asstc", "userc"}})
+\* The messages of a request that carry a change (Carrier "message"), and
+\* its effort updates.
+Carried(req) == Cardinality({j \in 1..Len(req) : req[j].k \in {"asstc", "userc", "eff"}})
 
 \* Blocks fx before P6 adds ahead of the history mid-session, and the blocks a
 \* note carrier adds inside it. With Carrier = "message" a change is part of
 \* the message that caused it, so no block of its own may appear.
 Inserted == {"scoped", "skill"}
 Noted == {"note", "skilltext", "skillnote"}
+\* An effort update is its own block in either carrier (D106).
 ConversationKinds ==
   CASE ~Notes -> {"user", "asst"}
-    [] Carrier = "message" -> PC!MessageKinds
-    [] OTHER -> {"user", "asst"} \cup Noted
+    [] Carrier = "message" -> PC!MessageKinds \cup {"eff"}
+    [] OTHER -> {"user", "asst", "eff"} \cup Noted
 
 Layout(req) ==
   /\ Has(req, "rt")
@@ -64,17 +66,10 @@ Before(n) ==
 
 Ctx(req) == IF Has(req, "ctx") THEN req[PC!PosOf(req, "ctx")] ELSE PC!Block("none", "none")
 
-\* How much of the request before, Observed[b], the next request must read.
-\* On a new user turn after a named skill, the history before that turn's
-\* user message, whose skill text is swapped for a short note; otherwise all
-\* of it except the notes at its end. The driver records which user message
-\* carried the skill's text (skill), as it records the blocks.
-Keep(b, req) ==
-  LET prev == Observed[b].req
-  IN IF (Has(prev, "skill") \/ Has(prev, "skilltext") \/ Observed[b].skill > 0)
-        /\ PC!LastUser(req) > PC!LastUser(prev)
-     THEN PC!LastUser(prev) - 1
-     ELSE PC!LastKept(prev)
+\* How much of the request before, Observed[b], the next request must read:
+\* all of it except the notes at its end, on the turn after a named skill
+\* too, since that turn's message is sent as it was (D95).
+Keep(b) == PC!LastKept(Observed[b].req)
 
 Init ==
   /\ i = 0
@@ -93,7 +88,10 @@ Next ==
                                prev |-> IF b = 0 THEN <<>> ELSE Observed[b].req,
                                changed |-> b # 0 /\ (Ctx(o.req) # Ctx(Observed[b].req)
                                                        \/ Carried(o.req) > Carried(Observed[b].req)),
-                               keep |-> IF b = 0 THEN 0 ELSE Keep(b, o.req),
+                               keep |-> IF b = 0 THEN 0 ELSE Keep(b),
+                               \* No exception for a replayed request (PromptCache
+                               \* restarted).
+                               restarted |-> FALSE,
                                repoSeen |-> \E j \in 1..i : Observed[j].repo = o.repo,
                                worktreeSeen |-> \E j \in 1..i : Observed[j].w = o.w,
                                anySeen |-> i > 0])

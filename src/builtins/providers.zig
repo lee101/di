@@ -7,6 +7,9 @@ const xai_grok = @import("../gateway/xai_grok.zig");
 const xai_grok_models = @import("../gateway/xai_grok_models.zig");
 const xai_grok_permission_reviewer = @import("../gateway/xai_grok_permission_reviewer.zig");
 const openpaths = @import("../gateway/openpaths.zig");
+const google_gemini = @import("../gateway/google_gemini.zig");
+const google_gemini_models = @import("../gateway/google_gemini_models.zig");
+const google_gemini_permission_reviewer = @import("../gateway/google_gemini_permission_reviewer.zig");
 const provider_catalog = @import("../core/auth/provider_catalog.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const chat_completions = @import("../gateway/chat_completions.zig");
@@ -20,7 +23,7 @@ pub const native = provider_set.Set{
     .configured_fn = configuredBundle,
     .gateway = gateway.provider_bundle,
     .codex = .{
-        .capabilities = .{ .sends_output_limit = false },
+        .capabilities = openai_codex.bundle_capabilities,
         .presentation = provider_catalog.find(.codex),
         .auth_strategy = .chatgpt,
         .title_model = openai_codex_models.title_model,
@@ -46,9 +49,24 @@ pub const native = provider_set.Set{
         .cli_model_catalog = openpaths.cli_model_catalog_provider,
         .model_catalog = openpaths.model_catalog_provider,
     },
+    .google = .{
+        .capabilities = google_gemini.bundle_capabilities,
+        .presentation = provider_catalog.find(.google),
+        .title_model = google_gemini_models.title_model,
+        .agent_stream = google_gemini.agent_stream_provider,
+        .cli_model_catalog = google_gemini_models.cli_model_catalog_provider,
+        .model_catalog = google_gemini_models.model_catalog_provider,
+        .permission_reviewer = google_gemini_permission_reviewer.provider,
+    },
 };
-
 // OpenAI-compatible passthrough: send images unless a model explicitly claims text-only.
 fn openpathsModelCapabilities(_: []const u8) model_capabilities.Capabilities {
     return .{ .image_input_support = .native };
+}
+
+test "only the gateway and Codex catalogs are authoritative for subagent overrides" {
+    const std = @import("std");
+    try std.testing.expect(native.gateway.capabilities.authoritative_model_catalog);
+    try std.testing.expect(native.codex.capabilities.authoritative_model_catalog);
+    try std.testing.expect(!native.grok.capabilities.authoritative_model_catalog);
 }

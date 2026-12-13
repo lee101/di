@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag to release. Defaults to v<version> from src/main.zig.
+        description: Tag to release. Defaults to v<version> from src/version.zig.
         required: false
         type: string
       dry_run:
@@ -28,7 +28,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  ZIG_VERSION: "0.16.0"
+  ZIG_VERSION: "0.17.1"
 
 jobs:
   prepare:
@@ -52,21 +52,21 @@ jobs:
           PUSHED_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' src/main.zig)"
+          version="$(sed -n 's/^pub const version = "\(.*\)";$/\1/p' src/version.zig)"
           if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::src/main.zig version is not strict SemVer"
+            echo "::error::src/version.zig version is not strict SemVer"
             exit 1
           fi
           tag="v${version}"
           if [ "$EVENT" = push ]; then
             tag="${PUSHED_REF#refs/tags/}"
             if [ "$tag" != "v${version}" ]; then
-              echo "::error::tag ${tag} does not match src/main.zig version ${version}"
+              echo "::error::tag ${tag} does not match src/version.zig version ${version}"
               exit 1
             fi
           elif [ -n "${REQUESTED_TAG:-}" ]; then
             if [ "$REQUESTED_TAG" != "$tag" ]; then
-              echo "::error::requested tag ${REQUESTED_TAG} does not match src/main.zig version ${version}"
+              echo "::error::requested tag ${REQUESTED_TAG} does not match src/version.zig version ${version}"
               exit 1
             fi
             tag="$REQUESTED_TAG"

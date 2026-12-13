@@ -5,9 +5,18 @@ const image_attachments = @import("../images/image_attachments.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const types = @import("../shared/types.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../shared/io.zig");
+const config_runtime = @import("../config/config_runtime.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const compactor = @import("../compactor/compactor.zig");
+const runtime_profile = @import("../hosts/runtime_profile.zig");
+
+/// Errors whose notice the turn already showed, so the worker adds no error
+/// line. `CrashLoop` is the crash-loop guard's notice (`recovery.crash_loop_notice`).
+fn isNoticeOnlyError(err: anyerror) bool {
+    return err == error.RouteRecoveryStopped or err == error.CrashLoop;
+}
 
 fn compactionErrorHandled(work: worker_runtime.WorkItem, provenance: ?compaction_activity.ErrorProvenance, err: anyerror) bool {
     const failure = provenance orelse return false;
@@ -27,6 +36,20 @@ fn settleCompactionWorkFailure(worker: *worker_runtime.WorkerRuntime, work: work
     }
 }
 
+/// What the transcript says when a turn stopped between steps for an
+/// upgrade's restart. As an `error_text` event it also ends the screen's
+/// turn, which no finished prompt does for a turn that yielded.
+const yielded_notice: types.SemanticNotice = .{
+    .topic = "update",
+    .tone = .neutral,
+    .body = "stopped between steps for the update; this turn goes on after fx restarts",
+};
+
+/// What the transcript says when a turn held for an upgrade's restart could
+/// not save its next request again after the restart was cancelled
+/// (`RequestRecovery.reopenAfterYield`).
+const reopen_failed_text = "The turn stopped because fx could not save its next request after the update restart was cancelled. Send a prompt to go on.";
+
 /// Whether `App` runs its agent on the main loop, without worker threads.
 pub fn cooperativeHost(comptime App: type) bool {
     return @hasDecl(App, "host_profile") and App.host_profile.cooperative_agent;
@@ -36,7 +59,21 @@ pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
         pub fn startWorkerThread(app: *App, agent: *AppAgent) !void {
+            enableCommitGate(agent);
             agent.worker_thread = try std.Thread.spawn(.{}, workerThreadMain, .{app});
+        }
+
+        /// The main loop commits each finished turn of a threaded agent
+        /// (`app_session_runtime.zig` appendFinishedPrompt) and says so, so
+        /// the agent's next turn from mail waits for that commit
+        /// (`WorkerRuntime.enableCommitGate`). A cooperative host starts no
+        /// thread here and keeps the old order.
+        fn enableCommitGate(agent: anytype) void {
+            if (comptime @hasField(@TypeOf(agent.*), "worker") and
+                @hasDecl(@TypeOf(agent.worker), "enableCommitGate"))
+            {
+                agent.worker.enableCommitGate();
+            }
         }
 
         /// Starts `agent`'s own worker thread, which runs main's worker loop
@@ -44,6 +81,7 @@ pub fn Runtime(comptime App: type) type {
         /// threads, so it hosts only its first agent.
         pub fn startAgentWorkerThread(app: *App, agent: *agents.Agent) !void {
             if (comptime cooperativeHost(App)) return error.AgentThreadsUnavailable;
+            enableCommitGate(agent);
             agent.worker_thread = try std.Thread.spawn(.{}, agentWorkerThreadMain, .{ app, agent });
         }
 
@@ -83,11 +121,13 @@ pub fn Runtime(comptime App: type) type {
                 settleCompactionWorkFailure(&agent.worker, work, err);
                 if (compactionErrorHandled(work, failure_provenance, err)) {
                     compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
-                } else if (err != error.RouteRecoveryStopped) {
-                    const body = try formatErrorBody(std.heap.c_allocator, "request failed", err);
+                } else if (err == error.TurnYielded) {
+                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &yielded_notice });
+                } else if (!isNoticeOnlyError(err)) {
+                    const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                     defer std.heap.c_allocator.free(body);
-                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
-                        .topic = "system",
+                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
+                        .topic = "",
                         .tone = .@"error",
                         .body = body,
                     } });
@@ -150,6 +190,14 @@ pub fn Runtime(comptime App: type) type {
                 error.ModelImageCapabilityUnavailable => return alloc.dupe(u8, image_attachments.model_image_capability_unavailable_notice),
                 else => {},
             }
+            // Only a host that upgrades itself holds a turn for the restart.
+            if (comptime runtime_profile.allows(App, .auto_upgrade)) {
+                if (err == error.RecordNotSaved) return alloc.dupe(u8, reopen_failed_text);
+            }
+            if (try config_runtime.configuredProviderMessage(alloc, err)) |message| {
+                defer alloc.free(message);
+                return alloc.print("{s}: {s}", .{ context, message });
+            }
             if (detailedErrorSummary(err)) |detail| {
                 return alloc.print("{s}: {s}", .{ context, detail });
             }
@@ -167,15 +215,22 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn runWorkerLoop(app: *App, agent: *AppAgent) void {
+            // Last, after the loop's own last event: the exit waits for this
+            // with its deadline (`Agent.waitWorkerEnded`).
+            defer markWorkerEnded(agent);
             workerLoop(app, agent) catch |err| {
-                const body = formatErrorBody(std.heap.c_allocator, "worker loop crashed", err) catch return;
+                const body = formatErrorBody(std.heap.c_allocator, "fx hit an internal error", err) catch return;
                 defer std.heap.c_allocator.free(body);
-                agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
-                    .topic = "system",
+                agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
+                    .topic = "",
                     .tone = .@"error",
                     .body = body,
                 } }) catch return;
             };
+        }
+
+        fn markWorkerEnded(agent: anytype) void {
+            if (comptime @hasField(@TypeOf(agent.*), "worker_ended")) agent.worker_ended.set(io_mod.getIo());
         }
 
         fn workerLoop(app: *App, agent: *AppAgent) !void {
@@ -189,11 +244,13 @@ pub fn Runtime(comptime App: type) type {
                     settleCompactionWorkFailure(&agent.worker, work, err);
                     if (compactionErrorHandled(work, failure_provenance, err)) {
                         compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
-                    } else if (err != error.RouteRecoveryStopped) {
-                        const body = try formatErrorBody(std.heap.c_allocator, "request failed", err);
+                    } else if (err == error.TurnYielded) {
+                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &yielded_notice });
+                    } else if (!isNoticeOnlyError(err)) {
+                        const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                         defer std.heap.c_allocator.free(body);
-                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = .{
-                            .topic = "system",
+                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
+                            .topic = "",
                             .tone = .@"error",
                             .body = body,
                         } });
@@ -224,6 +281,7 @@ test "compaction activity error routing requires exact operation and turn proven
     stale.turn_id = 8;
     try std.testing.expect(!compactionErrorHandled(task, stale, provenance.err));
     const prompt: worker_runtime.WorkItem = .{ .prompt = .{
+        .author = .user,
         .turn_id = 7,
         .prompt = @constCast("next"),
         .images = &.{},
@@ -327,6 +385,16 @@ test "formatErrorBody describes terminal connection setup failures plainly" {
     try std.testing.expectEqualStrings("request failed: invalid provider completion", other);
 }
 
+test "formatErrorBody says why a turn stopped after a cancelled restart and what to do next" {
+    const alloc = std.testing.allocator;
+    const body = try Runtime(DummyApp).formatErrorBody(alloc, "request failed", error.RecordNotSaved);
+    defer alloc.free(body);
+    try std.testing.expectEqualStrings(
+        "The turn stopped because fx could not save its next request after the update restart was cancelled. Send a prompt to go on.",
+        body,
+    );
+}
+
 test "formatToolExecutionError includes detail for MissingField" {
     const alloc = std.testing.allocator;
     const Rt = Runtime(DummyApp);
@@ -340,7 +408,7 @@ test "formatToolExecutionError includes detail for ImageTooLarge" {
     const Rt = Runtime(DummyApp);
     const msg = try Rt.formatToolExecutionError(alloc, "image_tool", error.ImageTooLarge);
     defer alloc.free(msg);
-    try std.testing.expect(std.mem.find(u8, msg, "image exceeds") != null);
+    try std.testing.expect(std.mem.find(u8, msg, image_attachments.image_too_large_notice) != null);
 }
 
 test "formatToolExecutionError generic error has no detail" {
@@ -393,6 +461,7 @@ const TestWorkerApp = struct {
 
 fn makeQueuedPrompt(alloc: std.mem.Allocator, text: []const u8) !worker_runtime.QueuedPrompt {
     return .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, text),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -447,9 +516,9 @@ test "worker thread reports queued prompt failures as worker events" {
         switch (event) {
             .error_text => |notice| {
                 saw_error = true;
-                try std.testing.expectEqualStrings("system", notice.topic);
+                try std.testing.expectEqualStrings("", notice.topic);
                 try std.testing.expectEqual(types.NoticeTone.@"error", notice.tone);
-                try std.testing.expect(std.mem.find(u8, notice.body, "request failed") != null);
+                try std.testing.expect(std.mem.find(u8, notice.body, "Request failed") != null);
                 try std.testing.expect(std.mem.find(u8, notice.body, "invalid JSON syntax") != null);
                 // The raw error name goes only to the trace.
                 try std.testing.expect(std.mem.find(u8, notice.body, "SyntaxError") == null);
@@ -500,7 +569,7 @@ test "worker continues after project context selector failures" {
         for (events.items) |event| switch (event) {
             .error_text => |notice| {
                 error_count += 1;
-                try std.testing.expect(std.mem.find(u8, notice.body, "request failed") != null);
+                try std.testing.expect(std.mem.find(u8, notice.body, "Request failed") != null);
                 var words: [128]u8 = undefined;
                 const plain = types.plainErrorText(@errorName(expected_error), &words);
                 try std.testing.expect(std.mem.find(u8, notice.body, plain) != null);
@@ -510,4 +579,9 @@ test "worker continues after project context selector failures" {
         };
         try std.testing.expectEqual(@as(usize, 1), error_count);
     }
+}
+
+test "a turn that yielded ends with a neutral update notice" {
+    try std.testing.expectEqual(types.NoticeTone.neutral, yielded_notice.tone);
+    try std.testing.expectEqualStrings("update", yielded_notice.topic);
 }

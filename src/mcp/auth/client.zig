@@ -24,7 +24,7 @@ pub const Options = struct {
     client_id: ?[]const u8 = null,
     client_secret: ?[]const u8 = null,
     /// The client ID metadata document's URL, used when the
-    /// authorization server supports them. None until fx hosts one.
+    /// authorization server supports them and no `client_id` is set.
     client_metadata_url: ?[]const u8 = null,
     client_name: []const u8 = "fx",
     flow: core.FlowConfig = .{},
@@ -66,6 +66,17 @@ pub const Failure = enum {
     metadata_not_json,
 };
 
+/// Why the server refused a token fx sent: the status, and the `error` and
+/// `error_description` its challenge named, if it named them. Both are the
+/// server's words, cut at `discovery.max_error_bytes` and
+/// `discovery.max_description_bytes`, and borrow the `Auth` that gave them:
+/// copy them before the next call into it.
+pub const Rejected = struct {
+    status: u16,
+    code: ?[]const u8 = null,
+    description: ?[]const u8 = null,
+};
+
 pub const Action = union(enum) {
     /// Post request `key`, again if it went out before, with the token of
     /// generation `token`: its header is `authorization(token)`.
@@ -74,11 +85,14 @@ pub const Action = union(enum) {
     give_up: struct { key: u64, why: core.GiveUp },
     /// Requests need a sign-in: a 401 a refresh can't fix, or a 403 asking for
     /// more scopes (`step_up`). `refused` is the refresh that ended the
-    /// login, when one did.
-    needs_sign_in: struct { step_up: bool, refused: ?oauth.Refusal = null },
+    /// login, when one did. `rejected` is why the server refused the token
+    /// the request carried, when it did and no refresh refusal says more.
+    needs_sign_in: struct { step_up: bool, refused: ?oauth.Refusal = null, rejected: ?Rejected = null },
     /// The host opens this authorization URL; it stays valid until the next
     /// sign-in starts.
     authorize: []const u8,
+    /// The tokens are held, but not yet saved: the host sends a request with
+    /// them, and saves the credential once the server has answered it.
     signed_in,
     /// `message` is the authorization server's error, only from a response
     /// that passed the checks, or the token endpoint's when it
@@ -148,7 +162,10 @@ pub const Auth = struct {
     cred: ?Credential = null,
     /// The latest challenge's resource_metadata.
     challenge_url: ?[]u8 = null,
-    announced: bool = false,
+    /// What the last sign-in asked for says: nothing yet, more scopes for a
+    /// login that still works, or that the login is gone. Each says once, and
+    /// a gone login can follow more scopes, never the other way.
+    announced: Announced = .none,
     // The sign-in in progress.
     stage: Stage = .idle,
     redirect_uri: []const u8 = "",
@@ -171,14 +188,33 @@ pub const Auth = struct {
     refresh_key: u64 = 0,
     /// A refresh waits for the host's answer (`refresh_via_host`).
     refresh_due: bool = false,
-    /// The refresh refusal that ended the login, until a sign-in or a
-    /// restored credential brings another.
+    /// The refresh refusal that ended the login, until a sign-in, a restored
+    /// credential, a sign-out, or a discarded login.
     refusal: ?oauth.Refusal = null,
+    /// A refresh of the refresh token held got no answer, so a refusal of it
+    /// later says so (`oauth.Refusal.resent`). Any token answer to a refresh
+    /// clears it, with or without a new refresh token.
+    refresh_unanswered: bool = false,
+    /// The 401 that refused a token fx sent, until a sign-in, a restored
+    /// credential, a sign-out, or an answer the server accepts. Kept in
+    /// place, so keeping it can't fail: status 0 is none.
+    rejection_status: u16 = 0,
+    rejection_code: [discovery.max_error_bytes]u8 = undefined,
+    rejection_code_len: u8 = 0,
+    rejection_text: [discovery.max_description_bytes]u8 = undefined,
+    rejection_text_len: u16 = 0,
     /// The revocation a sign-out sent, until its answer: closing waits for it.
     revoke_key: u64 = 0,
+    /// The status that revocation was answered with, 0 when it couldn't be
+    /// sent or read; null until it's answered.
+    revoke_answer: ?u16 = null,
     next_key: u64 = fetch_base,
     actions: std.ArrayList(Action) = .empty,
 
+    /// `client` must outlive the `Auth`. The arenas hold token answers,
+    /// refusals that quote a token, registrations, and the client secret, so
+    /// they sit on `client`'s wiping allocator, which stays put while the
+    /// returned `Auth` may move.
     pub fn init(io: std.Io, gpa: Allocator, client: *http.Client, server_url: []const u8, options: Options, tracer: ?*trace.Writer) Auth {
         return .{
             .gpa = gpa,
@@ -188,9 +224,9 @@ pub const Auth = struct {
             .server_url = server_url,
             .trace = tracer,
             .flow = .{ .config = options.flow },
-            .keep = .init(gpa),
-            .flow_arena = .init(gpa),
-            .cred_arena = .init(gpa),
+            .keep = .init(client.wipingAllocator()),
+            .flow_arena = .init(client.wipingAllocator()),
+            .cred_arena = .init(client.wipingAllocator()),
         };
     }
 
@@ -219,7 +255,9 @@ pub const Auth = struct {
 
     /// Request `key` is about to go out.
     pub fn beforeSend(a: *Auth, key: u64) Error!void {
-        const expiring = if (a.expires_at_ms) |at| a.now() + a.skew_ms >= at else false;
+        // The saved skew is any i64, so the sum saturates: a skew at the top of
+        // i64 reaches every expiry, and an expiry at the bottom is always passed.
+        const expiring = if (a.expires_at_ms) |at| a.now() +| a.skew_ms >= at else false;
         try a.stepGate(.{ .send = .{ .key = key, .expiring = expiring } });
     }
 
@@ -228,12 +266,17 @@ pub const Auth = struct {
     pub fn ended(a: *Auth, key: u64, how: Ending) Error!bool {
         switch (how) {
             .answered => {
+                a.rejection_status = 0;
                 try a.stepGate(.{ .accepted = key });
                 if (a.flow.auths > 0 and a.flow.token_issuer != 0) try a.stepFlow(.accepted);
             },
             .forgotten => try a.stepGate(.{ .forget = key }),
             .rejected => |r| {
                 const c = try a.takeChallenge(r.challenge);
+                // A refused token is named only when the request carried the newest one: a request
+                // that went out with none is the lack of a login, and one that went out with a token
+                // since replaced says nothing of the new login (the gate sends it again with that).
+                if (r.status == 401) if (a.gate.find(key)) |sent| if (sent.g > 0 and sent.g == a.gate.token()) a.keepRejection(r.status, c);
                 if (r.status == 403) {
                     if (!c.insufficient_scope) {
                         try a.stepGate(.{ .accepted = key });
@@ -300,10 +343,47 @@ pub const Auth = struct {
         }
     }
 
+    const Announced = enum { none, step_up, gone };
+
     fn announce(a: *Auth, step_up: bool) Allocator.Error!void {
-        if (a.announced) return;
-        a.announced = true;
-        try a.actions.append(a.gpa, .{ .needs_sign_in = .{ .step_up = step_up, .refused = if (step_up) null else a.refusal } });
+        const said: Announced = if (step_up) .step_up else .gone;
+        if (@backingInt(a.announced) >= @backingInt(said)) return;
+        a.announced = said;
+        try a.actions.append(a.gpa, .{
+            .needs_sign_in = .{
+                .step_up = step_up,
+                .refused = if (step_up) null else a.refusal,
+                // A refused refresh says more than the token it would have replaced.
+                .rejected = if (step_up or a.refusal != null) null else a.rejection(),
+            },
+        });
+    }
+
+    /// Keeps what the 401's challenge said about the refused token.
+    fn keepRejection(a: *Auth, status: u16, c: discovery.Challenge) void {
+        a.rejection_status = status;
+        a.rejection_code_len = 0;
+        a.rejection_text_len = 0;
+        if (c.error_code) |code| {
+            a.rejection_code_len = @intCast(@min(code.len, a.rejection_code.len));
+            @memcpy(a.rejection_code[0..a.rejection_code_len], code[0..a.rejection_code_len]);
+        }
+        if (c.description) |text| {
+            a.rejection_text_len = @intCast(@min(text.len, a.rejection_text.len));
+            @memcpy(a.rejection_text[0..a.rejection_text_len], text[0..a.rejection_text_len]);
+        }
+    }
+
+    /// Why the server refused the token, if it did since the login came and nothing the server
+    /// accepted has come since. It stays when a refresh that the 401 started gets no usable
+    /// answer. Borrows `a`: copy the words before the next call into it.
+    pub fn rejection(a: *const Auth) ?Rejected {
+        if (a.rejection_status == 0) return null;
+        return .{
+            .status = a.rejection_status,
+            .code = if (a.rejection_code_len > 0) a.rejection_code[0..a.rejection_code_len] else null,
+            .description = if (a.rejection_text_len > 0) a.rejection_text[0..a.rejection_text_len] else null,
+        };
     }
 
     fn startRefresh(a: *Auth) Error!void {
@@ -323,7 +403,7 @@ pub const Auth = struct {
     fn sendRefresh(a: *Auth) Error!void {
         const cred = a.cred orelse return a.refreshEnded(.failed);
         const token = a.refresh_token orelse return a.refreshEnded(.failed);
-        var body: std.Io.Writer.Allocating = .init(a.gpa);
+        var body: std.Io.Writer.Allocating = .init(a.client.wipingAllocator());
         defer body.deinit();
         try oauth.writeTokenRequest(&body.writer, .{ .refresh = token }, cred.resource, cred.client);
         a.refresh_key = a.newKey();
@@ -381,7 +461,7 @@ pub const Auth = struct {
             // Not the redirect the flow asked for: it fails every check.
             else => oauth.Response{},
         };
-        a.response_error = r.err_description orelse r.err;
+        a.response_error = if (r.err_description) |d| oauth.descriptionText(d) orelse r.err else r.err;
         a.pending_code = r.code;
         try a.stepFlow(.{ .responded = oauth.checkResponse(r, &a.state, issuer, a.meta.?.iss_supported) });
     }
@@ -402,18 +482,28 @@ pub const Auth = struct {
     /// waits for the answer.
     pub fn signOut(a: *Auth) Error!void {
         if (a.cred) |cred| if (cred.revocation_endpoint) |endpoint| if (a.refresh_token orelse a.access) |token| {
-            var body: std.Io.Writer.Allocating = .init(a.gpa);
+            var body: std.Io.Writer.Allocating = .init(a.client.wipingAllocator());
             defer body.deinit();
             const hint = if (a.refresh_token != null) "refresh_token" else "access_token";
             try oauth.writeTokenRequest(&body.writer, .{ .revoke = .{ .token = token, .hint = hint } }, "", cred.client);
             const key = a.newKey();
             a.revoke_key = key;
+            a.revoke_answer = null;
             a.post(key, endpoint, body.written(), "application/x-www-form-urlencoded", try oauth.basicAuthorization(a.flow_arena.allocator(), cred.client)) catch {
                 a.revoke_key = 0;
             };
         };
-        a.dropTokens();
+        a.forgetLogin();
         try a.actions.append(a.gpa, .save);
+        try a.stepFlow(.signed_out);
+        try a.stepGate(.signed_out);
+    }
+
+    /// Forgets the tokens a sign-in just brought, which the server refused:
+    /// nothing is revoked and nothing is saved, so the login the store holds
+    /// stays as it was. Registrations stay.
+    pub fn discardLogin(a: *Auth) Error!void {
+        a.forgetLogin();
         try a.stepFlow(.signed_out);
         try a.stepGate(.signed_out);
     }
@@ -457,7 +547,7 @@ pub const Auth = struct {
         wire.objectFields(saved, &names, &raw) catch return false;
         // Checked before the credential in use is replaced, so an ignored one
         // leaves it whole.
-        var scratch: std.heap.ArenaAllocator = .init(a.gpa);
+        var scratch: std.heap.ArenaAllocator = .init(a.client.wipingAllocator());
         defer scratch.deinit();
         var text: [names.len]?[]const u8 = undefined;
         for (raw, &text) |r, *t| t.* = if (r) |v| try wire.decodeString(scratch.allocator(), v) else null;
@@ -486,8 +576,9 @@ pub const Auth = struct {
         a.flow.challenge = if (raw[11]) |v| try a.scopes.ofArray(a.keep.allocator(), v) else 0;
         // A new login, as after a sign-in: when it stops working, that is
         // announced too, with its own reason.
-        a.announced = false;
+        a.announced = .none;
         a.refusal = null;
+        a.rejection_status = 0;
         try a.stepGate(.{ .signed_in = .{ .refreshable = a.refresh_token != null } });
         return true;
     }
@@ -510,13 +601,14 @@ pub const Auth = struct {
             .authorize => |mask| try a.authorize(mask),
             .redeem => try a.redeem(),
             .drop_token => {
-                a.dropTokens();
+                a.forgetLogin();
                 try a.actions.append(a.gpa, .save);
                 try a.stepGate(.signed_out);
             },
             .signed_in => {
-                a.announced = false;
+                a.announced = .none;
                 a.refusal = null;
+                a.rejection_status = 0;
                 try a.stepGate(.{ .signed_in = .{ .refreshable = a.refresh_token != null } });
                 try a.actions.append(a.gpa, .signed_in);
             },
@@ -622,7 +714,7 @@ pub const Auth = struct {
         const meta = a.meta.?;
         const reg = a.registrations[a.flow.flow_issuer - 1].?;
         const client: oauth.Client = .{ .id = reg.client_id, .secret = reg.client_secret, .method = oauth.chooseMethod(reg.method, reg.client_secret != null, meta.auth_methods) };
-        var body: std.Io.Writer.Allocating = .init(a.gpa);
+        var body: std.Io.Writer.Allocating = .init(a.client.wipingAllocator());
         defer body.deinit();
         try oauth.writeTokenRequest(&body.writer, .{ .code = .{ .code = a.pending_code.?, .verifier = &a.pkce.verifier, .redirect_uri = a.redirect_uri } }, a.tokenResource(), client);
         a.stage = .token;
@@ -638,6 +730,17 @@ pub const Auth = struct {
         return if (a.revoke_key == 0) null else a.revoke_key;
     }
 
+    /// The refresh refusal that ended the login, as `refusal` holds it.
+    pub fn lastRefusal(a: *const Auth) ?oauth.Refusal {
+        return a.refusal;
+    }
+
+    /// The status the last sign-out's revocation was answered with, as
+    /// `revoke_answer` holds it.
+    pub fn revocationAnswer(a: *const Auth) ?u16 {
+        return a.revoke_answer;
+    }
+
     /// The answer to one of this module's requests. False when `key` isn't one.
     /// `answer` lasts only until the client's next `next`; what is read from it
     /// is read from a copy kept as long as it's needed. `media` is its
@@ -647,6 +750,7 @@ pub const Auth = struct {
         if (key == 0) return false;
         if (key == a.revoke_key) {
             a.revoke_key = 0;
+            a.revoke_answer = status;
             return true;
         }
         if (key == a.refresh_key) {
@@ -740,16 +844,20 @@ pub const Auth = struct {
         a.refresh_key = 0;
         if (status == 200) if (oauth.parseToken(a.flow_arena.allocator(), body)) |token| {
             const rotated = token.refresh != null;
+            // The server took the refresh token, so a refresh of it that got no answer used nothing up.
+            a.refresh_unanswered = false;
             try a.storeTokens(token);
             try a.actions.append(a.gpa, .save);
             try a.stepGate(.{ .refreshed = if (rotated) .rotated else .ok });
             if (a.options.refresh_via_host) try a.actions.append(a.gpa, .refresh_ended);
             return;
         } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        // Status 0 is no answer: a timeout or a lost connection.
+        if (status == 0) a.refresh_unanswered = true;
         // An answer naming a refusal refuses the refresh token for good, and
         // the sign-in it asks for says why.
         const refusal = oauth.refreshRefusal(status, body);
-        if (refusal) |r| a.refusal = r;
+        if (refusal) |r| a.refusal = .{ .status = r.status, .code = r.code, .resent = a.refresh_unanswered };
         try a.refreshEnded(if (refusal != null) .refused else .failed);
     }
 
@@ -771,16 +879,17 @@ pub const Auth = struct {
         };
         a.dropTokens();
         try a.storeTokens(token);
-        try a.actions.append(a.gpa, .save);
+        // Not saved here: the host saves the sign-in's login once the server
+        // has answered a request that carries it (`tests/tla/mcp_host/SignIn.tla`).
     }
 
     /// A refresh token that comes back replaces the one held; none
     /// keeps it.
     fn storeTokens(a: *Auth, token: oauth.Token) Allocator.Error!void {
         const access = try a.gpa.dupe(u8, token.access);
-        errdefer a.gpa.free(access);
+        errdefer wipeAndFree(a.gpa, access);
         const bearer = try std.mem.concat(a.gpa, u8, &.{ "Bearer ", token.access });
-        errdefer a.gpa.free(bearer);
+        errdefer wipeAndFree(a.gpa, bearer);
         const refresh: ?[]u8 = if (token.refresh) |r| try a.gpa.dupe(u8, r) else null;
         free(a.gpa, &a.access);
         free(a.gpa, &a.bearer);
@@ -789,6 +898,7 @@ pub const Auth = struct {
         if (refresh) |r| {
             free(a.gpa, &a.refresh_token);
             a.refresh_token = r;
+            a.refresh_unanswered = false;
         }
         // Refresh in the last 30 s, or the last half of a shorter-lived
         // token, so a short one isn't refreshed before every request.
@@ -797,11 +907,23 @@ pub const Auth = struct {
         a.skew_ms = if (lifetime_ms) |ms| @min(30_000, @divTrunc(ms, 2)) else 30_000;
     }
 
+    /// Forgets the login: its tokens, the refusal and the 401 that ended it,
+    /// and that a sign-in was asked for, so with no login the next 401 asks
+    /// for one again. A sign-out, a discarded login, and an issuer change
+    /// all end the login this way.
+    fn forgetLogin(a: *Auth) void {
+        a.dropTokens();
+        a.rejection_status = 0;
+        a.refusal = null;
+        a.announced = .none;
+    }
+
     fn dropTokens(a: *Auth) void {
         free(a.gpa, &a.access);
         free(a.gpa, &a.bearer);
         free(a.gpa, &a.refresh_token);
         a.expires_at_ms = null;
+        a.refresh_unanswered = false;
     }
 
     fn internIssuer(a: *Auth, issuer: []const u8) Error!u8 {
@@ -837,15 +959,134 @@ pub const Auth = struct {
 pub const Error = http.Error || std.Io.Writer.Error || error{ InvalidRedirect, TooManyIssuers };
 
 fn free(gpa: Allocator, slot: *?[]u8) void {
-    if (slot.*) |s| {
-        std.crypto.secureZero(u8, s);
-        gpa.free(s);
-    }
+    if (slot.*) |s| wipeAndFree(gpa, s);
     slot.* = null;
+}
+
+/// Zeroes a block that holds a token or its header before it goes back
+/// (`RULES.md` R4.8).
+fn wipeAndFree(gpa: Allocator, s: []u8) void {
+    std.crypto.secureZero(u8, s);
+    gpa.free(s);
 }
 
 test {
     std.testing.refAllDecls(Auth);
+}
+
+// Safe build modes overwrite every block `free` gives back, so the tests of
+// `expectRefusalWiped` and `expectRefreshWiped` tell a wipe from that
+// overwrite only in ReleaseFast and ReleaseSmall builds.
+
+const refused_token = "SECRET_MARK-oauth-code";
+
+/// A sign-in's token endpoint refuses its code with `answer`, which names
+/// `refused_token`; every block the sign-in gave back must be wiped of it.
+fn expectRefusalWiped(answer: []const u8) !void {
+    const testing = std.testing;
+    var scan: http.ReleaseScan = .{ .needle = refused_token };
+    {
+        var client: http.Client = undefined;
+        try client.init(testing.io, scan.allocator(), .{ .url = "http://127.0.0.1:9/mcp" });
+        defer client.deinit();
+        var a: Auth = .init(testing.io, scan.allocator(), &client, "http://127.0.0.1:9/mcp", .{}, null);
+        defer a.deinit();
+        // The sign-in's redemption is on its way.
+        a.flow.phase = .redeeming;
+        a.stage = .token;
+        a.flow_key = a.newKey();
+        try testing.expect(try a.fetched(a.flow_key, 400, "application/json", null, answer));
+        try testing.expectEqual(@as(usize, 1), a.actions.items.len);
+        const failed = a.actions.items[0].sign_in_failed;
+        try testing.expectEqual(Failure.redemption, failed.why);
+        try testing.expectEqualStrings("invalid_grant: " ++ refused_token ++ " was refused", failed.message.?);
+    }
+    try scan.expectWiped();
+}
+
+test "a token endpoint's refusal that quotes the token gives back wiped every block that held it" {
+    try expectRefusalWiped("{\"error\":\"invalid_grant\",\"error_description\":\"" ++ refused_token ++ " was refused\"}");
+}
+
+test "a token endpoint's refusal that quotes the token as escapes gives back wiped every block that held its decoded copy" {
+    // Only the copy `tokenFailure` decodes holds the token's bytes.
+    try expectRefusalWiped("{\"error\":\"invalid_grant\",\"error_description\":\"\\u0053ECRET_MARK-oauth-code was refused\"}");
+}
+
+const saved_secret = "SECRET_MARK-client-secret";
+const saved_refresh = "SECRET_MARK-refresh-token";
+
+/// Restores a credential that holds `secret` and `refresh` as written, sends
+/// its refresh, and frees it all; every block given back must be wiped of
+/// `needle`.
+fn expectRefreshWiped(needle: []const u8, secret: []const u8, refresh: []const u8) !void {
+    const testing = std.testing;
+    var saved: [512]u8 = undefined;
+    const text = try std.mem.print(&saved, "{{\"access\":\"at\",\"refresh\":\"{s}\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000," ++
+        "\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\"," ++
+        "\"client_id\":\"c1\",\"client_secret\":\"{s}\",\"method\":\"client_secret_basic\"}}", .{ refresh, secret });
+    var scan: http.ReleaseScan = .{ .needle = needle };
+    {
+        var client: http.Client = undefined;
+        // No request may start, so the refresh waits for a slot and nothing
+        // reaches the network.
+        try client.init(testing.io, scan.allocator(), .{ .url = "http://127.0.0.1:9/mcp", .max_in_flight = 0 });
+        defer client.deinit();
+        var a: Auth = .init(testing.io, scan.allocator(), &client, "http://127.0.0.1:9/mcp", .{}, null);
+        defer a.deinit();
+        try testing.expect(try a.restore(text));
+        try a.sendRefresh();
+        try testing.expect(a.refresh_key != 0);
+    }
+    try scan.expectWiped();
+}
+
+test "a refresh gives back wiped every block that held the saved client secret" {
+    try expectRefreshWiped(saved_secret, saved_secret, "rt");
+}
+
+test "a refresh gives back wiped every block that held the saved client secret, saved as escapes" {
+    // Only the copies `restore` decodes hold the secret's bytes.
+    try expectRefreshWiped(saved_secret, "\\u0053ECRET_MARK-client-secret", "rt");
+}
+
+test "a refresh gives back wiped every block that held the saved refresh token" {
+    try expectRefreshWiped(saved_refresh, "s", saved_refresh);
+}
+
+test "a refresh gives back wiped every block that held the saved refresh token, saved as escapes" {
+    try expectRefreshWiped(saved_refresh, "s", "\\u0053ECRET_MARK-refresh-token");
+}
+
+const stored_access = "SECRET_MARK-access-token";
+
+/// Stores tokens whose access token is `stored_access` while the allocation
+/// at `fails_at` (0 for the access token's copy) of `storeTokens` fails;
+/// every block it gave back must be wiped of the token.
+fn expectStoreFailureWiped(fails_at: usize) !void {
+    const testing = std.testing;
+    var scan: http.ReleaseScan = .{ .needle = stored_access };
+    {
+        var client: http.Client = undefined;
+        try client.init(testing.io, scan.allocator(), .{ .url = "http://127.0.0.1:9/mcp" });
+        defer client.deinit();
+        var failing: std.testing.FailingAllocator = .init(scan.allocator(), .{});
+        var a: Auth = .init(testing.io, failing.allocator(), &client, "http://127.0.0.1:9/mcp", .{}, null);
+        defer a.deinit();
+        failing.fail_index = failing.alloc_index + fails_at;
+        try testing.expectError(error.OutOfMemory, a.storeTokens(.{ .access = stored_access, .refresh = "rt", .expires_in = null }));
+        try testing.expectEqual(@as(?[]u8, null), a.access);
+        try testing.expectEqual(@as(?[]u8, null), a.bearer);
+    }
+    try scan.expectWiped();
+}
+
+test "tokens that fail to store for memory at the Bearer header give back the access token wiped" {
+    try expectStoreFailureWiped(1);
+}
+
+test "tokens that fail to store for memory at the refresh token give back the access token and Bearer header wiped" {
+    try expectStoreFailureWiped(2);
 }
 
 test "a saved credential comes back whole: requests carry its token, and it saves the same" {
@@ -1020,53 +1261,171 @@ test "a refused refresh asks for a sign-in naming the refusal, and so does a log
     }
 }
 
-/// A saved credential of any shape: `restore` takes it or returns false, and
-/// a false keeps the credential in use.
-fn fuzzRestore(_: void, smith: *std.testing.Smith) !void {
+test "a refused refresh says whether its token went out before in a refresh that got no answer" {
     const testing = std.testing;
     var client: http.Client = undefined;
     try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
     defer client.deinit();
     var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
     defer a.deinit();
-    try testing.expect(try a.restore("{\"access\":\"at1\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}"));
-    var buffer: [1024]u8 = undefined;
-    const len = smith.sliceWeightedBytes(&buffer, &.{
-        .rangeAtMost(u8, 0x20, 0x7e, 8),
-        .rangeAtMost(u8, 0x00, 0xff, 1),
-        .value(u8, '{', 3),
-        .value(u8, '}', 3),
-        .value(u8, '"', 5),
-        .value(u8, '\\', 2),
-        .value(u8, ':', 3),
-        .value(u8, ',', 3),
-    });
-    const taken = a.restore(buffer[0..len]) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return error.TestUnexpectedResult,
-    };
-    if (taken) {
-        try testing.expect(oauth.validToken(a.access.?));
-        try testing.expect(a.cred != null);
-    } else {
-        try testing.expectEqualStrings("at1", a.access.?);
-        try testing.expectEqualStrings("http://127.0.0.1:9/token", a.cred.?.token_endpoint);
+    const saved = "{\"access\":\"at1\",\"refresh\":\"rt-1\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    for ([_]bool{ false, true }) |unanswered_first| {
+        try testing.expect(try a.restore(saved));
+        if (unanswered_first) {
+            // No answer, as a timeout ends it: the tokens stay, and the same refresh token goes out again.
+            a.refresh_key = a.newKey();
+            _ = try a.fetched(a.refresh_key, 0, "", null, "");
+            try testing.expect(a.refresh_token != null);
+        }
+        a.refresh_key = a.newKey();
+        _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+        const refused = a.lastRefusal() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(unanswered_first, refused.resent);
+        // The dropped tokens take the fact with them.
+        try testing.expect(!a.refresh_unanswered);
     }
 }
 
-test "a saved credential of any shape is taken whole or not at all" {
-    try std.testing.fuzz({}, fuzzRestore, .{
-        .corpus = &.{
-            "",
-            "{}",
-            "not json",
-            "{\"access\":\"at2\"}",
-            "{\"access\":\"at\\r\\n2\",\"method\":\"none\",\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\"}",
-            "{\"access\":\"at2\",\"refresh\":null,\"expires_at_ms\":\"soon\",\"skew_ms\":-1,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"r\",\"client_id\":\"c\",\"client_secret\":null,\"method\":\"none\",\"scope\":[\"a\",7],\"step_up\":{}}",
-            "{\"access\":\"at2\",\"token_endpoint\":\"https://0.0.0.0:1/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
-            "{\"access\":\"at2\",\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"dpop\"}",
-        },
-    });
+test "a refresh answered with a new access token, but no new refresh token, ends the unanswered refresh before it" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    const saved = "{\"access\":\"at1\",\"refresh\":\"rt-1\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    try testing.expect(try a.restore(saved));
+    a.refresh_key = a.newKey();
+    _ = try a.fetched(a.refresh_key, 0, "", null, "");
+    try testing.expect(a.refresh_unanswered);
+    // The server took the same refresh token again (RFC 6749 lets it keep it): the refresh with no answer
+    // didn't use it up, so a later refusal of it says nothing about that one.
+    a.refresh_key = a.newKey();
+    _ = try a.fetched(a.refresh_key, 200, "application/json", null, "{\"access_token\":\"at2\",\"token_type\":\"Bearer\",\"expires_in\":3600}");
+    try testing.expectEqualStrings("rt-1", a.refresh_token.?);
+    try testing.expect(!a.refresh_unanswered);
+    a.refresh_key = a.newKey();
+    _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+    try testing.expect(!(a.lastRefusal() orelse return error.TestUnexpectedResult).resent);
+}
+
+test "a sign-out, or a discarded login, forgets the refused refresh before it" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    const saved = "{\"access\":\"at1\",\"refresh\":\"rt-1\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    for ([_]bool{ false, true }) |discard| {
+        try testing.expect(try a.restore(saved));
+        // The refresh is refused while no request waits for it, so no sign-in was asked for with its reason.
+        a.refresh_key = a.newKey();
+        _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+        try testing.expect(a.lastRefusal() != null);
+        if (discard) try a.discardLogin() else try a.signOut();
+        try testing.expectEqual(@as(?oauth.Refusal, null), a.lastRefusal());
+        // A 401 after it, to a request that carried no login, asks for a sign-in with no refusal named.
+        a.actions.clearRetainingCapacity();
+        try a.announce(false);
+        const asked = neededSignIn(&a) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(?oauth.Refusal, null), asked.refused);
+    }
+}
+
+test "a sign-in at a new authorization server forgets the refused refresh and the 401 of the login before it" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true, .client_id = "c1" }, null);
+    defer a.deinit();
+    const saved = "{\"access\":\"at1\",\"refresh\":\"rt-1\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    try testing.expect(try a.restore(saved));
+    // The server refuses the token, and the authorization server then refuses its refresh.
+    try a.beforeSend(1);
+    _ = try a.ended(1, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\"" } });
+    a.refresh_due = false;
+    a.refresh_key = a.newKey();
+    _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+    try testing.expect(a.lastRefusal() != null);
+    try testing.expect(a.rejection_status != 0);
+    // The login came from one authorization server; the next sign-in finds another, so the old tokens go.
+    const old = try a.internIssuer("https://as-old.example");
+    const new = try a.internIssuer("https://as-new.example");
+    a.flow.token_issuer = old;
+    a.flow.phase = .discovering;
+    a.prm = .{ .resource = "http://127.0.0.1:9/mcp", .issuer = "https://as-new.example", .scopes = null };
+    a.meta = .{
+        .issuer = "https://as-new.example",
+        .authorization_endpoint = "https://as-new.example/authorize",
+        .token_endpoint = "https://as-new.example/token",
+        .registration_endpoint = null,
+        .revocation_endpoint = null,
+        .iss_supported = false,
+        .cimd_supported = false,
+        .auth_methods = null,
+        .scopes = null,
+    };
+    try a.stepFlow(.{ .discovered = .{ .issuer = new, .scopes = 0 } });
+    try testing.expectEqual(@as(u8, 0), a.flow.token_issuer);
+    try testing.expectEqual(@as(?oauth.Refusal, null), a.lastRefusal());
+    try testing.expectEqual(@as(?Rejected, null), a.rejection());
+    // A 401 after it, to a request that carried no login, asks for a sign-in with no refusal named.
+    a.actions.clearRetainingCapacity();
+    try a.announce(false);
+    const asked = neededSignIn(&a) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?oauth.Refusal, null), asked.refused);
+    try testing.expectEqual(@as(?Rejected, null), asked.rejected);
+}
+
+test "a saved skew or expiry at the edge of i64 saturates the expiry check instead of overflowing" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    const saved = "{{\"access\":\"at\",\"refresh\":\"rt\",\"expires_at_ms\":{d},\"skew_ms\":{d},\"token_endpoint\":\"http://127.0.0.1:9/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}}";
+    const now = a.now();
+    const hour: i64 = 3_600_000;
+    const max = std.math.maxInt(i64);
+    const min = std.math.minInt(i64);
+    const cases = [_]struct { expires_at_ms: i64, skew_ms: i64, due: bool }{
+        // The skew is added to the clock. At the top of i64 the sum saturates,
+        // so every expiry is within it and the login is due.
+        .{ .expires_at_ms = now + hour, .skew_ms = max, .due = true },
+        .{ .expires_at_ms = now + hour, .skew_ms = max - 1, .due = true },
+        .{ .expires_at_ms = max, .skew_ms = max, .due = true },
+        .{ .expires_at_ms = 0, .skew_ms = max, .due = true },
+        // An expiry at the bottom of i64 is out of range and reads as expired,
+        // whatever the skew.
+        .{ .expires_at_ms = min, .skew_ms = min, .due = true },
+        .{ .expires_at_ms = min, .skew_ms = -1, .due = true },
+        .{ .expires_at_ms = min, .skew_ms = 0, .due = true },
+        // A negative skew is no window before the expiry: a login that
+        // expires later reads as live.
+        .{ .expires_at_ms = now + hour, .skew_ms = min, .due = false },
+        .{ .expires_at_ms = now + hour, .skew_ms = -1, .due = false },
+        // An ordinary skew, and an expiry at the top of i64 that it cannot reach.
+        .{ .expires_at_ms = now + hour, .skew_ms = 30_000, .due = false },
+        .{ .expires_at_ms = now - hour, .skew_ms = 30_000, .due = true },
+        .{ .expires_at_ms = max, .skew_ms = 30_000, .due = false },
+    };
+    var buffer: [512]u8 = undefined;
+    for (cases, 1..) |case, key| {
+        try testing.expect(try a.restore(try std.mem.print(&buffer, saved, .{ case.expires_at_ms, case.skew_ms })));
+        a.actions.clearRetainingCapacity();
+        try a.beforeSend(key);
+        // A login that is due waits for the host's refresh; one that is live goes out.
+        try testing.expect(a.actions.items.len > 0);
+        try testing.expectEqual(case.due, a.actions.items[0] == .refresh_due);
+    }
 }
 
 test "a request a sign-in is needed for gives up only after the sign-in is announced" {
@@ -1091,6 +1450,128 @@ test "a request a sign-in is needed for gives up only after the sign-in is annou
         else => {},
     };
     try testing.expect(announced.? < gave_up.?);
+}
+
+const unrefreshable_login = "{\"access\":\"at\",\"refresh\":null,\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://as/token\",\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\",\"scope\":[\"a\"],\"step_up\":[]}";
+
+fn neededSignIn(a: *Auth) ?@FieldType(Action, "needs_sign_in") {
+    for (a.actions.items) |x| if (x == .needs_sign_in) return x.needs_sign_in;
+    return null;
+}
+
+test "a 401 to a token fx sent is kept with the server's words; one to a request with no token is not" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{}, null);
+    defer a.deinit();
+    try testing.expect(try a.restore(unrefreshable_login));
+    try a.beforeSend(1);
+    a.actions.clearRetainingCapacity();
+    _ = try a.ended(1, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\", error_description=\"No authorization provided\", resource_metadata=\"https://x.example/prm\"" } });
+    const refused = neededSignIn(&a).?;
+    try testing.expect(!refused.step_up);
+    try testing.expectEqual(@as(?oauth.Refusal, null), refused.refused);
+    try testing.expectEqual(@as(u16, 401), refused.rejected.?.status);
+    try testing.expectEqualStrings("invalid_token", refused.rejected.?.code.?);
+    try testing.expectEqualStrings("No authorization provided", refused.rejected.?.description.?);
+
+    // A challenge that names nothing still says the token was refused.
+    try testing.expect(try a.restore(unrefreshable_login));
+    try a.beforeSend(2);
+    a.actions.clearRetainingCapacity();
+    _ = try a.ended(2, .{ .rejected = .{ .status = 401, .challenge = "" } });
+    const bare = neededSignIn(&a).?.rejected.?;
+    try testing.expectEqual(@as(?[]const u8, null), bare.code);
+    try testing.expectEqual(@as(?[]const u8, null), bare.description);
+
+    // The server's words are cut at the bounds, never inside a character.
+    try testing.expect(try a.restore(unrefreshable_login));
+    try a.beforeSend(3);
+    a.actions.clearRetainingCapacity();
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(testing.allocator);
+    try long.appendSlice(testing.allocator, "Bearer error=\"");
+    try long.appendNTimes(testing.allocator, 'e', 100);
+    try long.appendSlice(testing.allocator, "\", error_description=\"");
+    for (0..300) |_| try long.appendSlice(testing.allocator, "é");
+    try long.append(testing.allocator, '"');
+    _ = try a.ended(3, .{ .rejected = .{ .status = 401, .challenge = long.items } });
+    const cut = neededSignIn(&a).?.rejected.?;
+    try testing.expectEqual(@as(usize, discovery.max_error_bytes), cut.code.?.len);
+    try testing.expect(cut.description.?.len <= discovery.max_description_bytes);
+    try testing.expect(std.unicode.utf8ValidateSlice(cut.description.?));
+
+    // A request that went out with no token is the lack of a login, not a refusal.
+    var none: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{}, null);
+    defer none.deinit();
+    try none.beforeSend(1);
+    none.actions.clearRetainingCapacity();
+    _ = try none.ended(1, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\", error_description=\"No authorization provided\"" } });
+    try testing.expectEqual(@as(?Rejected, null), neededSignIn(&none).?.rejected);
+}
+
+test "a late 401 for a token a new login replaced is not a refusal of the new login" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{}, null);
+    defer a.deinit();
+    const refused = "Bearer error=\"invalid_token\", error_description=\"No authorization provided\"";
+    try testing.expect(try a.restore(unrefreshable_login));
+    try a.beforeSend(1);
+    // A new login comes while request 1 is out with the old token.
+    try testing.expect(try a.restore(unrefreshable_login));
+    a.actions.clearRetainingCapacity();
+    _ = try a.ended(1, .{ .rejected = .{ .status = 401, .challenge = refused } });
+    try testing.expectEqual(@as(?Rejected, null), a.rejection());
+
+    // A 401 to a request sent with the new token is the server's answer to it.
+    try a.beforeSend(2);
+    a.actions.clearRetainingCapacity();
+    _ = try a.ended(2, .{ .rejected = .{ .status = 401, .challenge = refused } });
+    try testing.expectEqual(@as(u16, 401), a.rejection().?.status);
+}
+
+test "a refused refresh keeps its own reason, a server's acceptance clears the refusal, and discarding a login saves nothing" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    const refreshable = "{\"access\":\"at\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://as/token\",\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\",\"scope\":[\"a\"],\"step_up\":[]}";
+    try testing.expect(try a.restore(refreshable));
+    try a.beforeSend(1);
+    _ = try a.ended(1, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\"" } });
+    // The host sends the refresh, and the authorization server refuses it for good.
+    a.actions.clearRetainingCapacity();
+    a.refresh_due = false;
+    a.refresh_key = a.newKey();
+    _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+    const refresh_refused = neededSignIn(&a).?;
+    try testing.expectEqualStrings("invalid_grant", refresh_refused.refused.?.code);
+    // The refusal that ended the login says more than the token it would have replaced.
+    try testing.expectEqual(@as(?Rejected, null), refresh_refused.rejected);
+
+    // A server that takes a request clears what an earlier one was refused for.
+    try testing.expect(try a.restore(unrefreshable_login));
+    try a.beforeSend(2);
+    _ = try a.ended(2, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\"" } });
+    try testing.expect(a.rejection() != null);
+    try a.beforeSend(3);
+    _ = try a.ended(3, .answered);
+    try testing.expectEqual(@as(?Rejected, null), a.rejection());
+
+    // Discarding the tokens a sign-in brought saves nothing and revokes nothing: the saved login stays.
+    try testing.expect(try a.restore(unrefreshable_login));
+    a.actions.clearRetainingCapacity();
+    try a.discardLogin();
+    for (a.actions.items) |x| try testing.expect(x != .save);
+    try testing.expectEqual(@as(?[]u8, null), a.access);
+    try testing.expectEqual(@as(?[]const u8, null), a.authorization(a.gate.gen));
 }
 
 test "a step-up is saved with the login, so a sign-in in a new process asks for it with the scopes held" {
@@ -1121,6 +1602,70 @@ test "a step-up is saved with the login, so a sign-in in a new process asks for 
     var step: core.FlowOutput = .{};
     b.flow.step(.sign_in, &step);
     try testing.expectEqual(try b.scopeBits("a b"), b.flow.flow_scopes);
+}
+
+test "a login that asked for more scopes and then drops asks for a sign-in again, naming the drop, once" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    const login = "{\"access\":\"at\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://as/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\",\"scope\":[\"a\"],\"step_up\":[]}";
+    try testing.expect(try a.restore(login));
+    try a.beforeSend(1);
+    a.actions.clearRetainingCapacity();
+    _ = try a.ended(1, .{ .rejected = .{ .status = 403, .challenge = "Bearer error=\"insufficient_scope\", scope=\"b\"" } });
+    try testing.expect((neededSignIn(&a) orelse return error.TestUnexpectedResult).step_up);
+    // The login still works for what it had. Then its token stops working, and the refresh is refused.
+    a.actions.clearRetainingCapacity();
+    try a.beforeSend(2);
+    _ = try a.ended(2, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\"" } });
+    a.refresh_due = false;
+    a.refresh_key = a.newKey();
+    _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+    const dropped = neededSignIn(&a) orelse return error.TestUnexpectedResult;
+    try testing.expect(!dropped.step_up);
+    try testing.expectEqualStrings("invalid_grant", (dropped.refused orelse return error.TestUnexpectedResult).code);
+    // The drop is said once: a request after it asks for nothing more, and nor does another step-up.
+    a.actions.clearRetainingCapacity();
+    try a.announce(false);
+    try a.announce(true);
+    try testing.expect(neededSignIn(&a) == null);
+}
+
+test "a sign-out, or a discarded login, after a drop asks for a sign-in again at the next 401" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    const login = "{\"access\":\"at\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://as/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+    var key: u64 = 0;
+    for ([_]bool{ false, true }) |discard| {
+        try testing.expect(try a.restore(login));
+        // The token stops working and its refresh is refused: the drop asks for a sign-in.
+        key += 1;
+        try a.beforeSend(key);
+        a.actions.clearRetainingCapacity();
+        _ = try a.ended(key, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\"" } });
+        a.refresh_due = false;
+        a.refresh_key = a.newKey();
+        _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+        try testing.expect(neededSignIn(&a) != null);
+        if (discard) try a.discardLogin() else try a.signOut();
+        // The next request goes out with no login, and its 401 asks for a sign-in again.
+        a.actions.clearRetainingCapacity();
+        key += 1;
+        try a.beforeSend(key);
+        _ = try a.ended(key, .{ .rejected = .{ .status = 401, .challenge = "Bearer" } });
+        const asked = neededSignIn(&a) orelse return error.TestUnexpectedResult;
+        try testing.expect(!asked.step_up);
+        try testing.expectEqual(@as(?oauth.Refusal, null), asked.refused);
+    }
 }
 
 test "a saved credential whose endpoints discovery may not reach is ignored" {

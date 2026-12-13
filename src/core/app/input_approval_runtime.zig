@@ -4,7 +4,6 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const edit_contract = @import("../input/editor_state.zig");
 const input_action = @import("../input/input_action.zig");
 const input_limit_rejection = @import("../input/input_limit_rejection.zig");
-const io_mod = @import("../shared/io.zig");
 const approval_decision = @import("../permissions/approval_decision.zig");
 const approval_screen = @import("../../ui/approval_screen.zig");
 const approval_ui = @import("../../ui/footer/approval_ui.zig");
@@ -14,11 +13,11 @@ const app_session_runtime = @import("app_session_runtime.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const permission_request = @import("../permissions/permission_request.zig");
-const session = @import("../session/session.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const render_request = @import("../../ui/render_request.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const app_worker_runtime = @import("app_worker_runtime.zig");
 
 const ToolPermissionDecision = types.ToolPermissionDecision;
 
@@ -117,7 +116,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                         requestActiveSurfaceFrame(app);
                     }
                 },
-                .history_up, .cursor_up => {
+                .cursor_up => {
                     _ = try applyDecisionAction(
                         app,
                         agent,
@@ -126,7 +125,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                     );
                     requestActiveSurfaceFrame(app);
                 },
-                .history_down, .cursor_down => {
+                .cursor_down => {
                     _ = try applyDecisionAction(
                         app,
                         agent,
@@ -186,6 +185,12 @@ pub fn ApprovalRuntime(comptime App: type) type {
                 approval_screen.documentWheelDelta(direction),
             );
             requestActiveSurfaceFrame(app);
+        }
+
+        pub fn submitExternalDecision(app: *App, agent: *AppAgent, decision: ToolPermissionDecision) !bool {
+            if (!agent.approval_prompt.isActive()) return false;
+            try submitPermissionChoice(app, agent, decision);
+            return true;
         }
 
         fn submitPermissionChoice(app: *App, agent: *AppAgent, decision: ToolPermissionDecision) !void {
@@ -256,16 +261,25 @@ pub fn ApprovalRuntime(comptime App: type) type {
             // A subagent's approval main's screen shows is answered here, on
             // main's screen, and its answer goes to that subagent's worker.
             const lent = if (comptime @hasDecl(App, "lentApproval")) app.lentApproval() else null;
-            const worker = if (lent) |subagent| subagent.worker else &agent.worker;
+            const worker = if (comptime @hasDecl(App, "approvalWorker"))
+                app.approvalWorker(agent)
+            else
+                &agent.worker;
             const result = worker.submitPermissionResponse(request_id, response);
             response_submitted = true;
             switch (result) {
                 .accepted => {
                     if (comptime @hasDecl(App, "screenAgentId")) {
-                        const asker = if (lent) |subagent| subagent.id else subagentIdOf(app, agent);
+                        const asker = if (lent) |id| id else subagentIdOf(app, agent);
                         if (asker) |id| debug_trace.eventf("host", "approval_answered", .{}, "agent={s} screen={s}", .{ id, app.screenAgentId() });
                     }
                     clearApprovalPromptAfterSubmission(app, agent);
+                    // A subagent's request answered on its own screen leaves no
+                    // binding behind, so main's later answer says it no longer
+                    // waits instead of answering it a second time.
+                    if (comptime @hasDecl(App, "withdrawAnsweredApproval")) {
+                        app.withdrawAnsweredApproval(agent);
+                    }
                     app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
                     requestActiveSurfaceFrame(app);
                 },
@@ -365,13 +379,15 @@ pub fn ApprovalRuntime(comptime App: type) type {
                 interrupt.traceInterruptRequested(app, agent, "input_approval");
                 if (comptime @hasDecl(App, "noteUserStop")) app.noteUserStop(agent);
             }
-            agent.worker.cancelApprovalTurn();
+            // A cancel that already landed kept its own cancel in the log.
+            interrupt.cancelShownApproval(agent, if (already_cancelled) .not_kept else .kept_in_log);
 
             clearApprovalPrompt(app, agent, "cancelled");
             app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
 
             if (!already_cancelled and agent.stream.active) {
-                app.pacer.clear(app.alloc);
+                try app.shell.freezeAssistantTail(app.alloc, "cancel_approval");
+                app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel_approval");
                 app.stopStream(agent);
             }
             requestActiveSurfaceFrame(app);
@@ -457,7 +473,7 @@ test "approval wheel keeps scrolling a committed command review after review syn
         .document_scrollable = true,
     });
 
-    try std.testing.expect(!app.agent().approval_prompt.syncReview(null));
+    try std.testing.expect(!app.agent().approval_prompt.adoptReview(alloc, null, null, null));
     try ApprovalRuntime(WheelApp).handleApprovalWheel(&app, (&app).agent(), .up);
     try std.testing.expectEqual(@as(usize, 3), app.approval_screen.document_scroll_rows);
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
