@@ -309,6 +309,8 @@ pub fn rerouteUnservableSelection(selection: ProviderSelection) ProviderSelectio
 
 test "subscription providers only claim their own vendor ids" {
     try std.testing.expect(subscriptionCanServe(.codex, "gpt-5.6"));
+    try std.testing.expect(subscriptionCanServe(.codex, "gpt-6.3-astra"));
+    try std.testing.expect(subscriptionCanServe(.codex, "openai/gpt-6.3-astra"));
     try std.testing.expect(subscriptionCanServe(.codex, "openai/gpt-5-codex"));
     try std.testing.expect(subscriptionCanServe(.codex, "o4-mini"));
     try std.testing.expect(!subscriptionCanServe(.codex, "deepseek-v4-flash-vision-exp"));

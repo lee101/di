@@ -752,13 +752,13 @@ test "parallel classifier bounds large groups without crossing a mutation" {
         toolCall("write", "write_file", "{\"path\":\"out.txt\",\"content\":\"x\"}"),
         toolCall("later", "read_file", "{\"path\":\"out.txt\"}"),
     };
-    const first = leadingParallelGroup(registry, &calls);
+    const first = leadingParallelGroup(std.testing.allocator, registry, &calls);
     try std.testing.expectEqual(GroupKind.read_only, first.kind);
     try std.testing.expectEqual(@as(usize, 8), first.len);
-    const second = leadingParallelGroup(registry, calls[first.len..]);
+    const second = leadingParallelGroup(std.testing.allocator, registry, calls[first.len..]);
     try std.testing.expectEqual(@as(usize, 4), second.len);
-    try std.testing.expectEqual(GroupKind.none, leadingParallelGroup(registry, calls[first.len + second.len ..]).kind);
-    try std.testing.expectEqual(@as(usize, 1), leadingParallelGroup(registry, calls[13..]).len);
+    try std.testing.expectEqual(GroupKind.none, leadingParallelGroup(std.testing.allocator, registry, calls[first.len + second.len ..]).kind);
+    try std.testing.expectEqual(@as(usize, 1), leadingParallelGroup(std.testing.allocator, registry, calls[13..]).len);
 }
 
 test "host calls run together until a writer, which runs alone" {

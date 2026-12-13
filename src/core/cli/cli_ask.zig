@@ -2258,6 +2258,41 @@ fn buildAutonomousRetryPrompt(alloc: Allocator, summary: []const u8, attempt: us
     return out.toOwnedSlice();
 }
 
+const auto_next_review_interval: usize = 3;
+
+const auto_next_steps_templates = [_][]const u8{
+    "Continue with the most valuable concrete next implementation step for the current objectives. Include focused verification before stopping.",
+    "Inspect the current state, fix the next concrete issue or gap, and verify the result.",
+    "Carry the work forward pragmatically: implement the next useful change, then run targeted tests to verify it.",
+    "Check edge cases, error handling, and potential regressions in the recent changes, tighten anything brittle, and run focused verification.",
+};
+
+const auto_next_steps_review_template =
+    "Review: Step back and assess the recent work, tool trace, and original objective. Decide whether the work is on track, what code search or context would help, and then take the best next concrete step with focused verification.";
+
+const auto_next_idea_templates = [_][]const u8{
+    "Search and inspect the codebase (TODOs, architecture, and reliability gaps) to generate a prioritized list of next ideas ranked by impact vs. effort. Automatically select the top-ranked idea and start implementing it immediately, with focused verification.",
+    "Inspect the codebase for performance bottlenecks, hot paths, and resource-usage issues, then generate a prioritized list of next ideas ranked by impact vs. effort. Automatically select the top-ranked idea and start implementing it immediately, with focused verification.",
+    "Audit test coverage, edge cases, and failure-handling paths across the codebase to generate a prioritized list of next ideas ranked by impact vs. effort. Automatically select the top-ranked idea and start implementing it immediately, with focused verification.",
+    "Review UX, CLI ergonomics, diagnostics, and developer workflow friction in the codebase to generate a prioritized list of next ideas ranked by impact vs. effort. Automatically select the top-ranked idea and start implementing it immediately, with focused verification.",
+};
+
+const auto_next_idea_review_template =
+    "Review: Step back and assess the recent work, tool trace, original objective, and broader system fit. If the current thread is complete, inspect the codebase to produce a fresh prioritized list of next ideas ranked by impact vs. effort and immediately start implementing the top-ranked one; otherwise pivot or continue with the best next verified action.";
+
+fn isAutoNextReviewTurn(turn: usize) bool {
+    return turn > 0 and turn % auto_next_review_interval == 0;
+}
+
+/// Maps 1-based non-review turn numbers (1, 2, 4, 5, 7, 8, ...) to a dense
+/// 0-based index (0, 1, 2, 3, 4, 5, ...) so every rotating template is visited
+/// in order without skipping the slot aligned with review turns.
+fn autoNextTemplateIndex(turn: usize, template_count: usize) usize {
+    if (template_count == 0) return 0;
+    const normalized = if (turn == 0) 0 else turn - 1 - (turn / auto_next_review_interval);
+    return normalized % template_count;
+}
+
 fn buildAutonomousFollowUpPrompt(
     alloc: Allocator,
     auto_next_steps: bool,
@@ -2268,20 +2303,27 @@ fn buildAutonomousFollowUpPrompt(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("You are in AUTONOMOUS MODE. Do not ask for permission or confirmation.\n\n");
-    if (auto_next_steps) {
-        try out.writer.writeAll(
-            "Continue working autonomously on the current objectives. Break the overall goal into concrete next steps, execute them carefully in order, and run relevant tests as needed.\n\n",
-        );
-    }
-    if (auto_next_idea) {
-        try out.writer.writeAll(
-            "After finishing the current plan, shift into ideation mode and brainstorm at least three concrete improvements for this project. Pick the highest-impact idea and start executing it immediately.\n\n",
-        );
+    const review_turn = isAutoNextReviewTurn(turn);
+    if (review_turn) {
+        try out.writer.writeAll(if (auto_next_idea) auto_next_idea_review_template else auto_next_steps_review_template);
+        try out.writer.writeAll("\n\n");
+    } else {
+        if (auto_next_steps) {
+            const idx = autoNextTemplateIndex(turn, auto_next_steps_templates.len);
+            try out.writer.writeAll(auto_next_steps_templates[idx]);
+            try out.writer.writeAll("\n\n");
+        }
+        if (auto_next_idea) {
+            if (auto_next_steps) {
+                try out.writer.writeAll("Once the current plan has no remaining concrete steps, shift into ideation mode: ");
+            }
+            const idx = autoNextTemplateIndex(turn, auto_next_idea_templates.len);
+            try out.writer.writeAll(auto_next_idea_templates[idx]);
+            try out.writer.writeAll("\n\n");
+        }
     }
     if (auto_next_steps and auto_next_idea) {
         try out.writer.writeAll("Repeat this cycle indefinitely until a human interrupts you.\n\n");
-    } else if (turn % 3 == 0) {
-        try out.writer.writeAll("Review the recent work and original objective before choosing the next action. Keep the work focused and verify it.\n\n");
     }
     try out.writer.writeAll("Use the latest summary of work below as context when outlining your follow-up actions:\n\n");
     try out.writer.writeAll(if (std.mem.trim(u8, summary, " \t\r\n").len > 0) summary else "No summary was produced; inspect the current repository state and continue.");
@@ -7385,7 +7427,7 @@ test "di ask hands a report posted during its turn to the running turn at the ne
     defer stderr_capture.deinit(alloc);
     var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
     defer ctx.deinit();
-    ctx.max_tool_result_bytes = 1024;
+    ctx.turn_settings.max_tool_result_bytes = 1024;
     var reporting_host: subagent_tool_host.Runtime = undefined;
     const deps = agentRuntimeDeps(&ctx);
     const take = deps.take_steering_boundary orelse return error.TestExpectedEqual;
@@ -7908,10 +7950,79 @@ test "autonomous follow-up prompts combine steps and ideas" {
     );
     defer std.testing.allocator.free(prompt);
     try std.testing.expect(std.mem.find(u8, prompt, "AUTONOMOUS MODE") != null);
-    try std.testing.expect(std.mem.find(u8, prompt, "concrete next steps") != null);
-    try std.testing.expect(std.mem.find(u8, prompt, "at least three concrete improvements") != null);
+    try std.testing.expect(std.mem.find(u8, prompt, "concrete next implementation step") != null);
+    try std.testing.expect(std.mem.find(u8, prompt, "prioritized list of next ideas ranked by impact vs. effort") != null);
+    try std.testing.expect(std.mem.find(u8, prompt, "Automatically select the top-ranked idea and start implementing it immediately") != null);
     try std.testing.expect(std.mem.find(u8, prompt, "Repeat this cycle indefinitely") != null);
     try std.testing.expect(std.mem.find(u8, prompt, "Implemented the first change.") != null);
+    try std.testing.expect(std.mem.find(u8, prompt, "Review:") == null);
+}
+
+test "auto-next-steps rotates through all templates and inserts review turns every 3rd turn" {
+    const alloc = std.testing.allocator;
+    const t1 = try buildAutonomousFollowUpPrompt(alloc, true, false, 1, "step 1");
+    defer alloc.free(t1);
+    const t2 = try buildAutonomousFollowUpPrompt(alloc, true, false, 2, "step 2");
+    defer alloc.free(t2);
+    const t3 = try buildAutonomousFollowUpPrompt(alloc, true, false, 3, "step 3");
+    defer alloc.free(t3);
+    const t4 = try buildAutonomousFollowUpPrompt(alloc, true, false, 4, "step 4");
+    defer alloc.free(t4);
+    const t5 = try buildAutonomousFollowUpPrompt(alloc, true, false, 5, "step 5");
+    defer alloc.free(t5);
+    const t6 = try buildAutonomousFollowUpPrompt(alloc, true, false, 6, "step 6");
+    defer alloc.free(t6);
+    const t7 = try buildAutonomousFollowUpPrompt(alloc, true, false, 7, "step 7");
+    defer alloc.free(t7);
+
+    try std.testing.expect(std.mem.find(u8, t1, auto_next_steps_templates[0]) != null);
+    try std.testing.expect(std.mem.find(u8, t2, auto_next_steps_templates[1]) != null);
+    try std.testing.expect(std.mem.find(u8, t3, auto_next_steps_review_template) != null);
+    try std.testing.expect(std.mem.find(u8, t4, auto_next_steps_templates[2]) != null);
+    try std.testing.expect(std.mem.find(u8, t5, auto_next_steps_templates[3]) != null);
+    try std.testing.expect(std.mem.find(u8, t6, auto_next_steps_review_template) != null);
+    try std.testing.expect(std.mem.find(u8, t7, auto_next_steps_templates[0]) != null);
+}
+
+test "auto-next-idea rotates through ideation templates and inserts review turns every 3rd turn" {
+    const alloc = std.testing.allocator;
+    const t1 = try buildAutonomousFollowUpPrompt(alloc, false, true, 1, "idea 1");
+    defer alloc.free(t1);
+    const t2 = try buildAutonomousFollowUpPrompt(alloc, false, true, 2, "idea 2");
+    defer alloc.free(t2);
+    const t3 = try buildAutonomousFollowUpPrompt(alloc, false, true, 3, "idea 3");
+    defer alloc.free(t3);
+    const t4 = try buildAutonomousFollowUpPrompt(alloc, false, true, 4, "idea 4");
+    defer alloc.free(t4);
+    const t5 = try buildAutonomousFollowUpPrompt(alloc, false, true, 5, "");
+    defer alloc.free(t5);
+
+    try std.testing.expect(std.mem.find(u8, t1, auto_next_idea_templates[0]) != null);
+    try std.testing.expect(std.mem.find(u8, t2, auto_next_idea_templates[1]) != null);
+    try std.testing.expect(std.mem.find(u8, t3, auto_next_idea_review_template) != null);
+    try std.testing.expect(std.mem.find(u8, t4, auto_next_idea_templates[2]) != null);
+    try std.testing.expect(std.mem.find(u8, t5, auto_next_idea_templates[3]) != null);
+    try std.testing.expect(std.mem.find(u8, t5, "No summary was produced") != null);
+}
+
+test "combined auto-next-steps and auto-next-idea uses review cadence on every 3rd turn" {
+    const alloc = std.testing.allocator;
+    const t3 = try buildAutonomousFollowUpPrompt(alloc, true, true, 3, "completed phase");
+    defer alloc.free(t3);
+    try std.testing.expect(std.mem.find(u8, t3, auto_next_idea_review_template) != null);
+    try std.testing.expect(std.mem.find(u8, t3, "Repeat this cycle indefinitely") != null);
+    try std.testing.expect(std.mem.find(u8, t3, "completed phase") != null);
+}
+
+test "autonomous mode rejects combining auto-next-goal with auto-next-steps or auto-next-idea" {
+    try std.testing.expectError(
+        error.InvalidAskArgs,
+        parseOptionsWithStdin(std.testing.allocator, &.{ "--auto-next-goal", "--auto-next-steps", "hello" }, .tty),
+    );
+    try std.testing.expectError(
+        error.InvalidAskArgs,
+        parseOptionsWithStdin(std.testing.allocator, &.{ "--auto-next-goal", "--auto-next-idea", "hello" }, .tty),
+    );
 }
 
 test "autonomous retry prompt preserves the previous summary" {

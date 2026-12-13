@@ -133,15 +133,15 @@ test "auth provider catalog uses the model provider identity and explicit aliase
     try std.testing.expectEqual(types.CredentialSource.gemini_api_key, google.login_source);
 }
 
-test "catalog lists Vercel first, then Google, Codex, and Grok" {
-    const expected = [_]model_provider.ProviderId{ .gateway, .google, .codex, .grok };
+test "catalog lists Vercel first, then OpenPaths, Google, Codex, and Grok" {
+    const expected = [_]model_provider.ProviderId{ .gateway, .openpaths, .google, .codex, .grok };
     try std.testing.expectEqual(expected.len, entries.len);
     for (expected, entries) |id, entry| try std.testing.expect(entry.id.eql(id));
 }
 
 test "the catalog names its providers in its own order" {
-    try std.testing.expectEqualStrings("vercel|google|codex|grok", slug_choices);
-    try std.testing.expectEqualStrings("gateway, google, codex, grok", provider_name_list);
+    try std.testing.expectEqualStrings("vercel|openpaths|google|codex|grok", slug_choices);
+    try std.testing.expectEqualStrings("gateway, openpaths, google, codex, grok", provider_name_list);
     for (provider_names, entries) |name, entry| try std.testing.expect(model_provider.parse(name).?.eql(entry.id));
 }
 

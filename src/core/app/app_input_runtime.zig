@@ -8950,7 +8950,8 @@ test "app_input_runtime model menu Enter selects a typed id outside the catalog"
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     try openRoutingModelMenu(&app, &.{"alpha/one"});
-    app.model_cache.menu.setQuery(alloc, "brand/new-model");
+    try app.input_runtime.textReplacementState().replace(alloc, "brand/new-model");
+    app.model_cache.setMenuQuery("brand/new-model");
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
 
@@ -8965,7 +8966,8 @@ test "app_input_runtime model menu Enter rejects invalid typed ids" {
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     try openRoutingModelMenu(&app, &.{"alpha/one"});
-    app.model_cache.menu.setQuery(alloc, "bad id");
+    try app.input_runtime.textReplacementState().replace(alloc, "bad id");
+    app.model_cache.setMenuQuery("bad id");
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
 
@@ -8982,7 +8984,8 @@ test "app_input_runtime model menu Enter selects a typed id while catalog load f
     defer app.deinit();
     app.model_cache.menu.active = true;
     app.model_cache.menu.load_state = .failed;
-    app.model_cache.menu.setQuery(alloc, "brand/new-model");
+    try app.input_runtime.textReplacementState().replace(alloc, "brand/new-model");
+    app.model_cache.setMenuQuery("brand/new-model");
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
 

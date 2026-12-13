@@ -8135,7 +8135,7 @@ test "an unstattable skill root is fingerprinted unreadable instead of failing t
             .path = overlong,
         }},
     };
-    const fingerprints = try collectRootFingerprints(alloc, home, home, "", policy);
+    const fingerprints = try collectRootFingerprints(alloc, home, home, "", policy, &.{}, null);
     defer freeRootFingerprints(alloc, fingerprints);
 
     var unreadable_count: usize = 0;

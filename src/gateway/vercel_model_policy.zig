@@ -209,7 +209,7 @@ test "Claude 4.6 and later and GPT-6 and later compact through their provider" {
         errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(@as(?ProviderCompaction, .anthropic), providerCompaction(model));
     }
-    for ([_][]const u8{ "openai/gpt-6-sol", "openai/gpt-6.1-sol", "openai/gpt-6.1-terra-fast", test_later_gpt }) |model| {
+    for ([_][]const u8{ "openai/gpt-6-sol", "openai/gpt-6.1-sol", "openai/gpt-6.1-terra-fast", "openai/gpt-6.3-astra", test_later_gpt }) |model| {
         errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(@as(?ProviderCompaction, .openai), providerCompaction(model));
     }
@@ -253,7 +253,7 @@ test "every OpenAI and Anthropic model is theirs, at any version and in any form
 }
 
 test "only GPT-6 and later take effort changes as messages" {
-    for ([_][]const u8{ "openai/gpt-6-luna", "openai/gpt-6-sol", "openai/gpt-6.1-sol", "openai/gpt-6.1-terra-fast", test_later_gpt }) |model| {
+    for ([_][]const u8{ "openai/gpt-6-luna", "openai/gpt-6-sol", "openai/gpt-6.1-sol", "openai/gpt-6.1-terra-fast", "openai/gpt-6.3-astra", test_later_gpt }) |model| {
         errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expect(effortUpdates(model));
     }
@@ -538,6 +538,7 @@ pub fn contextWindowSize(model: []const u8) ?u32 {
             anthropic_default_context_tokens;
     }
     if (std.mem.startsWith(u8, model, "openai/")) {
+        if (model_capabilities.isAstra63Model(model)) return model_capabilities.astra_63_context_window;
         if (ascii_case.hasMajorVersionAtLeast(model, "gpt-", 5)) return 256_000;
         if (ascii_case.hasWordIgnoreCase(model, "o3") or
             ascii_case.hasWordIgnoreCase(model, "o4") or
@@ -570,6 +571,7 @@ test "fallback context window covers every GPT major from 5" {
         errdefer std.debug.print("failed case: {s}\n", .{model});
         try std.testing.expectEqual(@as(?u32, 256_000), contextWindowSize(model));
     }
+    try std.testing.expectEqual(@as(?u32, 1_050_000), contextWindowSize("openai/gpt-6.3-astra"));
     try std.testing.expectEqual(@as(?u32, 128_000), contextWindowSize("openai/gpt-4o"));
 }
 

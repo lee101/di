@@ -2699,7 +2699,7 @@ fn testEdit(arena: Allocator, before: []const u8, old: []const u8, new: []const 
         .path = try arena.dupe(u8, "f"),
         .old_string = try arena.dupe(u8, old),
         .new_string = try arena.dupe(u8, new),
-    } }, .{ .present = .{ .content = before, .content_hash = hasher.finalResult() } });
+    } }, .{ .present = .{ .content = before, .content_hash = hasher.finalResult() } }, .plain);
 }
 
 test "edit falls back to trailing-whitespace-insensitive match" {

@@ -60,8 +60,10 @@ pub const native = provider_set.Set{
     },
 };
 // OpenAI-compatible passthrough: send images unless a model explicitly claims text-only.
-fn openpathsModelCapabilities(_: []const u8) model_capabilities.Capabilities {
-    return .{ .image_input_support = .native };
+fn openpathsModelCapabilities(model: []const u8) model_capabilities.Capabilities {
+    var caps = model_capabilities.capabilitiesForModel(model);
+    if (caps.image_input_support == .unknown) caps.image_input_support = .native;
+    return caps;
 }
 
 test "only the gateway and Codex catalogs are authoritative for subagent overrides" {

@@ -554,3 +554,29 @@ test "a Codex catalog fetch gives back wiped every block that held its Bearer he
     try std.testing.expect(std.mem.find(u8, head.bytes(), "Bearer SECRET_MARK\r\n") != null);
     try scan.expectWiped();
 }
+
+test "Codex catalog parses gpt-6.3-astra with 1.05M context, reasoning ladder, and fast tier" {
+    const alloc = std.testing.allocator;
+    const body =
+        \\{"models":[
+        \\  {"slug":"gpt-6.3-astra","visibility":"list","supported_in_api":true,"priority":1,
+        \\   "supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"},{"effort":"xhigh"},{"effort":"max"}],
+        \\   "additional_speed_tiers":["fast"],"input_modalities":["text","image"],"context_window":1050000},
+        \\  {"slug":"gpt-6-luna","visibility":"list","supported_in_api":true,"priority":2,"input_modalities":["text"],"context_window":272000}
+        \\]}
+    ;
+    var parsed = try catalogFromBody(alloc, body);
+    switch (parsed) {
+        .catalog => |*catalog| {
+            defer model_catalog.freeModelCatalog(alloc, catalog);
+            try std.testing.expectEqual(@as(usize, 2), catalog.items.len);
+            const astra = catalog.items[0];
+            try std.testing.expectEqualStrings("gpt-6.3-astra", astra.id);
+            try std.testing.expectEqual(@as(u32, 1_050_000), astra.context_window);
+            try std.testing.expect(astra.supports_fast_mode);
+            try std.testing.expect(astra.has_vision);
+            try std.testing.expectEqual(@as(usize, 5), astra.reasoning_efforts.items.len);
+        },
+        .failure => return error.TestUnexpectedResult,
+    }
+}

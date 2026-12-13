@@ -1076,9 +1076,9 @@ fn writeLastShutdownReportInner(alloc: Allocator, trace: *const ShutdownStageTra
         .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }),
     };
     defer home_dir.close();
-    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDir(&home_dir, profile_paths.rootName());
-    defer fx_dir.close();
-    var diagnostics = try io_mod.openOrCreateVerifiedPrivateDir(&fx_dir, profile_paths.diagnostics_dir_name);
+    var di_dir = try io_mod.openOrCreateVerifiedPrivateDir(&home_dir, profile_paths.diRootName());
+    defer di_dir.close();
+    var diagnostics = try io_mod.openOrCreateVerifiedPrivateDir(&di_dir, profile_paths.diagnostics_dir_name);
     defer diagnostics.close();
     try io_mod.durableReplaceVerifiedWithOps(
         alloc,
@@ -1096,7 +1096,11 @@ pub fn readLastShutdownReportIn(alloc: Allocator, home_dir: ?[]const u8) io_mod.
     const home = home_dir orelse return .missing;
     const path = profile_paths.lastShutdownReportPath(alloc, home) catch return .unreadable;
     defer alloc.free(path);
-    return readLastShutdownReportAt(alloc, path);
+    const primary = readLastShutdownReportAt(alloc, path);
+    if (primary != .missing) return primary;
+    const legacy = profile_paths.legacyLastShutdownReportPath(alloc, home) catch return .missing;
+    defer alloc.free(legacy);
+    return readLastShutdownReportAt(alloc, legacy);
 }
 
 /// The most bytes of the saved shutdown report that the reader reads.

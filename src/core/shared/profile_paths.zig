@@ -3,6 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const root_dir_name = ".fx";
+pub const di_root_dir_name = ".di";
 pub const auth_file_name = "auth.json";
 pub const chatgpt_auth_file_name = "chatgpt-auth.json";
 pub const grok_auth_file_name = "grok-auth.json";
@@ -239,12 +240,25 @@ pub fn fileIndexDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{file_index_dir_name});
 }
 
+fn diRootPath(alloc: Allocator, home: []const u8, tail: []const []const u8) ![]u8 {
+    if (fx_home) |_| return rootPath(alloc, home, tail);
+    var parts: [6][]const u8 = undefined;
+    parts[0] = home;
+    parts[1] = di_root_dir_name;
+    for (tail, 0..) |part, index| parts[2 + index] = part;
+    return std.Io.Dir.path.join(alloc, parts[0 .. 2 + tail.len]);
+}
+
+pub fn diRootName() []const u8 {
+    return if (fx_home != null) rootName() else di_root_dir_name;
+}
+
 pub fn logsDir(alloc: Allocator, home: []const u8) ![]u8 {
-    return rootPath(alloc, home, &.{logs_dir_name});
+    return diRootPath(alloc, home, &.{logs_dir_name});
 }
 
 pub fn traceLogPath(alloc: Allocator, home: []const u8) ![]u8 {
-    return rootPath(alloc, home, &.{ logs_dir_name, trace_log_file_name });
+    return diRootPath(alloc, home, &.{ logs_dir_name, trace_log_file_name });
 }
 
 pub const diagnostics_dir_name = "diagnostics";
@@ -252,6 +266,10 @@ pub const last_shutdown_report_file_name = "last-shutdown.json";
 pub const last_crash_report_file_name = "last-crash.jsonl";
 
 pub fn lastShutdownReportPath(alloc: Allocator, home: []const u8) ![]u8 {
+    return diRootPath(alloc, home, &.{ diagnostics_dir_name, last_shutdown_report_file_name });
+}
+
+pub fn legacyLastShutdownReportPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{ diagnostics_dir_name, last_shutdown_report_file_name });
 }
 
@@ -340,11 +358,11 @@ test "profile path helpers preserve current default locations" {
 
     const logs = try logsDir(alloc, "/tmp/fake-home");
     defer alloc.free(logs);
-    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/logs", logs);
+    try std.testing.expectEqualStrings("/tmp/fake-home/.di/logs", logs);
 
     const trace = try traceLogPath(alloc, "/tmp/fake-home");
     defer alloc.free(trace);
-    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/logs/trace.log", trace);
+    try std.testing.expectEqualStrings("/tmp/fake-home/.di/logs/trace.log", trace);
 
     const recordings = try recordingsDir(alloc, "/tmp/fake-home");
     defer alloc.free(recordings);

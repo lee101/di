@@ -260,8 +260,41 @@ pub fn resolveCapabilities(model: []const u8, gateway_metadata: ?GatewayMetadata
     return mergeCapabilities(capabilitiesForModel(model), gateway_metadata);
 }
 
+const astra_63_efforts = [_]types.ReasoningEffort{
+    types.ReasoningEffort.literal("low"),
+    types.ReasoningEffort.literal("medium"),
+    types.ReasoningEffort.literal("high"),
+    types.ReasoningEffort.literal("xhigh"),
+    types.ReasoningEffort.literal("max"),
+};
+
+pub const astra_63_context_window: u32 = 1_050_000;
+pub const astra_63_max_output_tokens: u32 = 128_000;
+
+/// Matches `gpt-6.3-astra`, `openai/gpt-6.3-astra`, and suffixed variants such
+/// as `gpt-6.3-astra-fast`.
+pub fn isAstra63Model(model: []const u8) bool {
+    const bare = if (std.mem.findScalarLast(u8, model, '/')) |slash| model[slash + 1 ..] else model;
+    return std.mem.eql(u8, bare, "gpt-6.3-astra") or std.mem.startsWith(u8, bare, "gpt-6.3-astra-");
+}
+
 pub fn capabilitiesForModel(model: []const u8) Capabilities {
-    return .{ .intrinsic_fast = std.mem.endsWith(u8, model, "-fast") };
+    const intrinsic_fast = std.mem.endsWith(u8, model, "-fast");
+    if (isAstra63Model(model)) {
+        return .{
+            .supports_reasoning = true,
+            .reasoning_efforts = .fromSlice(&astra_63_efforts),
+            .supports_fast_mode = true,
+            .supports_ultrafast_mode = true,
+            .intrinsic_fast = intrinsic_fast,
+            .supports_tool_use = true,
+            .supports_vision = true,
+            .image_input_support = .native,
+            .context_window = astra_63_context_window,
+            .max_output_tokens = astra_63_max_output_tokens,
+        };
+    }
+    return .{ .intrinsic_fast = intrinsic_fast };
 }
 
 pub fn resolveForApp(comptime App: type, app: *App, model: []const u8) Capabilities {
@@ -1216,6 +1249,25 @@ test "request controls remain safe across repeated state transitions" {
 test "generic fallback capabilities contain no vendor policy" {
     const fallback = capabilitiesForModel("anthropic/claude-any");
     try std.testing.expect(fallback.context_window == null);
+}
+
+test "gpt-6.3-astra capabilities expose 1.05M context, 128k output, reasoning ladder, and speed modes" {
+    for ([_][]const u8{ "gpt-6.3-astra", "openai/gpt-6.3-astra" }) |model| {
+        const caps = capabilitiesForModel(model);
+        try std.testing.expect(caps.supports_reasoning);
+        try std.testing.expectEqual(@as(?u32, 1_050_000), caps.context_window);
+        try std.testing.expectEqual(@as(?u32, 128_000), caps.max_output_tokens);
+        try std.testing.expect(caps.supports_fast_mode);
+        try std.testing.expect(caps.supports_ultrafast_mode);
+        try std.testing.expect(caps.supports_tool_use);
+        try std.testing.expect(caps.supports_vision);
+        try std.testing.expectEqual(ImageInputSupport.native, caps.image_input_support);
+        inline for ([_][]const u8{ "low", "medium", "high", "xhigh", "max" }) |effort| {
+            try std.testing.expect(reasoningEffortSupported(caps, types.ReasoningEffort.literal(effort)));
+        }
+    }
+    try std.testing.expect(ultrafastSupported(capabilitiesForModel("openai/gpt-6.3-astra"), .gateway, "openai/gpt-6.3-astra"));
+    try std.testing.expect(!ultrafastSupported(capabilitiesForModel("gpt-6.3-astra"), .codex, "gpt-6.3-astra"));
 }
 
 test "chosenEffortRejection accepts default and advertised efforts" {

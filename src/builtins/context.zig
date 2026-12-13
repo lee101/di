@@ -2237,14 +2237,22 @@ test "mirrored AGENTS.md bodies across scopes still inject one section per sourc
     const target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/work/src/main.zig");
     defer alloc.free(target);
 
-    var context = try gatherProjectContextWithHome(alloc, .{
+    var initial = try gatherProjectContextWithHome(alloc, .{
+        .workspace_root = workspace,
+    }, home);
+    defer initial.deinit(alloc);
+    var context = try selectApplicableProjectContextWithHome(alloc, .{
         .workspace_root = workspace,
         .targets = &.{.{ .path = target, .kind = .file }},
+        .delivered_sources = initial.delivered_sources,
+        .evaluated_endpoints = initial.evaluated_endpoints,
     }, home);
     defer context.deinit(alloc);
 
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, context.modelVisibleBytes(), "MIRRORED_RULE"));
-    try std.testing.expectEqual(@as(usize, 2), context.delivered_sources.len);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, initial.modelVisibleBytes(), "MIRRORED_RULE"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, context.modelVisibleBytes(), "MIRRORED_RULE"));
+    try std.testing.expectEqual(@as(usize, 1), initial.delivered_sources.len);
+    try std.testing.expectEqual(@as(usize, 1), context.delivered_sources.len);
 }
 
 test "content-identical CLAUDE.md copy is skipped but delivered" {
@@ -2297,17 +2305,24 @@ test "content-identical extended rule across scopes injects once and stays deliv
     const target = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/work/src/main.zig");
     defer alloc.free(target);
 
-    var context = try gatherProjectContextWithHome(alloc, .{
+    var initial = try gatherProjectContextWithHome(alloc, .{
+        .workspace_root = workspace,
+    }, home);
+    defer initial.deinit(alloc);
+    var context = try selectApplicableProjectContextWithHome(alloc, .{
         .workspace_root = workspace,
         .targets = &.{.{ .path = target, .kind = .file }},
+        .delivered_sources = initial.delivered_sources,
+        .evaluated_endpoints = initial.evaluated_endpoints,
     }, home);
     defer context.deinit(alloc);
     const visible = context.modelVisibleBytes();
 
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, visible, "DUP_EXT_RULE"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, initial.modelVisibleBytes(), "DUP_EXT_RULE"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, visible, "DUP_EXT_RULE"));
     try std.testing.expect(std.mem.find(u8, visible, "NESTED_RULE") != null);
     try std.testing.expect(std.mem.find(u8, visible, "<scoped-rules from=\"src/CLAUDE.md\"") == null);
-    try std.testing.expectEqual(@as(usize, 3), context.delivered_sources.len);
+    try std.testing.expectEqual(@as(usize, 3), initial.delivered_sources.len + context.delivered_sources.len);
 }
 
 test "symlinked extended rule candidate is omitted without exposing its target" {
@@ -5896,8 +5911,9 @@ test "indexEntryMatchesWorktree returns unknown when parent or ancestor is a reg
     std.mem.writeInt(u32, entry[24..28], 0o100644, .big);
     std.mem.writeInt(u32, entry[36..40], @intCast(stat.size), .big);
 
-    try std.testing.expectEqual(IndexEntryMatch.clean, try indexEntryMatchesWorktree(arena, root, &entry, "dir/plain.txt"));
-    try std.testing.expectEqual(IndexEntryMatch.dirty, try indexEntryMatchesWorktree(arena, root, &entry, "missing/plain.txt"));
-    try std.testing.expectEqual(IndexEntryMatch.unknown, try indexEntryMatchesWorktree(arena, root, &entry, "blocker/plain.txt"));
-    try std.testing.expectEqual(IndexEntryMatch.unknown, try indexEntryMatchesWorktree(arena, root, &entry, "blocker/sub/plain.txt"));
+    const index_mtime_ns = stat.mtime.nanoseconds + std.time.ns_per_s;
+    try std.testing.expectEqual(IndexEntryMatch.clean, try indexEntryMatchesWorktree(arena, root, &entry, "dir/plain.txt", index_mtime_ns));
+    try std.testing.expectEqual(IndexEntryMatch.dirty, try indexEntryMatchesWorktree(arena, root, &entry, "missing/plain.txt", index_mtime_ns));
+    try std.testing.expectEqual(IndexEntryMatch.unknown, try indexEntryMatchesWorktree(arena, root, &entry, "blocker/plain.txt", index_mtime_ns));
+    try std.testing.expectEqual(IndexEntryMatch.unknown, try indexEntryMatchesWorktree(arena, root, &entry, "blocker/sub/plain.txt", index_mtime_ns));
 }
